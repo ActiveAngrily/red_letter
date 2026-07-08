@@ -39,3 +39,12 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Temporary scraper output and tests
+staging_raw_articles.json
+stealth-test.png
+bbc-article.html
+page_tsx.diff
+server.log
+.agents/
+skills-lock.json
