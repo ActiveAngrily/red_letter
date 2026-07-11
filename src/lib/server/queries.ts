@@ -49,3 +49,27 @@ export async function getArticleById(id: string): Promise<ArticleDocument | null
         return null;
     }
 }
+
+export async function saveSynthesizedArticle(article: { title: string, summary: string, content: string, sources: string[], imageUrl?: string, publishedAt: string, authorAlias?: string, category?: string }): Promise<ArticleDocument | null> {
+    try {
+        const { databases } = await createAdminClient();
+        const document = await databases.createDocument(
+            dbId,
+            articlesCollectionId,
+            'unique()', // Node-Appwrite equivalent of ID.unique() is usually string 'unique()'
+            {
+                title: article.title,
+                summary: article.summary,
+                markdownContent: article.content,
+                sources: article.sources,
+                imageUrl: article.imageUrl || null,
+                category: article.category || 'News',
+                author: article.authorAlias || 'Red Letter AI'
+            }
+        );
+        return document as unknown as ArticleDocument;
+    } catch (error) {
+        console.error('Failed to save synthesized article:', error);
+        return null;
+    }
+}

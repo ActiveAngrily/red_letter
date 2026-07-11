@@ -43,7 +43,7 @@ export default async function ArticlePage({ params }: { params: Promise<{ id: st
 
                     <div className="flex flex-col md:flex-row md:items-center md:justify-between font-sans text-sm text-gray-500 border-t border-gray-200 dark:border-gray-800 pt-6">
                         <div className="mb-4 md:mb-0">
-                            By <span className="font-bold text-foreground">Red Letter AI</span>
+                            By <span className="font-bold text-foreground">{article.author}</span> <span className="text-gray-400">| Red Letter AI Synthesis</span>
                         </div>
                         <time dateTime={article.$createdAt}>{publishDate}</time>
                     </div>
@@ -63,36 +63,40 @@ export default async function ArticlePage({ params }: { params: Promise<{ id: st
                     </figure>
                 )}
 
-                {/* Markdown Content */}
-                <div className="prose prose-lg dark:prose-invert prose-headings:font-headline prose-h2:text-3xl prose-h2:mt-12 prose-h2:mb-6 prose-p:font-body prose-p:text-lg prose-p:leading-relaxed prose-a:text-accent hover:prose-a:text-accent/80 prose-li:font-body max-w-none">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {article.markdownContent}
-                    </ReactMarkdown>
-                </div>
+                <div className="lg:flex lg:space-x-12 mt-12">
+                    {/* Markdown Content */}
+                    <div className="lg:w-2/3 prose prose-lg dark:prose-invert prose-headings:font-headline prose-h2:text-3xl prose-h2:mt-12 prose-h2:mb-6 prose-p:font-body prose-p:text-lg prose-p:leading-relaxed prose-a:text-accent hover:prose-a:text-accent/80 prose-li:font-body max-w-none">
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                            {article.markdownContent}
+                        </ReactMarkdown>
+                    </div>
 
-                {/* Sources Footer */}
-                <footer className="mt-20 pt-8 border-t border-gray-200 dark:border-gray-800">
-                    <h3 className="font-sans font-bold text-xs uppercase tracking-widest text-gray-500 mb-4">
-                        Source Transparency
-                    </h3>
-                    <p className="font-sans text-sm text-gray-600 dark:text-gray-400 mb-4 leading-relaxed">
-                        This article was autonomously synthesized by comparing and extracting the universally agreed-upon facts from the following publications. All ideological bias has been computationally removed.
-                    </p>
-                    <ul className="space-y-2">
-                        {article.sources?.map((sourceUrl, idx) => {
-                            let domain = 'Source';
-                            try { domain = new URL(sourceUrl).hostname.replace('www.', ''); } catch(e){}
-                            return (
-                                <li key={idx} className="font-sans text-sm truncate">
-                                    <a href={sourceUrl} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline flex items-center">
-                                        <span className="font-bold mr-2 uppercase text-xs tracking-wider text-foreground bg-gray-100 dark:bg-gray-800 px-2 py-1 rounded">{domain}</span>
-                                        {sourceUrl}
-                                    </a>
-                                </li>
-                            );
-                        })}
-                    </ul>
-                </footer>
+                    {/* Sources Sidebar */}
+                    <aside className="lg:w-1/3 mt-16 lg:mt-0">
+                        <div className="sticky top-24 bg-gray-50 dark:bg-[#111] p-6 border border-border">
+                            <h3 className="font-sans font-bold text-xs uppercase tracking-widest text-gray-500 mb-4">
+                                Source Transparency
+                            </h3>
+                            <p className="font-sans text-xs text-gray-600 dark:text-gray-400 mb-6 leading-relaxed">
+                                This article was autonomously synthesized by comparing facts from the following publications. Ideological bias has been computationally removed.
+                            </p>
+                            <ul className="space-y-4">
+                                {article.sources?.map((sourceUrl, idx) => {
+                                    let domain = 'Source';
+                                    try { domain = new URL(sourceUrl).hostname.replace('www.', ''); } catch(e){}
+                                    return (
+                                        <li key={idx} className="font-sans text-xs truncate">
+                                            <a href={sourceUrl} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline flex flex-col">
+                                                <span className="font-bold uppercase tracking-wider text-foreground mb-1">{domain}</span>
+                                                <span className="text-gray-500 truncate">{sourceUrl}</span>
+                                            </a>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        </div>
+                    </aside>
+                </div>
             </article>
         </main>
     );
