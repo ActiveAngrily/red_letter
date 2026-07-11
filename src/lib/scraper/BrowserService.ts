@@ -1,4 +1,5 @@
-import { chromium, Browser, BrowserContext, Page } from 'playwright-extra';
+import { chromium } from 'playwright-extra';
+import type { Browser, BrowserContext, Page } from 'playwright';
 import stealth from 'puppeteer-extra-plugin-stealth';
 
 // Add the stealth plugin to Playwright

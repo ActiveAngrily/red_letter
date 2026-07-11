@@ -131,7 +131,57 @@ const currentEdition: FrontpageEdition = {
   ]
 };
 
-export default function Home() {
+import { getLatestArticles } from '@/lib/server/queries';
+import { formatDistanceToNow } from 'date-fns';
+
+export default async function Home() {
+  const latestDbArticles = await getLatestArticles(20);
+  
+  // Map DB articles to UI Articles
+  const realArticles: Article[] = latestDbArticles.map((doc, idx) => ({
+    id: doc.$id,
+    title: doc.title,
+    summary: doc.summary,
+    category: doc.category,
+    author: doc.author,
+    timePublished: formatDistanceToNow(new Date(doc.$createdAt), { addSuffix: true }),
+    imageUrl: doc.imageUrl,
+    displayMode: idx === 0 ? 'HERO' : (idx < 5 ? 'FEATURE' : 'LIST_ITEM') // Simple heuristic
+  }));
+
+  // Construct dynamic blocks. 
+  // For the MVP, we will put the newest article as HERO, and the rest in a GRID.
+  const dynamicBlocks: typeof currentEdition.blocks = [];
+  
+  if (realArticles.length > 0) {
+      dynamicBlocks.push({
+          id: 'real-hero',
+          type: 'HERO_PACKAGE',
+          colSpan: 12,
+          articles: [realArticles[0], ...currentEdition.blocks[0].articles.slice(1)]
+      });
+      
+      if (realArticles.length > 1) {
+          dynamicBlocks.push({
+              id: 'real-features',
+              type: 'FEATURE_GRID',
+              sectionTitle: 'Latest Syntheses',
+              colSpan: 12,
+              articles: realArticles.slice(1).map(a => ({...a, displayMode: 'FEATURE'}))
+          });
+      }
+  } else {
+      dynamicBlocks.push(currentEdition.blocks[0]);
+  }
+  
+  // Append the rest of the dummy layout to fill the page
+  dynamicBlocks.push(...currentEdition.blocks.slice(1));
+
+  const edition: FrontpageEdition = {
+      editionNumber: 1404,
+      publishedAt: `Evening Edition • ${new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`,
+      blocks: dynamicBlocks
+  };
   return (
     <>
       <main className="w-full bg-background min-h-screen">
@@ -141,14 +191,14 @@ export default function Home() {
           {/* Edition Header */}
           <div className="flex flex-col items-center justify-center py-6 border-b-4 border-foreground mb-12">
             <h1 className="font-sans font-bold text-sm tracking-[0.3em] uppercase text-foreground">
-              {currentEdition.publishedAt}
+              {edition.publishedAt}
             </h1>
-            <p className="font-sans text-xs text-gray-500 mt-2">Edition No. {currentEdition.editionNumber}</p>
+            <p className="font-sans text-xs text-gray-500 mt-2">Edition No. {edition.editionNumber}</p>
           </div>
 
           {/* Layout Engine Renderer */}
           <div className="grid grid-cols-1 lg:grid-cols-12 grid-flow-dense gap-[1px] bg-border border-l border-r border-t border-border mb-16">
-            {currentEdition.blocks.map(block => (
+            {edition.blocks.map(block => (
               <BlockRenderer key={block.id} block={block} />
             ))}
           </div>

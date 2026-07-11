@@ -17,7 +17,7 @@ async function testStealth() {
         console.log('Saved screenshot to stealth-test.png');
         
         // Extract basic data to verify DOM interaction
-        const webdriverStatus = await page.$eval('td#webdriver-result', el => el.textContent);
+        const webdriverStatus = await page.$eval('td#webdriver-result', (el: Element) => el.textContent);
         console.log(`Webdriver detected: ${webdriverStatus}`);
         
     } catch (e) {

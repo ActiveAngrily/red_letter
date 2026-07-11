@@ -1,6 +1,6 @@
 import { BrowserService } from './BrowserService';
 import { PublisherConfig } from './publishers';
-import { Page } from 'playwright-extra';
+import type { Page } from 'playwright';
 
 export class DiscoveryEngine {
     private browserService: BrowserService;

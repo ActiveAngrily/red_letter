@@ -67,6 +67,90 @@ export const publishers: PublisherConfig[] = [
             requireIncludes: ['/article/'],
             excludeIncludes: ['/video/', '/hub/']
         }
+    },
+    {
+        id: 'guardian',
+        name: 'The Guardian',
+        entryPoints: [
+            'https://www.theguardian.com/world',
+            'https://www.theguardian.com/us-news'
+        ],
+        selectors: {
+            articleLink: 'a[href*="/202"]',
+            title: 'h1',
+            mainContent: '#maincontent, article, main',
+            paragraphs: 'p',
+        },
+        linkFilters: {
+            excludeIncludes: ['/live/', '/video/', '/audio/', '/gallery/', '/crosswords/']
+        }
+    },
+    {
+        id: 'cnn',
+        name: 'CNN',
+        entryPoints: [
+            'https://edition.cnn.com/world',
+            'https://edition.cnn.com/politics'
+        ],
+        selectors: {
+            articleLink: 'a[href*="/202"]',
+            title: 'h1',
+            mainContent: '.article__content, .article-body, article',
+            paragraphs: 'p.paragraph, p',
+        },
+        linkFilters: {
+            excludeIncludes: ['/video/', '/live-news/', '/gallery/']
+        }
+    },
+    {
+        id: 'aljazeera',
+        name: 'Al Jazeera',
+        entryPoints: [
+            'https://www.aljazeera.com/news/'
+        ],
+        selectors: {
+            articleLink: 'a[href*="/202"]',
+            title: 'h1',
+            mainContent: 'main, article',
+            paragraphs: 'p',
+        },
+        linkFilters: {
+            excludeIncludes: ['/programmes/', '/video/', '/podcasts/']
+        }
+    },
+    {
+        id: 'npr',
+        name: 'NPR',
+        entryPoints: [
+            'https://www.npr.org/sections/world/',
+            'https://www.npr.org/sections/politics/'
+        ],
+        selectors: {
+            articleLink: 'a[href*="/202"]',
+            title: 'h1',
+            mainContent: '#storytext, article, main',
+            paragraphs: 'p',
+        },
+        linkFilters: {
+            excludeIncludes: ['/podcasts/']
+        }
+    },
+    {
+        id: 'foxnews',
+        name: 'Fox News',
+        entryPoints: [
+            'https://www.foxnews.com/world',
+            'https://www.foxnews.com/politics'
+        ],
+        selectors: {
+            articleLink: 'a[href*="/world/"], a[href*="/politics/"]',
+            title: 'h1.headline, h1',
+            mainContent: '.article-body, article, main',
+            paragraphs: 'p',
+        },
+        linkFilters: {
+            excludeIncludes: ['/video.foxnews.com', '/category/']
+        }
     }
 ];
 
