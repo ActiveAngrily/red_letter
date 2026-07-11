@@ -1,0 +1,17 @@
+name: 1 - Start Pipeline (Commander)
+
+on:
+  schedule:
+    - cron: '0 */6 * * *' # Every 6 hours
+  workflow_dispatch: # Manual trigger
+
+jobs:
+  trigger-gather:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger News Aggregator Engine
+        run: |
+          curl -X POST https://api.github.com/repos/ActiveAngrily/news-aggregator-engine/dispatches \
+          -H 'Accept: application/vnd.github.v3+json' \
+          -H 'Authorization: token ${{ secrets.GITHUB_PAT }}' \
+          -d '{"event_type": "start-gathering", "client_payload": { "message": "Triggered by red-letter commander" }}'

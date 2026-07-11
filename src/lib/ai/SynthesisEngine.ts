@@ -1,5 +1,18 @@
 import { GoogleGenAI } from '@google/genai';
-import { ArticleCluster } from './ClusteringEngine';
+export interface ExtractedArticle {
+    url: string;
+    publisherId: string;
+    title: string;
+    content: string;
+    timestamp?: string;
+    imageUrl?: string;
+}
+
+export interface ArticleCluster {
+    id: string;
+    themeHeadline: string;
+    articles: ExtractedArticle[];
+}
 
 export interface SynthesizedArticle {
     title: string;
