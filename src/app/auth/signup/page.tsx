@@ -32,7 +32,7 @@ export default function SignupPage() {
             Join the Truth.
           </h1>
           <p className="font-body text-gray-500 mb-10 text-lg">
-            Create an account to save articles, manage your preferences, and access our objective archives.
+            Create an account to manage your preferences and access our objective archives.
           </p>
 
           <form action={handleSubmit} className="space-y-6">

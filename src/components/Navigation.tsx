@@ -68,7 +68,8 @@ export default function Navigation({ initialUser }: NavigationProps) {
 
   return (
     <>
-      <header className={`w-full flex flex-col bg-background z-40 sticky top-0 transition-all duration-300 ease-in-out ${isScrolled ? 'shadow-sm border-b border-border' : ''}`}>
+      <div className="h-[140px] md:h-[174px] w-full shrink-0" />
+      <header className={`w-full flex flex-col bg-background z-40 fixed top-0 transition-all duration-300 ease-in-out ${isScrolled ? 'shadow-sm border-b border-border' : ''}`}>
         {/* Tier 1: Utility & Brand */}
         <div className={`flex items-center justify-between px-4 md:px-8 max-w-[1400px] mx-auto w-full transition-all duration-300 ease-in-out ${isScrolled ? 'py-1 md:py-2' : 'py-3'}`}>
           <div className="flex items-center space-x-4 flex-1">
@@ -79,9 +80,7 @@ export default function Navigation({ initialUser }: NavigationProps) {
             >
               <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" /></svg>
             </button>
-            <button className="hidden md:block text-sm font-bold tracking-wider uppercase text-foreground hover:text-accent transition-colors">
-              Search
-            </button>
+
           </div>
           
           <div className="flex justify-center flex-shrink-0">
@@ -198,9 +197,7 @@ export default function Navigation({ initialUser }: NavigationProps) {
               ))}
             </ul>
             <div className="mt-8 pt-8 border-t border-border flex flex-col space-y-4">
-              <button className="w-full text-left text-lg font-bold uppercase tracking-wider text-foreground hover:text-accent transition-colors">
-                Search
-              </button>
+
               
               {!user ? (
                 <>

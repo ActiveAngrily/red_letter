@@ -1,97 +1,107 @@
 import Link from 'next/link';
 import { Article, FrontpageEdition, LayoutBlock } from '@/types/article';
 import BlockRenderer from '@/components/BlockRenderer';
-import { getLatestArticles } from '@/lib/server/queries';
+import { getLatestArticles, getLatestEdition } from '@/lib/server/queries';
 import { formatDistanceToNow } from 'date-fns';
 
-export default async function Home() {
-  const latestDbArticles = await getLatestArticles(20);
+export default async function Home({ searchParams }: { searchParams: Promise<{ category?: string }> }) {
+  const { category } = await searchParams;
+  let edition: FrontpageEdition;
+
+  const latestEditionDoc = await getLatestEdition();
+  const latestDbArticles = await getLatestArticles(200);
   
-  const realArticles: Omit<Article, 'displayMode'>[] = latestDbArticles.map((doc) => ({
-    id: doc.$id,
-    title: doc.title,
-    summary: doc.summary,
-    category: doc.category,
-    author: doc.author,
-    timePublished: formatDistanceToNow(new Date(doc.$createdAt), { addSuffix: true }),
-    imageUrl: doc.imageUrl
-  }));
-
-  const dynamicBlocks: LayoutBlock[] = [];
-  let currentIndex = 0;
-
-  if (realArticles.length > 0) {
-      // 1. HERO_PACKAGE (1 article)
-      const heroArticle = { ...realArticles[currentIndex++], displayMode: 'HERO' as const };
-      dynamicBlocks.push({
-          id: 'block-hero',
-          type: 'HERO_PACKAGE',
-          colSpan: 12,
-          articles: [heroArticle]
+  const articleMap = new Map<string, Omit<Article, 'displayMode'>>();
+  latestDbArticles.forEach(doc => {
+      articleMap.set(doc.$id, {
+          id: doc.$id,
+          title: doc.title,
+          summary: doc.summary,
+          category: doc.category,
+          author: doc.author,
+          timePublished: formatDistanceToNow(new Date(doc.$createdAt), { addSuffix: true }),
+          imageUrl: doc.imageUrl
       });
-  }
+  });
+  
+  if (latestEditionDoc) {
+      let layoutDataParsed;
+      try {
+          layoutDataParsed = JSON.parse(latestEditionDoc.layoutData);
+      } catch (e) {
+          layoutDataParsed = {};
+      }
 
-  // 2. FEATURE_GRID (up to 4 articles)
-  if (currentIndex < realArticles.length) {
-      const featureArticles = realArticles.slice(currentIndex, currentIndex + 4).map(a => ({ ...a, displayMode: 'FEATURE' as const }));
-      currentIndex += featureArticles.length;
-      dynamicBlocks.push({
-          id: 'block-features',
-          type: 'FEATURE_GRID',
-          sectionTitle: 'Top Stories',
-          colSpan: 12,
-          articles: featureArticles
+      // Check if it's the old array format or the new multi-category format
+      let layoutArray = [];
+      if (Array.isArray(layoutDataParsed)) {
+          layoutArray = !category ? layoutDataParsed : []; // Old format only had frontpage
+      } else {
+          const targetKey = category ? category.toLowerCase() : 'frontpage';
+          layoutArray = layoutDataParsed[targetKey] || layoutDataParsed['frontpage'] || [];
+      }
+      
+      const fullBlocks: LayoutBlock[] = layoutArray.map((block: any, index: number) => {
+          let colSpan = block.colSpan;
+          if (!colSpan) {
+              colSpan = 12;
+              if (block.type === 'OPINION_COLUMN' || block.type === 'COMPACT_STACK') colSpan = 4;
+              if (block.type === 'BRIEFING_STACK' || block.type === 'DOUBLE_BRIEFING_STACK') colSpan = 8;
+          }
+          
+          const blockArticles = (block.articles || [])
+              .map((id: string) => articleMap.get(id))
+              .filter(Boolean)
+              .map((article: any, i: number) => {
+                  let displayMode: 'HERO' | 'FEATURE' | 'LIST_ITEM' | 'OP_ED' | 'COMPACT_LIST_ITEM' = 'LIST_ITEM';
+                  if (block.type === 'HERO_PACKAGE' && i === 0) displayMode = 'HERO';
+                  else if (block.type === 'HERO_PACKAGE' && i > 0) displayMode = 'COMPACT_LIST_ITEM';
+                  else if (block.type === 'FEATURE_GRID' || block.type === 'DOUBLE_FEATURE_GRID') displayMode = 'FEATURE';
+                  else if (block.type === 'OPINION_COLUMN') displayMode = 'OP_ED';
+                  else if (block.type === 'COMPACT_STACK') displayMode = 'COMPACT_LIST_ITEM';
+                  
+                  return { ...article, displayMode };
+              });
+              
+          return {
+              id: block.id || `block-${index}`,
+              type: block.type,
+              sectionTitle: block.sectionTitle,
+              colSpan,
+              rowSpan: block.rowSpan,
+              articles: blockArticles
+          };
       });
-  }
 
-  // 3. OPINION_COLUMN (up to 3 articles) - We just use them as opinions for layout variety
-  if (currentIndex < realArticles.length) {
-      const opinionArticles = realArticles.slice(currentIndex, currentIndex + 3).map(a => ({ ...a, displayMode: 'OP_ED' as const }));
-      currentIndex += opinionArticles.length;
-      dynamicBlocks.push({
-          id: 'block-opinions',
-          type: 'OPINION_COLUMN',
-          sectionTitle: 'Analysis & Perspectives',
-          colSpan: 4,
-          articles: opinionArticles
-      });
-  }
+      const titlePrefix = category 
+          ? category.charAt(0).toUpperCase() + category.slice(1) + ' Edition'
+          : 'Evening Edition';
 
-  // 4. BRIEFING_STACK (Remaining articles)
-  if (currentIndex < realArticles.length) {
-      const briefingArticles = realArticles.slice(currentIndex).map(a => ({ ...a, displayMode: 'LIST_ITEM' as const }));
-      dynamicBlocks.push({
-          id: 'block-briefing',
-          type: 'BRIEFING_STACK',
-          sectionTitle: 'The Briefing',
-          colSpan: 8,
-          articles: briefingArticles
-      });
-  }
-
-  // Fallback if empty
-  if (dynamicBlocks.length === 0) {
-      dynamicBlocks.push({
-          id: 'block-empty',
-          type: 'HERO_PACKAGE',
-          colSpan: 12,
-          articles: [{
-              id: 'empty',
-              title: 'No articles generated yet.',
-              summary: 'Trigger the worker to generate the first edition.',
-              category: 'System',
-              author: 'Red Letter AI',
-              timePublished: 'Just now',
-              displayMode: 'HERO'
+      edition = {
+          editionNumber: latestEditionDoc.editionNumber,
+          publishedAt: `${titlePrefix} • ${new Date(latestEditionDoc.publishedAt).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`,
+          blocks: fullBlocks
+      };
+  } else {
+      edition = {
+          editionNumber: 1,
+          publishedAt: `Initial Edition • ${new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`,
+          blocks: [{
+              id: 'block-empty',
+              type: 'HERO_PACKAGE',
+              colSpan: 12,
+              articles: [{
+                  id: 'empty',
+                  title: 'No articles generated yet.',
+                  summary: 'Trigger the worker to generate the first edition.',
+                  category: 'System',
+                  author: 'Red Letter AI',
+                  timePublished: 'Just now',
+                  displayMode: 'HERO'
+              }]
           }]
-      });
+      };
   }
-
-  const edition: FrontpageEdition = {
-      editionNumber: 1404,
-      publishedAt: `Evening Edition • ${new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}`,
-      blocks: dynamicBlocks
-  };
 
   return (
     <>
@@ -108,7 +118,7 @@ export default async function Home() {
 
           {/* Layout Engine Renderer */}
           <div className="grid grid-cols-1 lg:grid-cols-12 grid-flow-dense gap-[1px] bg-border border-l border-r border-t border-border mb-16">
-            {edition.blocks.map(block => (
+            {edition.blocks.map((block: LayoutBlock) => (
               <BlockRenderer key={block.id} block={block} />
             ))}
           </div>

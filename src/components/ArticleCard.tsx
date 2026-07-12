@@ -65,20 +65,20 @@ export default function ArticleCard({ article, className = '' }: ArticleCardProp
 
     case 'LIST_ITEM':
       return (
-        <article className={`flex gap-3 items-center group ${className} p-2`}>
+        <article className={`flex flex-col group ${className} p-3`}>
           {article.imageUrl && (
-            <div className="w-16 h-16 md:w-20 md:h-20 shrink-0 bg-gray-100 overflow-hidden flex items-center justify-center aspect-square">
+            <div className="w-full mb-3 bg-gray-100 overflow-hidden aspect-[3/2]">
               <img 
                 src={article.imageUrl} 
                 alt={article.title} 
-                className="w-full h-full object-cover group-hover:scale-[1.05] transition-transform duration-500" 
+                className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-500" 
               />
             </div>
           )}
           <div className="flex flex-col flex-1">
-            <span className="font-sans text-[8px] font-bold uppercase tracking-widest text-accent mb-0.5">{article.category}</span>
+            <span className="font-sans text-[8px] font-bold uppercase tracking-widest text-accent mb-1">{article.category}</span>
             <Link href={`/article/${article.id}`}>
-              <h4 className="font-headline font-bold text-sm leading-snug text-foreground group-hover:text-foreground/70 transition-colors mb-1">
+              <h4 className="font-headline font-bold text-sm leading-snug text-foreground group-hover:text-foreground/70 transition-colors mb-1.5">
                 {article.title}
               </h4>
             </Link>

@@ -3,7 +3,7 @@ import ArticleCard from './ArticleCard';
 
 function HeroPackage({ block }: { block: LayoutBlock }) {
   const heroArticle = block.articles[0];
-  const sideArticles = block.articles.slice(1, 4);
+  const sideArticles = block.articles.slice(1);
 
   return (
     <section className="bg-background h-full flex flex-col">
@@ -12,15 +12,15 @@ function HeroPackage({ block }: { block: LayoutBlock }) {
           <h2 className="font-headline font-black text-xl tracking-tight text-foreground">{block.sectionTitle}</h2>
         </div>
       )}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-[1px] bg-border flex-1">
-        <div className="lg:col-span-8 bg-background flex flex-col h-full">
+      <div className="flex flex-col lg:flex-row gap-6 flex-1">
+        <div className="lg:w-[75%] bg-background flex flex-col h-full border-r border-border pr-6">
           {heroArticle && <ArticleCard article={heroArticle} className="h-full justify-center" />}
         </div>
         
-        <div className="lg:col-span-4 bg-background flex flex-col gap-[1px] bg-border h-full">
+        <div className="lg:w-[25%] bg-gray-50 dark:bg-[#161616] flex flex-col gap-4 h-full p-4">
           {sideArticles.map((art) => (
-            <div key={art.id} className="bg-background flex-1 flex flex-col justify-center">
-              <ArticleCard article={art} />
+            <div key={art.id} className="bg-transparent flex flex-col border-b border-border pb-4 last:border-b-0 last:pb-0">
+              <ArticleCard article={art} className="!p-0" />
             </div>
           ))}
         </div>
@@ -31,15 +31,15 @@ function HeroPackage({ block }: { block: LayoutBlock }) {
 
 function BriefingStack({ block }: { block: LayoutBlock }) {
   return (
-    <section className="bg-background h-full flex flex-col">
+    <section className="bg-background flex flex-col">
       {block.sectionTitle && (
-        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0">
+        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0 mb-4">
           <h2 className="font-headline font-black text-xl tracking-tight text-foreground">{block.sectionTitle}</h2>
         </div>
       )}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-[1px] bg-border flex-1">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 flex-1">
         {block.articles.map((art) => (
-          <div key={art.id} className="bg-background flex flex-col">
+          <div key={art.id} className="bg-background flex flex-col mb-6">
             <ArticleCard article={art} />
           </div>
         ))}
@@ -50,15 +50,15 @@ function BriefingStack({ block }: { block: LayoutBlock }) {
 
 function DoubleBriefingStack({ block }: { block: LayoutBlock }) {
   return (
-    <section className="bg-background h-full flex flex-col">
+    <section className="bg-background flex flex-col">
       {block.sectionTitle && (
-        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0">
+        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0 mb-4">
           <h2 className="font-headline font-black text-xl tracking-tight text-foreground">{block.sectionTitle}</h2>
         </div>
       )}
-      <div className="p-4 md:p-6 columns-1 md:columns-2 lg:columns-3 gap-6 md:gap-8 flex-1">
+      <div className="p-4 md:p-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 md:gap-8 flex-1">
         {block.articles.map((art) => (
-          <div key={art.id} className="break-inside-avoid mb-6">
+          <div key={art.id} className="mb-6 border-b border-border pb-6 last:border-b-0 last:pb-0">
             <ArticleCard article={art} className="!p-0" />
           </div>
         ))}
@@ -71,15 +71,15 @@ function FeatureGrid({ block }: { block: LayoutBlock }) {
   const cols = block.articles.length % 3 === 0 ? 'lg:grid-cols-3' : 'lg:grid-cols-4';
   
   return (
-    <section className="bg-background h-full flex flex-col">
+    <section className="bg-background flex flex-col h-full">
       {block.sectionTitle && (
-        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0">
+        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0 mb-4">
           <h2 className="font-headline font-black text-xl tracking-tight text-foreground">{block.sectionTitle}</h2>
         </div>
       )}
-      <div className={`grid grid-cols-1 md:grid-cols-2 ${cols} gap-[1px] bg-border flex-1`}>
+      <div className={`grid grid-cols-1 md:grid-cols-2 ${cols} gap-6 flex-1`}>
         {block.articles.map((art) => (
-          <div key={art.id} className="bg-background flex flex-col">
+          <div key={art.id} className="bg-background flex flex-col mb-6">
             <ArticleCard article={art} />
           </div>
         ))}
@@ -96,17 +96,17 @@ function DoubleFeatureGrid({ block }: { block: LayoutBlock }) {
   const cols = chunks.length % 3 === 0 ? 'lg:grid-cols-3' : 'lg:grid-cols-4';
 
   return (
-    <section className="bg-background h-full flex flex-col">
+    <section className="bg-background flex flex-col h-full">
       {block.sectionTitle && (
-        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0">
+        <div className="flex items-center px-4 py-2 border-b border-border bg-background shrink-0 mb-4">
           <h2 className="font-headline font-black text-xl tracking-tight text-foreground">{block.sectionTitle}</h2>
         </div>
       )}
-      <div className={`grid grid-cols-1 md:grid-cols-2 ${cols} gap-[1px] bg-border flex-1`}>
+      <div className={`grid grid-cols-1 md:grid-cols-2 ${cols} gap-6 flex-1`}>
         {chunks.map((pair, idx) => (
-          <div key={idx} className="flex flex-col gap-[1px] bg-border">
+          <div key={idx} className="flex flex-col gap-6 mb-6">
             {pair.map(art => (
-              <div key={art.id} className="bg-background flex flex-col flex-1">
+              <div key={art.id} className="bg-background flex flex-col flex-1 border-b border-border pb-6 last:border-b-0 last:pb-0">
                 <ArticleCard article={art} />
               </div>
             ))}
@@ -125,9 +125,9 @@ function OpinionColumn({ block }: { block: LayoutBlock }) {
           <h2 className="font-headline font-black text-xl tracking-tight text-foreground italic">{block.sectionTitle}</h2>
         </div>
       )}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-[1px] bg-border flex-1">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 flex-1 pt-4">
         {block.articles.map((art) => (
-          <div key={art.id} className="bg-gray-50 dark:bg-[#161616] flex flex-col">
+          <div key={art.id} className="bg-gray-50 dark:bg-[#161616] flex flex-col mb-6">
             <ArticleCard article={art} />
           </div>
         ))}
@@ -138,15 +138,15 @@ function OpinionColumn({ block }: { block: LayoutBlock }) {
 
 function CompactStack({ block }: { block: LayoutBlock }) {
   return (
-    <section className="bg-background h-full flex flex-col">
+    <section className="bg-background flex flex-col">
       {block.sectionTitle && (
         <div className="flex items-center px-3 py-1.5 border-b border-border bg-gray-50 dark:bg-[#161616] shrink-0">
           <h2 className="font-headline font-bold text-sm tracking-widest uppercase text-foreground">{block.sectionTitle}</h2>
         </div>
       )}
-      <div className="flex flex-col gap-[1px] bg-border flex-1">
+      <div className="flex flex-col gap-4 flex-1 mt-4">
         {block.articles.map((art) => (
-          <div key={art.id} className="bg-background flex flex-col">
+          <div key={art.id} className="bg-background flex flex-col border-b border-border pb-4 last:border-b-0 last:pb-0">
             <ArticleCard article={art} />
           </div>
         ))}

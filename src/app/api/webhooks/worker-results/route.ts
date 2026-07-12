@@ -44,6 +44,35 @@ export async function POST(request: Request) {
             }
         }
 
+        // Trigger the Chief Editor GitHub Action
+        const githubPat = process.env.GITHUB_PAT;
+        if (githubPat) {
+            try {
+                console.log('Triggering Chief Editor GitHub Action...');
+                const chiefEditorPayload = {
+                    event_type: 'start-chief-editor',
+                    client_payload: {}
+                };
+                const dispatchResponse = await fetch('https://api.github.com/repos/ActiveAngrily/news-aggregator-engine/dispatches', {
+                    method: 'POST',
+                    headers: {
+                        'Accept': 'application/vnd.github.v3+json',
+                        'Authorization': `token ${githubPat}`,
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify(chiefEditorPayload)
+                });
+                
+                if (!dispatchResponse.ok) {
+                    console.error('Failed to trigger Chief Editor:', await dispatchResponse.text());
+                } else {
+                    console.log('Successfully triggered Chief Editor.');
+                }
+            } catch (dispatchErr) {
+                console.error('Error triggering Chief Editor dispatch:', dispatchErr);
+            }
+        }
+
         return NextResponse.json({ 
             success: true, 
             message: `Processed ${articles.length} articles`,
