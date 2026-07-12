@@ -13,9 +13,8 @@ const defaultSections = [
   { name: 'Politics', id: 'politics' },
   { name: 'Business', id: 'business' },
   { name: 'Tech', id: 'tech' },
-  { name: 'Science', id: 'science' },
-  { name: 'Health', id: 'health' },
   { name: 'Sports', id: 'sports' },
+  { name: 'Culture', id: 'culture' },
 ];
 
 interface NavigationProps {
@@ -31,12 +30,15 @@ export default function Navigation({ initialUser }: NavigationProps) {
   const user = initialUser;
 
   useEffect(() => {
-    setMounted(true);
+    const timer = setTimeout(() => setMounted(true), 0);
     const handleScroll = () => {
       setIsScrolled(window.scrollY > 50);
     };
     window.addEventListener('scroll', handleScroll);
-    return () => window.removeEventListener('scroll', handleScroll);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('scroll', handleScroll);
+    };
   }, []);
 
   const getUserInitials = () => {
@@ -69,9 +71,9 @@ export default function Navigation({ initialUser }: NavigationProps) {
   return (
     <>
       <div className="h-[140px] md:h-[174px] w-full shrink-0" />
-      <header className={`w-full flex flex-col bg-background z-40 fixed top-0 transition-all duration-300 ease-in-out ${isScrolled ? 'shadow-sm border-b border-border' : ''}`}>
+      <header className={`w-full flex flex-col bg-background z-40 fixed top-0 transition-all duration-700 ease-in-out ${isScrolled ? 'shadow-sm border-b border-border' : ''}`}>
         {/* Tier 1: Utility & Brand */}
-        <div className={`flex items-center justify-between px-4 md:px-8 max-w-[1400px] mx-auto w-full transition-all duration-300 ease-in-out ${isScrolled ? 'py-1 md:py-2' : 'py-3'}`}>
+        <div className={`flex items-center justify-between px-4 md:px-8 max-w-[1400px] mx-auto w-full transition-all duration-700 ease-in-out ${isScrolled ? 'py-1 md:py-2' : 'py-3'}`}>
           <div className="flex items-center space-x-4 flex-1">
             <button 
               onClick={() => setIsMenuOpen(true)}
@@ -85,21 +87,23 @@ export default function Navigation({ initialUser }: NavigationProps) {
           
           <div className="flex justify-center flex-shrink-0">
             <Link href="/" className="flex justify-center items-center">
-              <div className={`relative overflow-hidden transition-all duration-300 ease-in-out ${isScrolled ? 'w-32 h-12 md:w-48 md:h-14' : 'w-48 h-20 md:w-72 md:h-28'}`}>
-                <Image 
-                  src="/logo_light.svg" 
-                  alt="The Daily" 
-                  fill
-                  className="dark:hidden object-contain object-center"
-                  priority
-                />
-                <Image 
-                  src="/logo_dark.svg" 
-                  alt="The Daily" 
-                  fill
-                  className="hidden dark:block object-contain object-center"
-                  priority
-                />
+              <div className={`flex items-center justify-center transition-all duration-700 ease-in-out ${isScrolled ? 'w-36 h-12 md:w-48 md:h-16' : 'w-48 h-16 md:w-72 md:h-24'}`}>
+                <div className={`relative shrink-0 w-48 h-16 md:w-72 md:h-24 transition-transform duration-700 ease-in-out origin-center ${isScrolled ? 'scale-[0.75] md:scale-[0.666]' : 'scale-100'}`}>
+                  <Image 
+                    src="/logo_redletter/logofull-light.svg" 
+                    alt="The Daily" 
+                    fill
+                    className="dark:hidden object-contain object-center"
+                    priority
+                  />
+                  <Image 
+                    src="/logo_redletter/logofull-dark.svg" 
+                    alt="The Daily" 
+                    fill
+                    className="hidden dark:block object-contain object-center"
+                    priority
+                  />
+                </div>
               </div>
             </Link>
           </div>
@@ -140,7 +144,7 @@ export default function Navigation({ initialUser }: NavigationProps) {
         </div>
 
         {/* Tier 2: Categories */}
-        <div className={`w-full transition-all duration-300 ease-in-out overflow-hidden border-b border-border ${isScrolled ? 'max-h-0 opacity-0 border-transparent' : 'max-h-24 opacity-100'}`}>
+        <div className={`w-full transition-all duration-700 ease-in-out overflow-hidden border-b border-border ${isScrolled ? 'max-h-0 opacity-0 border-transparent' : 'max-h-24 opacity-100'}`}>
           <nav className="w-full border-t border-border py-2 overflow-x-auto">
             <ul className="flex items-center justify-center space-x-6 md:space-x-8 px-4 max-w-[1400px] mx-auto min-w-max text-xs md:text-sm font-bold uppercase tracking-widest">
               {defaultSections.map((sec) => (

@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from 'react';
 import Link from 'next/link';
+import Image from 'next/image';
 import { signUpWithEmail } from '../actions';
 
 export default function SignupPage() {
@@ -118,14 +119,16 @@ export default function SignupPage() {
       {/* Right Column - Image */}
       <div className="hidden lg:block lg:w-[55%] relative bg-[#111111]">
         <div className="absolute inset-0 bg-black/20 z-10" />
-        <img 
+        <Image 
           src="https://images.unsplash.com/photo-1588681664899-f142ff2dc9b1?q=80&w=1974&auto=format&fit=crop" 
           alt="Vintage printing press and newspapers" 
+          fill
           className="absolute inset-0 w-full h-full object-cover opacity-80"
+          unoptimized
         />
         <div className="absolute bottom-12 left-12 right-12 z-20 text-white">
           <blockquote className="font-headline font-bold text-3xl md:text-4xl leading-tight mb-4">
-            "We must never confuse elegance with snobbery."
+            &quot;We must never confuse elegance with snobbery.&quot;
           </blockquote>
           <p className="font-sans font-bold uppercase tracking-widest text-accent text-sm">
             — Yves Saint Laurent

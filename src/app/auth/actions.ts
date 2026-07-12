@@ -97,3 +97,20 @@ export async function getLoggedInUser() {
     return null;
   }
 }
+
+export async function updateUserProfile(formData: FormData) {
+  const name = formData.get("name") as string;
+  
+  if (!name || name.trim() === "") {
+    return { error: "Name is required" };
+  }
+
+  try {
+    const { account } = await createSessionClient();
+    await account.updateName(name);
+    return { success: true };
+  } catch (error: any) {
+    console.error("Update profile error:", error);
+    return { error: error.message || "Failed to update profile" };
+  }
+}

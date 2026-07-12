@@ -41,25 +41,13 @@ export default async function ArticlePage({ params }: { params: Promise<{ id: st
 
                     <div className="flex flex-col md:flex-row md:items-center md:justify-between font-sans text-sm text-gray-500 border-t border-gray-200 dark:border-gray-800 pt-6">
                         <div className="mb-4 md:mb-0">
-                            By <span className="font-bold text-foreground">{article.author}</span>
+                            By <span className="font-bold text-foreground">{article.author.startsWith('OPINION:') ? article.author.replace('OPINION:', '').trim() : article.author}</span>
                         </div>
                         <time dateTime={article.$createdAt}>{publishDate}</time>
                     </div>
                 </header>
 
-                {/* Hero Image if exists */}
-                {article.imageUrl && (
-                    <figure className="mb-12">
-                        <img 
-                            src={article.imageUrl} 
-                            alt={article.title} 
-                            className="w-full h-auto aspect-video object-cover"
-                        />
-                        <figcaption className="text-right text-xs text-gray-400 mt-2 font-sans italic">
-                            Composite / Representative Image
-                        </figcaption>
-                    </figure>
-                )}
+
 
                 <div className="lg:flex lg:space-x-16 mt-16">
                     {/* Markdown Content */}

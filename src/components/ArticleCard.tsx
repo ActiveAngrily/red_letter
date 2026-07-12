@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import Image from 'next/image';
 import { Article } from '@/types/article';
 
 interface ArticleCardProps {
@@ -17,10 +18,11 @@ export default function ArticleCard({ article, className = '' }: ArticleCardProp
             </h2>
             {article.imageUrl && (
               <div className="w-full bg-gray-100 relative mb-3 overflow-hidden aspect-[2/1] md:aspect-[16/6]">
-                <img 
+                <Image 
                   src={article.imageUrl} 
-                  alt={article.title} 
-                  className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-700" 
+                  alt={article.title}
+                  fill
+                  className="object-cover group-hover:scale-[1.02] transition-transform duration-700" 
                 />
               </div>
             )}
@@ -42,11 +44,12 @@ export default function ArticleCard({ article, className = '' }: ArticleCardProp
       return (
         <article className={`flex flex-col group ${className} p-3`}>
           {article.imageUrl && (
-            <div className="w-full bg-gray-100 mb-2 overflow-hidden aspect-[2/1]">
-              <img 
+            <div className="w-full relative bg-gray-100 mb-2 overflow-hidden aspect-[2/1]">
+              <Image 
                 src={article.imageUrl} 
                 alt={article.title} 
-                className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-500" 
+                fill
+                className="object-cover group-hover:scale-[1.02] transition-transform duration-500" 
               />
             </div>
           )}
@@ -67,11 +70,12 @@ export default function ArticleCard({ article, className = '' }: ArticleCardProp
       return (
         <article className={`flex flex-col group ${className} p-3`}>
           {article.imageUrl && (
-            <div className="w-full mb-3 bg-gray-100 overflow-hidden aspect-[3/2]">
-              <img 
+            <div className="w-full relative mb-3 bg-gray-100 overflow-hidden aspect-[3/2]">
+              <Image 
                 src={article.imageUrl} 
                 alt={article.title} 
-                className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-500" 
+                fill
+                className="object-cover group-hover:scale-[1.02] transition-transform duration-500" 
               />
             </div>
           )}

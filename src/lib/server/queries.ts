@@ -17,11 +17,24 @@ export interface ArticleDocument {
     sources: string[];
 }
 
+export function normalizeCategory(category: string | undefined | null): string {
+    if (!category) return 'News';
+    const cat = category.toLowerCase();
+    if (cat.includes('sports') || cat.includes('breaking')) return 'Sports';
+    if (cat.includes('tech') || cat.includes('science')) return 'Tech';
+    if (cat.includes('business') || cat.includes('economy')) return 'Business';
+    if (cat === 'politics & world' || cat === 'politics') return 'Politics';
+    if (cat.includes('world')) return 'World';
+    if (cat.includes('culture') || cat.includes('arts')) return 'Culture';
+    if (cat.includes('india')) return 'India';
+    return category; // fallback
+}
+
 export async function getLatestArticles(limit: number = 10, categorySlug?: string): Promise<ArticleDocument[]> {
     try {
         const { databases } = await createAdminClient();
         // Since we can't be sure of DB indexes without console access, we fetch a larger batch
-        // and filter in-memory. In production with proper indexes, you'd use Query.equal('category', mappedCategory)
+        // and filter in-memory.
         const response = await databases.listDocuments(
             dbId,
             articlesCollectionId,
@@ -33,24 +46,15 @@ export async function getLatestArticles(limit: number = 10, categorySlug?: strin
         
         let docs = response.documents as unknown as ArticleDocument[];
         
+        // Normalize categories for all returned docs to match frontend single-word expectation
+        docs = docs.map(doc => ({
+            ...doc,
+            category: normalizeCategory(doc.category)
+        }));
+        
         if (categorySlug) {
-            // Map the slug from the URL to the exact category strings produced by AI writers
-            const categoryMap: Record<string, string> = {
-                'india': 'India',
-                'world': 'Politics & World',
-                'politics': 'Politics & World',
-                'business': 'Business & Economy',
-                'tech': 'Technology & Science',
-                'science': 'Technology & Science',
-                'health': 'Technology & Science', // Fallback or separate
-                'sports': 'Sports & Breaking',
-                'culture': 'Arts & Culture'
-            };
-            
-            const targetCategory = categoryMap[categorySlug.toLowerCase()];
-            if (targetCategory) {
-                docs = docs.filter(doc => doc.category === targetCategory);
-            }
+            const targetCategory = normalizeCategory(categorySlug).toLowerCase();
+            docs = docs.filter(doc => doc.category.toLowerCase() === targetCategory);
             docs = docs.slice(0, limit);
         }
         
@@ -69,7 +73,11 @@ export async function getArticleById(id: string): Promise<ArticleDocument | null
             articlesCollectionId,
             id
         );
-        return document as unknown as ArticleDocument;
+        const doc = document as unknown as ArticleDocument;
+        return {
+            ...doc,
+            category: normalizeCategory(doc.category)
+        };
     } catch (error) {
         console.error(`Failed to fetch article ${id}:`, error);
         return null;

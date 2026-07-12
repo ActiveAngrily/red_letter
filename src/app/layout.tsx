@@ -24,6 +24,12 @@ const lora = Lora({
 export const metadata: Metadata = {
   title: "Red Letter",
   description: "A highly polished, responsive news web app.",
+  icons: {
+    icon: [
+      { url: '/logo_redletter/logo-light.svg', media: '(prefers-color-scheme: light)' },
+      { url: '/logo_redletter/logo-dark.svg', media: '(prefers-color-scheme: dark)' },
+    ],
+  },
 };
 
 export default async function RootLayout({

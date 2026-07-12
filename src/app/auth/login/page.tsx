@@ -2,6 +2,7 @@
 
 import { useState, useTransition } from 'react';
 import Link from 'next/link';
+import Image from 'next/image';
 import { loginWithEmail } from '../actions';
 
 export default function LoginPage() {
@@ -95,7 +96,7 @@ export default function LoginPage() {
 
           <div className="mt-8 pt-8 border-t border-border">
             <p className="text-center font-sans text-sm text-gray-500">
-              Don't have an account?{' '}
+              Don&apos;t have an account?{' '}
               <Link href="/auth/signup" className="font-bold text-foreground hover:text-accent transition-colors">
                 Sign up
               </Link>
@@ -107,14 +108,16 @@ export default function LoginPage() {
       {/* Right Column - Image */}
       <div className="hidden lg:block lg:w-[55%] relative bg-[#111111]">
         <div className="absolute inset-0 bg-black/20 z-10" />
-        <img 
+        <Image 
           src="https://images.unsplash.com/photo-1504711434969-e33886168f5c?q=80&w=2070&auto=format&fit=crop" 
           alt="Vintage printing press and newspapers" 
+          fill
           className="absolute inset-0 w-full h-full object-cover opacity-80"
+          unoptimized
         />
         <div className="absolute bottom-12 left-12 right-12 z-20 text-white">
           <blockquote className="font-headline font-bold text-3xl md:text-4xl leading-tight mb-4">
-            "Journalism is printing what someone else does not want printed: everything else is public relations."
+            &quot;Journalism is printing what someone else does not want printed: everything else is public relations.&quot;
           </blockquote>
           <p className="font-sans font-bold uppercase tracking-widest text-accent text-sm">
             — George Orwell
