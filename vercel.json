@@ -1,8 +1,2 @@
 {
-  "crons": [
-    {
-      "path": "/api/trigger-worker",
-      "schedule": "0 */6 * * *"
-    }
-  ]
 }
