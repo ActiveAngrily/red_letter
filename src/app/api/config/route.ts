@@ -6,8 +6,8 @@ export async function GET(request: Request) {
         const { searchParams } = new URL(request.url);
         const branch = searchParams.get('branch') || 'main';
         
-        // If the query parameter specifies 'main' or the Vercel env is production, treat as production
-        const isProduction = branch === 'main' || process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+        // If branch=staging is explicitly passed, force staging. Otherwise check Vercel env.
+        const isProduction = branch === 'staging' ? false : (branch === 'main' || process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production');
         
         const allPublishers = payloadData.publishers || [];
         
