@@ -4,6 +4,8 @@ import BlockRenderer from '@/components/BlockRenderer';
 import { getLatestArticles, getLatestEdition } from '@/lib/server/queries';
 import { formatDistanceToNow } from 'date-fns';
 
+export const dynamic = 'force-dynamic';
+
 export default async function Home({ searchParams }: { searchParams: Promise<{ category?: string }> }) {
   const { category } = await searchParams;
   let edition: FrontpageEdition;
