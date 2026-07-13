@@ -27,9 +27,9 @@ export async function GET(request: Request) {
                 maxUrlsPerPublisher,
                 collectionId
             },
-            aiWriters: payloadData.aiWriters || [],
-            returnWebhookUrl: payloadData.returnWebhookUrl || '',
-            authKey: process.env.WORKER_SECRET_KEY || payloadData.authKey || ''
+            aiWriters: (payloadData as any).aiWriters || [],
+            returnWebhookUrl: (payloadData as any).returnWebhookUrl || '',
+            authKey: process.env.WORKER_SECRET_KEY || (payloadData as any).authKey || ''
         };
 
         return NextResponse.json(payload);
