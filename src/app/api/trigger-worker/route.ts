@@ -149,13 +149,21 @@ export async function POST(request: Request) {
             }
         ];
         
+        const isProduction = process.env.VERCEL_ENV === 'production' || process.env.NODE_ENV === 'production';
+        const targetPublishers = isProduction ? publishers : publishers.filter(p => ['cnn', 'bbc', 'reuters', 'theguardian', 'aljazeera'].includes(p.id));
+        const targetBranch = isProduction ? 'main' : 'staging';
+        const collectionId = isProduction ? 'articles' : 'articles_staging';
+        const maxUrlsPerPublisher = isProduction ? 60 : 5;
+
         const payload = {
             event_type: 'start-gathering',
             client_payload: {
-                publishers,
+                branch: targetBranch,
+                publishers: targetPublishers,
                 parameters: {
                     similarityThreshold: 0.82,
-                    maxUrlsPerPublisher: 60
+                    maxUrlsPerPublisher,
+                    collectionId
                 },
                 aiWriters: [
                     {
