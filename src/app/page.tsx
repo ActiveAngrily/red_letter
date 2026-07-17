@@ -11,7 +11,7 @@ export default async function Home({ searchParams }: { searchParams: Promise<{ c
   let edition: FrontpageEdition;
 
   const latestEditionDoc = await getLatestEdition();
-  const latestDbArticles = await getLatestArticles(200);
+  const latestDbArticles = await getLatestArticles(100);
   
   const articleMap = new Map<string, Omit<Article, 'displayMode'>>();
   latestDbArticles.forEach(doc => {
