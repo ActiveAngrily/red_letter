@@ -8,7 +8,7 @@ export async function GET() {
         const isStaging = process.env.VERCEL_GIT_COMMIT_REF === 'staging' || process.env.VERCEL_ENV === 'preview';
         
         let articlesError = null;
-        let articles = [];
+        let articles: any[] = [];
         try {
             articles = await getLatestArticles(100);
         } catch (e: any) {
