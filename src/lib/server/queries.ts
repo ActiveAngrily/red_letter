@@ -2,8 +2,9 @@ import { createAdminClient } from './appwrite';
 import { Query } from 'node-appwrite';
 
 const dbId = process.env.NEXT_PUBLIC_APPWRITE_DATABASE_ID!;
-const articlesCollectionId = process.env.NEXT_PUBLIC_APPWRITE_ARTICLES_COLLECTION_ID!;
-const editionsCollectionId = process.env.NEXT_PUBLIC_APPWRITE_EDITIONS_COLLECTION_ID!;
+const isStaging = process.env.NEXT_PUBLIC_VERCEL_GIT_COMMIT_REF === 'staging' || process.env.VERCEL_ENV === 'preview';
+const articlesCollectionId = isStaging ? 'articles_staging' : (process.env.NEXT_PUBLIC_APPWRITE_ARTICLES_COLLECTION_ID || 'articles');
+const editionsCollectionId = isStaging ? 'editions_staging' : (process.env.NEXT_PUBLIC_APPWRITE_EDITIONS_COLLECTION_ID || 'editions');
 
 export interface ArticleDocument {
     $id: string;
