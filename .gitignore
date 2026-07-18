@@ -48,3 +48,5 @@ page_tsx.diff
 server.log
 .agents/
 skills-lock.json
+
+HANDOFF.md
