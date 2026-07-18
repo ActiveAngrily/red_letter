@@ -1,0 +1,25 @@
+import { Client, Databases, Query } from 'node-appwrite';
+
+async function run() {
+    try {
+        const client = new Client()
+            .setEndpoint(process.env.NEXT_PUBLIC_APPWRITE_ENDPOINT!)
+            .setProject(process.env.NEXT_PUBLIC_APPWRITE_PROJECT!)
+            .setKey(process.env.APPWRITE_API_KEY!);
+        const databases = new Databases(client);
+
+        console.log("Fetching articles...");
+        const response = await databases.listDocuments(
+            process.env.NEXT_PUBLIC_APPWRITE_DATABASE_ID!,
+            'articles_staging',
+            [
+                Query.orderDesc('$createdAt'),
+                Query.limit(100)
+            ]
+        );
+        console.log("Success! Got", response.documents.length, "articles");
+    } catch (e: any) {
+        console.error("FAILED:", e.message);
+    }
+}
+run();
