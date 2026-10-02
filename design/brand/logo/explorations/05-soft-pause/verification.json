@@ -1,0 +1,55 @@
+{
+  "wordmark": "Outlined, no clips or external references; identical theme geometry",
+  "compact": "Outlined, no clips or external references; identical theme geometry",
+  "compact-16": "Outlined, no clips or external references; identical theme geometry",
+  "alternatives/upright-wordmark": "Outlined, no clips or external references; identical theme geometry",
+  "alternatives/upright-compact": "Outlined, no clips or external references; identical theme geometry",
+  "exact_wordmark_initial_in_compact": true,
+  "four_new_face_joins_tangent_continuous": true,
+  "native_png_dimensions": {
+    "previews/compact-mono-64.png": [
+      64,
+      64
+    ],
+    "previews/compact-mono-32.png": [
+      32,
+      32
+    ],
+    "previews/compact-mono-16.png": [
+      16,
+      16
+    ],
+    "previews/compact-light-64.png": [
+      64,
+      64
+    ],
+    "previews/compact-light-32.png": [
+      32,
+      32
+    ],
+    "previews/compact-light-16.png": [
+      16,
+      16
+    ],
+    "previews/compact-dark-64.png": [
+      64,
+      64
+    ],
+    "previews/compact-dark-32.png": [
+      32,
+      32
+    ],
+    "previews/compact-dark-16.png": [
+      16,
+      16
+    ]
+  },
+  "nearest_neighbor_is_exact": true,
+  "circle_radial_clearance_128unit_frame": {
+    "standard": 11.92,
+    "small": 7.325
+  },
+  "presentation_links_resolve": true,
+  "preserved_existing_files_checked": 306,
+  "reader_recognition": "Requires audience feedback; no reader test claimed"
+}

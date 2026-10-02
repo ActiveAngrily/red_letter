@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Red Letter — RL editorial stamp</title>
+  <desc id="desc">A strong slab-serif R shares its upright with a coral L, joining journalistic authority with a distinctive modern accent.</desc>
+  <g id="icon">
+    <path fill="#242325" fill-rule="evenodd" d="M64 72H242C330 72 382 110 382 184C382 236 354 266 310 280L422 388H448V440H336L208 288H180V388H212V440H64V388H96V124H64ZM180 128V236H234C278 236 296 218 296 182C296 146 274 128 234 128Z"/>
+    <path fill="#FF3962" d="M96 272H180V388H280V440H64V388H96Z"/>
+  </g>
+</svg>

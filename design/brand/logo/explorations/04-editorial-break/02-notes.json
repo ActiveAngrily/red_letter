@@ -1,0 +1,18 @@
+{
+  "name": "Soft Pause",
+  "direction": "Lowercase editorial rhythm",
+  "weight": 610,
+  "opsz": 20,
+  "premise": "Lowercase lettering makes the name conversational; a detached r terminal supplies the pause.",
+  "detail": "Only the first r is modified. Its rounded shoulder terminal carries coral, separated by a narrow vertical opening. An actual word space keeps \u201cred letter\u201d immediately readable.",
+  "heritage": "Retains the originals\u2019 lowercase voice and localized coral contrast. The round terminal is a typographic echo of their round shapes, without introducing a badge.",
+  "strengths": [
+    "A softer reading rhythm for a publication browsed casually on mobile.",
+    "The compact r repeats the exact terminal idea from the wordmark."
+  ],
+  "questions": [
+    "Does the detached terminal read as a deliberate r detail rather than a nearby dot?",
+    "Does the lowercase voice carry enough authority for the publication\u2019s masthead?"
+  ],
+  "small": "64/32px use the wordmark r. At 16px, Newsreader 700/opsz 14 and a wider terminal separation compensate for the lowercase shoulder\u2019s small scale."
+}

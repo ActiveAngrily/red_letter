@@ -1,0 +1,19 @@
+{
+  "name": "Letterspace",
+  "territory": "Geometry within the name",
+  "premise": "A shared opening becomes part of the publication name itself: the first e is built from a broad ink body and a smaller coral upper curve. The same letter is the compact signature.",
+  "from_shared_ground": "Two opposing curved bodies hold an open counter and remain separated by a clear seam. The shared space becomes the reading space inside a letter.",
+  "from_original": "A larger lower-left ink mass meets a smaller upper-right coral curve. Bold lowercase Manrope echoes the original lettering while the circular e translates the overlapping-disc relationship.",
+  "detail": "The coral cap is raised slightly above the larger body, giving the customized e a staggered circular silhouette. Its horizontal bar makes the circular device part of readable type.",
+  "typography": "Lowercase Manrope 720, with a custom first e and -4-unit tracking at 160-unit size. Other glyphs come from the supplied font. Letter weight, custom-e balance, and spacing remain exploratory.",
+  "strengths": [
+    "The name carries the visual idea without a separate symbol competing for attention.",
+    "The compact mark is an exact extraction from the wordmark.",
+    "The heavy lowercase voice has a visible relationship to the original full logos."
+  ],
+  "risks": [
+    "The custom e needs to match the remaining letters in weight and optical height.",
+    "An e alone identifies a letter before it identifies Red Letter; recognition depends on repeated use with the full name.",
+    "The split at the top is subtle at 16px, and the coral curve could read as a loading segment."
+  ]
+}

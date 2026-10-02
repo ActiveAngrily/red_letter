@@ -1,0 +1,18 @@
+{
+  "name": "Open Joint",
+  "direction": "Refined Editorial Break",
+  "weight": 650,
+  "opsz": 24,
+  "premise": "A quieter weight and a clearer open joint give the title-case masthead its signature.",
+  "detail": "The R retains its bowl and upright. A 4-unit opening separates the curved coral leg; closer R\u2013e spacing keeps the custom initial in the reading rhythm.",
+  "heritage": "Carries the originals\u2019 decisive coral accent into the letter itself. The single-line serif structure develops the existing Editorial Break concept.",
+  "strengths": [
+    "The full name leads, with no companion symbol to explain.",
+    "The open joint remains visible when the leg is printed in the same color as the body."
+  ],
+  "questions": [
+    "Is the cut memorable enough to distinguish the masthead within the serif news category?",
+    "Should the curved leg become straighter, or does its warmth belong to the name?"
+  ],
+  "small": "64/32px use the masthead R. At 16px, Newsreader 700/opsz 18, a wider opening and larger optical footprint preserve the bowl and leg."
+}

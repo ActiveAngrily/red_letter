@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Red Letter — Quotation Seal</title>
+  <desc id="desc">An ink circle with two open quotation counters, overlapped by a coral editorial seal.</desc>
+  <g id="icon">
+    <path fill="#242325" fill-rule="evenodd" d="M222 132a158 158 0 1 0 0 316 158 158 0 1 0 0-316Z M170 260c-19 0-34 15-34 34s15 34 34 34h5c-3 15-14 25-29 28v18c32-4 58-32 58-63v-17c0-19-15-34-34-34Z M266 260c-19 0-34 15-34 34s15 34 34 34h5c-3 15-14 25-29 28v18c32-4 58-32 58-63v-17c0-19-15-34-34-34Z"/>
+    <circle cx="348" cy="164" r="100" fill="#FF3962"/>
+  </g>
+</svg>

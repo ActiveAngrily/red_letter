@@ -1,0 +1,16 @@
+{
+  "name": "Insertion",
+  "territory": "Publishing gesture",
+  "premise": "A proofreader’s insertion caret turns into a returning baseline: a place for useful added context. The gesture connects Red Letter to reading and making information understandable without suggesting a guarantee of accuracy or human review.",
+  "typography": "Manrope 650 in title case: a clear, comfortable name beside the wide gesture. The icon’s horizontal return sits near the wordmark baseline, pointing toward the name. The compact mark preserves the same construction.",
+  "detail": "A deliberately low caret opens into a broad horizontal return on its right. The coral endpoint belongs to the same continuous silhouette; the shape retains its asymmetry in one colour. The return creates a landing for additional context and can be carried into article margins or explanatory passages.",
+  "strengths": [
+    "The insertion and return gesture has a natural purpose beside added context on editorial pages and story cards.",
+    "The low silhouette, broad endpoint and open interior remain clear at small mobile sizes.",
+    "The name remains immediately readable and uses the chosen contemporary website typeface."
+  ],
+  "risks": [
+    "An isolated caret can still evoke a roof; repeated placement beside explanatory additions will establish its publishing meaning.",
+    "The wide proportion requires consistent compact placement; squeezing it into a tall shape would lose the editorial return."
+  ]
+}

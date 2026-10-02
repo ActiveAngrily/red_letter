@@ -1,0 +1,8 @@
+<svg viewBox="0 0 512 512" role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="title">Red Letter — Counterpoint</title>
+  <desc id="desc">A large lower-left ink bracket interlocks with a smaller upper-right coral bracket around a shared open space.</desc>
+  <g id="icon">
+    <path fill="#242325" d="M256 96H232C134 96 56 174 56 272C56 370 134 448 232 448H304V368H232C178 368 136 326 136 272C136 224 178 208 232 208H336V160H256Z" />
+    <path fill="#242325" d="M240 64H320C392 64 448 120 448 192C448 264 392 320 320 320H208V256H320C356 256 384 228 384 192C384 144 356 112 320 112H240Z" />
+  </g>
+</svg>

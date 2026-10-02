@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">Red Letter — Folded Edition, dark theme</title>
+  <desc id="description">A bold blush edition with an open centre and a detached coral page fold.</desc>
+  <g id="icon">
+    <path fill="#FFDDDD" fill-rule="evenodd" d="M80 80H288L432 224V432H80ZM152 152V360H360V256L256 152Z"/>
+    <path fill="#FF3962" d="M320 80H432V192Z"/>
+  </g>
+</svg>

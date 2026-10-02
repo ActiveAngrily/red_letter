@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">Red Letter — Room Between</title>
+  <desc id="description">A larger lower-left ink curve and a smaller upper-right coral curve face one open reading space.</desc>
+  <g id="icon">
+    <path fill="#242325" d="M91.549 163.549A176 176 0 1 0 386.003 333.552L329.358 323.362A100 92 0 0 1 181.369 209.119Z"/>
+    <path fill="#FF3962" d="M192 176A136 136 0 1 1 445.779 244L371.619 239.982A100 92 0 0 0 229.738 164.620Z"/>
+  </g>
+</svg>

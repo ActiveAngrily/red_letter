@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 512" role="img" aria-labelledby="title description">
+  <title id="title">Red Letter — Insertion, full identity</title>
+  <desc id="description">A low editorial insertion gesture with a coral horizontal return beside the Red Letter name in Manrope.</desc>
+  <g id="icon" transform="translate(48 132) scale(.5)">
+    <path fill="#242325" d="M64 344L224 160H288L361 256L313 344L256 242L176 344Z"/>
+    <path fill="#FF3962" d="M360 256H448V344H312Z"/>
+  </g>
+  <g id="wordmark">
+    <text font-family="Manrope" font-weight="650" font-size="122" x="328" y="303" fill="#242325">Red Letter</text>
+  </g>
+</svg>

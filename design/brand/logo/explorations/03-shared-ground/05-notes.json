@@ -1,0 +1,18 @@
+{
+  "name": "Open Edition",
+  "territory": "Stacked editorial composition",
+  "premise": "The publication's name occupies the shared reading space itself: two broad shoulders open around a strong, staggered two-line masthead.",
+  "from_shared_ground": "Two opposing curved shoulders, flat inner terminals, generous common space, and substantial fills supply the framing idea. They separate around the name in the full signature and come closer around an open center in the compact mark.",
+  "from_original": "Lowercase red sits above and to the right of letter, with near-aligned right edges. A smaller coral form occupies the upper right, opposed by a larger ink form below left; curved outer shoulders carry the original circular character without placing an unchanged disc behind the name.",
+  "typography": "Manrope 800, lowercase, with restrained negative tracking and a deliberately staggered stack. Its substantial letterforms revisit the original's emphatic modern voice within the approved website typography family.",
+  "detail": "The larger lower-left shoulder has a 96-unit band and the smaller upper-right shoulder an 80-unit band. Their inner faces open around the name instead of enclosing it in a badge. The compact companion retains the same two paths, brought closer together to preserve a broad central space.",
+  "strengths": [
+    "The original stacked silhouette, scale hierarchy, and coral placement are immediately present alongside Shared Ground's opposing open forms.",
+    "The brand name is the largest feature; the curves contribute a distinct frame rather than competing with the lettering.",
+    "Broad bands and a large compact opening remain visible in one color and at small avatar sizes."
+  ],
+  "risks": [
+    "A 50px header reduces the two-line name to roughly 9\u201311px x-height. The supplied mobile example uses an 86px logo area, giving roughly 16\u201319px x-height; a more compact header layout remains open for refinement.",
+    "Without the name, the companion's opposing quarters can still suggest exchange or a pair of brackets; the open masthead composition supplies its editorial character."
+  ]
+}
