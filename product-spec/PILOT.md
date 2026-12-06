@@ -6,7 +6,7 @@ Run a complete local publication backend with Docker Compose and no cloud accoun
 
 ## Architecture and REST contract
 
-Use one Python image with separate reader and publisher processes, FastAPI for REST and generated OpenAPI, and PostgreSQL for persistence. The public reader has a database role limited to reads. The publisher has a writer role and a private management API with bearer authentication. The same image runs ordered migrations as a one-shot service. Bind the reader to loopback during the pilot and keep the database private. Expose the management API only on loopback in the local profile.
+Use one Rust image with separate reader, publisher, scheduler, and migration processes. Axum serves REST, Tokio drives async work, SQLx connects to PostgreSQL, and the checked-in OpenAPI contracts supply both API documentation and publisher validation. The public reader has a database role limited to reads. The publisher has a writer role and a private management API with bearer authentication. The same image runs ordered migrations as a one-shot service. Bind the reader to loopback during the pilot and keep the database private. Expose the management API only on loopback in the local profile.
 
 ### Reader contract
 
@@ -85,3 +85,5 @@ Four review passes covered the product contract, deployment, PostgreSQL consiste
 ## Local verification on 6 December 2026
 
 The final Compose build passed on the local Apple Silicon Docker Desktop host. A fresh-volume smoke run exercised scheduler activation, edition rejection and replay, concurrent article replay, legacy aliases, article revisions and withdrawals, live links, and partial catch-up invalidation. The seeded edition survived a reader restart. A PostgreSQL custom-format backup restored to a separate local database and still contained the published edition. One warm check of the seeded edition endpoint returned 56.5 ms p95 over 100 requests at 20 concurrent clients. Repeat with realistic content, cold reads, and Azure staging before using the number for capacity planning.
+
+The Rust port passed contract and UTC slot unit tests, preserved the existing edition, India section, article and catch-up JSON during cutover, and passed a fresh-volume REST smoke with Rust role provisioning and scheduler activation. The latency measurement above is from the original pilot.

@@ -6,7 +6,7 @@ This folder is the working source of truth for defining Red Letter before fronte
 
 ## Current status
 
-**Stages 1 and 2 complete. First-release scope is accepted in DEC-019. Stage 3 reader journeys are approved in DEC-020. Stage 4 product rules are complete in DEC-021. Stage 5 brand rules are documented. Stages 6 and 7 define frontend requirements and the implementation handoff. DEC-022 selects a local Docker Compose backend with PostgreSQL and a publishing worker, followed by Azure migration. The local REST backend and staged edition scheduler have been implemented. The [pilot plan](PILOT.md) tracks live sourcing, frontend integration, and Azure migration.**
+**Stages 1 and 2 complete. First-release scope is accepted in DEC-019. Stage 3 reader journeys are approved in DEC-020. Stage 4 product rules are complete in DEC-021. Stage 5 brand rules are documented. Stages 6 and 7 define frontend requirements and the implementation handoff. DEC-022 selects a local Docker Compose backend with PostgreSQL and a publishing worker, followed by Azure migration. The local REST backend and staged edition scheduler use Rust (DEC-023). The [pilot plan](PILOT.md) tracks live sourcing, frontend integration, and Azure migration.**
 
 The product concept has not been settled. Product-facing brand rules and the frontend specification are not complete or approved for implementation. No frontend build work or build delegation has started.
 

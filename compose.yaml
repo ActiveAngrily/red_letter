@@ -8,18 +8,12 @@ x-backend: &backend
 
 services:
   db:
-    image: red-letter-postgres:local
-    build:
-      context: .
-      dockerfile: backend/Postgres.Dockerfile
+    image: postgres:17
     restart: unless-stopped
     environment:
       POSTGRES_DB: red_letter
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python3 -m backend.local_env first}
-      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?Run python3 -m backend.local_env first}
-      DB_READER_PASSWORD: ${DB_READER_PASSWORD:?Run python3 -m backend.local_env first}
-      DB_PUBLISHER_PASSWORD: ${DB_PUBLISHER_PASSWORD:?Run python3 -m backend.local_env first}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate .env as documented in backend/README.md}
     volumes:
       - database:/var/lib/postgresql/data
     healthcheck:
@@ -30,9 +24,13 @@ services:
 
   migrate:
     <<: *backend
-    command: ["python", "-m", "backend.migrate"]
+    command: ["migrate"]
     environment:
-      DATABASE_URL: postgresql://red_letter_owner:${DB_OWNER_PASSWORD}@db/red_letter
+      DATABASE_URL: postgresql://red_letter_owner:${DB_OWNER_PASSWORD:?Generate .env as documented in backend/README.md}@db/red_letter
+      BOOTSTRAP_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db/red_letter
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD}
+      DB_READER_PASSWORD: ${DB_READER_PASSWORD:?Generate .env as documented in backend/README.md}
+      DB_PUBLISHER_PASSWORD: ${DB_PUBLISHER_PASSWORD:?Generate .env as documented in backend/README.md}
     depends_on:
       db:
         condition: service_healthy
@@ -40,7 +38,7 @@ services:
   reader:
     <<: *backend
     restart: unless-stopped
-    command: ["uvicorn", "backend.app:reader_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]
+    command: ["reader"]
     environment:
       DATABASE_URL: postgresql://red_letter_reader:${DB_READER_PASSWORD}@db/red_letter
     ports:
@@ -49,7 +47,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/ready', timeout=2)"]
+      test: ["CMD", "red-letter", "probe", "http://127.0.0.1:8080/ready"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -57,17 +55,19 @@ services:
   publisher:
     <<: *backend
     restart: unless-stopped
-    command: ["uvicorn", "backend.app:publisher_app", "--factory", "--host", "0.0.0.0", "--port", "8081"]
+    command: ["publisher"]
     environment:
       DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
-      PUBLISHER_TOKEN: ${PUBLISHER_TOKEN:?Run python3 -m backend.local_env first}
+      PUBLISHER_TOKEN: ${PUBLISHER_TOKEN:?Generate .env as documented in backend/README.md}
+      PUBLISHER_URL: http://127.0.0.1:8081
+      READER_URL: http://reader:8080
     ports:
       - "127.0.0.1:${PUBLISHER_PORT:-8081}:8081"
     depends_on:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8081/ready', timeout=2)"]
+      test: ["CMD", "red-letter", "probe", "http://127.0.0.1:8081/ready"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -75,7 +75,7 @@ services:
   scheduler:
     <<: *backend
     restart: unless-stopped
-    command: ["python", "-m", "backend.scheduler"]
+    command: ["scheduler"]
     environment:
       DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
     depends_on:

@@ -1,5 +1,9 @@
 # Specification changelog
 
+## 2026-12-06 — Port the pilot backend to Rust
+
+- Replaced the Python backend with one Rust binary for reading, publishing, scheduling, role provisioning, migrations, and local tools. Preserved the REST paths and PostgreSQL schema.
+
 - DEC-022 replaces Appwrite with a local Docker Compose stack and defers Azure deployment until local validation.
 
 ## 2026-12-06 — Draft the implementation handoff

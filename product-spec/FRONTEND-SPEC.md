@@ -8,7 +8,7 @@ Use Next.js App Router, React, and TypeScript, following the existing reader sta
 
 ### Local backend and Azure migration
 
-The Compose pilot runs separate reader REST API, publisher REST API, scheduler, and PostgreSQL services, with a one-shot migrator. The future Next.js proxy calls the reader API from a server-only adapter. Publish reader and publisher HTTP ports on loopback for development and keep PostgreSQL private. See [PILOT.md](PILOT.md) for the route contract, bootstrap steps, and pilot gates.
+The Compose pilot runs separate Rust reader REST API, publisher REST API, and scheduler services, with PostgreSQL and a one-shot Rust migrator. The future Next.js proxy calls the reader API from a server-only adapter. Publish reader and publisher HTTP ports on loopback for development and keep PostgreSQL private. See [PILOT.md](PILOT.md) for the route contract, bootstrap steps, and pilot gates.
 
 Appwrite remains a legacy export source for data worth retaining. Preserve imported public article IDs or record aliases and validate representative old URLs against the local stack. The new runtime has no Appwrite dependency.
 

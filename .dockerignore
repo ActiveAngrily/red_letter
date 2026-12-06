@@ -2,3 +2,4 @@
 !backend
 !backend/**
 backend/**/__pycache__
+backend/target

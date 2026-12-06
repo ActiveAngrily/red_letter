@@ -1,0 +1,13 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Red Letter API</title>
+<h1>Red Letter API</h1><p><a href="/openapi.json">OpenAPI schema</a></p><ul id="routes"></ul>
+<script>
+fetch('/openapi.json').then(response => response.json()).then(schema => {
+  for (const [path, methods] of Object.entries(schema.paths)) {
+    for (const method of Object.keys(methods)) {
+      const item = document.createElement('li');
+      item.textContent = method.toUpperCase() + ' ' + path;
+      document.querySelector('#routes').append(item);
+    }
+  }
+});
+</script></html>

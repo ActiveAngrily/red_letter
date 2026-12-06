@@ -207,3 +207,9 @@ Existing approvals, process instructions, user clarifications, and superseded pr
 - **Decision:** The user chose a full backend replacement using local Docker containers, followed by a later migration to Azure using their student account.
 - **Implementation direction:** Docker Compose runs the Next.js reader, publishing worker, and PostgreSQL. Preserve imported article IDs or aliases and keep legacy Appwrite outside the new runtime.
 - **Deployment:** Validate the local stack and database restore first. Confirm Azure student-account eligibility and costs before provisioning.
+
+## DEC-023 — Standardize the backend runtime on Rust
+
+- **Direction:** The user selected Rust for the backend infrastructure. Use one binary for Axum REST services, the edition scheduler, migrations, local tooling, and integration checks.
+- **Compatibility:** Keep the PostgreSQL schema and durable IDs. Keep the v1 HTTP paths and response shapes. Retain Compose and PostgreSQL as deployment and storage infrastructure.
+- **Follow-through:** Connect RSS, synthesis, and Azure in the later pilot phases using Rust components and the existing publishing API.

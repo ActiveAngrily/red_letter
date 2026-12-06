@@ -1,0 +1,338 @@
+mod cli;
+mod contract;
+mod publication;
+mod reader;
+
+use anyhow::{Context, Result, bail};
+use axum::{
+    Json,
+    extract::DefaultBodyLimit,
+    http::{StatusCode, header},
+    middleware,
+    response::{Html, IntoResponse, Response},
+    routing::get,
+};
+use chrono::{DateTime, Timelike, Utc};
+use serde_json::{Value, json};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
+use std::{env, time::Duration};
+
+const LOCK_ID: i64 = 20541001;
+const SECTIONS: [&str; 8] = [
+    "frontpage",
+    "world",
+    "india",
+    "politics",
+    "business",
+    "tech",
+    "sports",
+    "culture",
+];
+
+#[derive(Debug)]
+struct Problem(StatusCode, Value);
+
+impl Problem {
+    fn new(status: StatusCode, code: &str, message: &str) -> Self {
+        Self(status, json!({"code": code, "message": message}))
+    }
+
+    fn invalid() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "Request does not match the API schema.",
+        )
+    }
+
+    fn missing() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "This resource does not exist.",
+        )
+    }
+
+    fn conflict(message: &str) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", message)
+    }
+}
+
+impl From<sqlx::Error> for Problem {
+    fn from(error: sqlx::Error) -> Self {
+        eprintln!(
+            "Database request failed ({})",
+            error
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref()
+                .unwrap_or("connection or query error")
+        );
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Publishing data is temporarily unavailable.",
+        )
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        let mut response = (self.0, Json(self.1)).into_response();
+        if self.0 == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, "10".parse().unwrap());
+        }
+        if self.0 == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, "Bearer".parse().unwrap());
+        }
+        response
+    }
+}
+
+type ApiResult<T = Json<Value>> = Result<T, Problem>;
+
+fn utc(value: &Value) -> ApiResult<DateTime<Utc>> {
+    value
+        .as_str()
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+        .ok_or_else(Problem::invalid)
+}
+
+fn slot(now: DateTime<Utc>) -> DateTime<Utc> {
+    now.date_naive()
+        .and_hms_opt(if now.hour() < 12 { 0 } else { 12 }, 0, 0)
+        .unwrap()
+        .and_utc()
+}
+
+fn timestamp(time: DateTime<Utc>) -> String {
+    let precision = if time.timestamp_subsec_micros() > 0 {
+        chrono::SecondsFormat::Micros
+    } else {
+        chrono::SecondsFormat::Secs
+    };
+    time.to_rfc3339_opts(precision, true)
+}
+
+fn pool() -> Result<PgPool> {
+    Ok(PgPoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(Duration::from_secs(3))
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET statement_timeout = 5000")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_lazy(&env::var("DATABASE_URL").context("DATABASE_URL is required")?)?)
+}
+
+async fn bootstrap_local_roles() -> Result<()> {
+    let Ok(url) = env::var("BOOTSTRAP_DATABASE_URL") else {
+        return Ok(());
+    };
+    let mut admin = PgConnection::connect(&url).await?;
+    let mut tx = admin.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK_ID)
+        .execute(&mut *tx)
+        .await?;
+    for (role, key) in [
+        ("red_letter_owner", "DB_OWNER_PASSWORD"),
+        ("red_letter_reader", "DB_READER_PASSWORD"),
+        ("red_letter_publisher", "DB_PUBLISHER_PASSWORD"),
+    ] {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
+                .bind(role)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            let secret =
+                env::var(key).with_context(|| format!("{key} is required for local bootstrap"))?;
+            let literal: String = sqlx::query_scalar("SELECT quote_literal($1::text)")
+                .bind(secret)
+                .fetch_one(&mut *tx)
+                .await?;
+            sqlx::query(&format!("CREATE ROLE {role} LOGIN PASSWORD {literal}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    sqlx::raw_sql(
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC;          GRANT USAGE, CREATE ON SCHEMA public TO red_letter_owner;          GRANT USAGE ON SCHEMA public TO red_letter_reader, red_letter_publisher;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn migrate(pool: &PgPool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK_ID)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)")
+        .execute(&mut *tx)
+        .await?;
+    let applied: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
+            .bind("001_publication.sql")
+            .fetch_one(&mut *tx)
+            .await?;
+    if !applied {
+        sqlx::raw_sql(include_str!("../migrations/001_publication.sql"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO schema_migrations VALUES ($1)")
+            .bind("001_publication.sql")
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (key, default, grants) in [
+        (
+            "READER_ROLE",
+            "red_letter_reader",
+            "GRANT SELECT ON articles, editions, live_events, briefing, article_aliases TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON articles, editions, live_events, briefing, article_aliases, staged_editions TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT INSERT ON article_revisions, live_revisions TO",
+        ),
+    ] {
+        let role = env::var(key).unwrap_or_else(|_| default.into());
+        let identifier = format!("\"{}\"", role.replace('"', "\"\""));
+        sqlx::query(&format!("{grants} {identifier}"))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn serve(publisher: bool, address: &str) -> Result<()> {
+    let pool = pool()?;
+    let contract = contract::Contract::new(publisher)?;
+    let specification = contract.spec.clone();
+    let router = if publisher {
+        let token = env::var("PUBLISHER_TOKEN").context("PUBLISHER_TOKEN is required")?;
+        if token.len() < 32 {
+            bail!("Publisher requires a token of at least 32 characters");
+        }
+        publication::router(pool.clone(), token, contract)
+    } else {
+        reader::router(pool.clone())
+    };
+    let app = router
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route(
+            "/ready",
+            get(move || async move {
+                sqlx::query("SELECT id FROM editions LIMIT 1")
+                    .execute(&pool)
+                    .await?;
+                Ok::<_, Problem>(Json(json!({"status": "ready"})))
+            }),
+        )
+        .route(
+            "/openapi.json",
+            get(move || async move { Json(specification) }),
+        )
+        .route(
+            "/docs",
+            get(|| async { Html(include_str!("../contracts/docs.html")) }),
+        )
+        .fallback(|| async { Problem::missing() })
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(middleware::map_response(|mut response: Response| async {
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            response
+        }));
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    eprintln!(
+        "Serving {} at {address}",
+        if publisher { "publisher" } else { "reader" }
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install termination signal handler");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("reader") => {
+            serve(
+                false,
+                args.get(1).map(String::as_str).unwrap_or("0.0.0.0:8080"),
+            )
+            .await
+        }
+        Some("publisher") => {
+            serve(
+                true,
+                args.get(1).map(String::as_str).unwrap_or("0.0.0.0:8081"),
+            )
+            .await
+        }
+        Some("migrate") => {
+            bootstrap_local_roles().await?;
+            migrate(&pool()?).await
+        }
+        Some("scheduler") => {
+            publication::schedule(&pool()?, args.get(1).is_some_and(|arg| arg == "--once")).await
+        }
+        Some("init-env") => cli::init_env(),
+        Some("seed" | "stage" | "probe" | "smoke") => cli::run(&args).await,
+        _ => bail!(
+            "Usage: red-letter reader | publisher | migrate | scheduler [--once] | init-env | seed | stage <file> | probe <url>"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editions_roll_over_at_utc_boundaries() {
+        for (given, expected) in [
+            ("2026-12-06T00:00:00Z", "2026-12-06T00:00:00Z"),
+            ("2026-12-06T11:59:59Z", "2026-12-06T00:00:00Z"),
+            ("2026-12-06T12:00:00Z", "2026-12-06T12:00:00Z"),
+            ("2026-12-06T23:59:59Z", "2026-12-06T12:00:00Z"),
+        ] {
+            assert_eq!(timestamp(slot(given.parse().unwrap())), expected);
+        }
+    }
+}
