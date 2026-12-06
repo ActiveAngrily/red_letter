@@ -82,5 +82,25 @@ services:
       migrate:
         condition: service_completed_successfully
 
+  news:
+    <<: *backend
+    profiles: ["news"]
+    restart: unless-stopped
+    command: ["news-worker"]
+    environment:
+      DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
+      RED_LETTER_NEWS_MODE: ${RED_LETTER_NEWS_MODE:-shadow}
+      RED_LETTER_PILOT_BACKFILL: ${RED_LETTER_PILOT_BACKFILL:-false}
+      RED_LETTER_PILOT_BACKFILL_DAYS: ${RED_LETTER_PILOT_BACKFILL_DAYS:-3}
+      RED_LETTER_AUTO_LIVE: ${RED_LETTER_AUTO_LIVE:-false}
+      RED_LETTER_SYNTHESIS_URL: ${RED_LETTER_SYNTHESIS_URL:-}
+      RED_LETTER_SYNTHESIS_MODEL: ${RED_LETTER_SYNTHESIS_MODEL:-}
+      RED_LETTER_SYNTHESIS_KEY: ${RED_LETTER_SYNTHESIS_KEY:-}
+      RED_LETTER_SYNTHESIS_STYLE: ${RED_LETTER_SYNTHESIS_STYLE:-extractive}
+      RED_LETTER_RETRIEVE_BODY: ${RED_LETTER_RETRIEVE_BODY:-false}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
 volumes:
   database:

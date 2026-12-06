@@ -1,5 +1,9 @@
 # Specification changelog
 
+## 2026-12-06 — Build the real-feed backend pilot
+
+- Added scheduled Rust RSS intake, headline clustering, grounded drafts, editorial review, and automated reader publication with source metadata. Added real-reader integration checks.
+
 ## 2026-12-06 — Port the pilot backend to Rust
 
 - Replaced the Python backend with one Rust binary for reading, publishing, scheduling, role provisioning, migrations, and local tools. Preserved the REST paths and PostgreSQL schema.

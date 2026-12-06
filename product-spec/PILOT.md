@@ -41,7 +41,7 @@ Each active live event keeps one ID across reopenings. The reader computes timeo
 
 ### Upstream pipeline integration
 
-The scheduler activates staged editions and accepts reviewed publication inputs via REST. The first pilot can run entirely from synthetic inputs. The feed and synthesis phases connect authorized sources and a configured model provider after shadow validation. Keep feed fetching, clustering and synthesis outside the reader request path.
+The Rust worker collects curated RSS and Atom metadata, stores stable source records, clusters headlines, drafts attributed reports, and can write reader-facing articles, editions, live pages, and catch-up. The worker and scheduler are separate Compose services. Shadow mode keeps drafts private. The optional editorial model path records evidence and waits for explicit approval. The private publisher API supports operator-authored articles and corrections. Keep feed collection and model requests outside the reader request path.
 
 - Ingest feed entries as publisher ID, canonical URL, headline, feed timestamp, and discovery timestamp. Use URL uniqueness and syndication attribution. Record source policy and rate caps before enabling a feed. Cap redirects, fetch size, runtime and concurrency; apply conditional requests and retry backoff.
 - On 20-minute boundaries, group headline reports by development and record cluster membership using stable IDs. Treat daily topic recurrence as separate events when facts differ. Snapshot cluster evidence for each proposed article so that a later merge does not rewrite a published story behind its ID.
@@ -87,3 +87,18 @@ Four review passes covered the product contract, deployment, PostgreSQL consiste
 The final Compose build passed on the local Apple Silicon Docker Desktop host. A fresh-volume smoke run exercised scheduler activation, edition rejection and replay, concurrent article replay, legacy aliases, article revisions and withdrawals, live links, and partial catch-up invalidation. The seeded edition survived a reader restart. A PostgreSQL custom-format backup restored to a separate local database and still contained the published edition. One warm check of the seeded edition endpoint returned 56.5 ms p95 over 100 requests at 20 concurrent clients. Repeat with realistic content, cold reads, and Azure staging before using the number for capacity planning.
 
 The Rust port passed contract and UTC slot unit tests, preserved the existing edition, India section, article and catch-up JSON during cutover, and passed a fresh-volume REST smoke with Rust role provisioning and scheduler activation. The latency measurement above is from the original pilot.
+
+## Development checkpoints
+
+1. **Rust backend.** Add real-source ingestion, durable drafts, publication automation, and a real-reader API smoke test. Record feed coverage, complete-edition behavior, and model verification limits. Commit and pause.
+2. **Frontend build.** Branch locally as `frontend-pilot` from the verified backend checkpoint. Build the full approved newspaper reading experience against the Rust contract, including public article, section, live, and catch-up views. Commit and pause.
+3. **Integration.** Run the combined Compose stack. Check fixture and real-data paths, mobile and desktop behavior, route status, publishing rollover, corrections, withdrawals, and freshness. Fix defects and commit. Pause.
+4. **Chrome live testing.** Exercise the complete local website in Chrome, including navigation, keyboard and mobile flows, broken-data recovery, and real coverage. Record observations, retest fixes, and commit. Pause before any release or cloud migration.
+
+All checkpoints are local Git commits. Azure rollout is a later decision after local acceptance and student subscription checks.
+
+## Stage 1 verification
+
+On 6 December 2026, the isolated local worker fetched 100 reports from nine configured feeds. The shadow pass made 14 drafts while the edition API returned 503. The publication pass wrote 23 articles and activated a 17-article edition spanning all seven sections. Catch-up was readable and a second RSS intake recorded zero new report URLs. Repeated publication preserved the same active slot.
+
+The Rust suite passed 18 tests. Two separate reader checks covered live source provenance and the existing REST flows. The disposable pipeline smoke verified live admission from independent sources, suppression of paraphrases, publication of a substantive update, editorial approval gating, and a replay-safe legacy Opinion import. The live RSS sample did not qualify for an automatic live event. Model-provider behavior was checked against a local mock. A hosted model, original legacy exports, and Azure remain integration inputs for later use.

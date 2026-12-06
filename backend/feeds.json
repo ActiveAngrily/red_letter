@@ -1,0 +1,87 @@
+[
+  {
+    "id": "un-geneva",
+    "publisher": "United Nations Office at Geneva",
+    "section": "world",
+    "url": "https://www.ungeneva.org/en/news-media/press-releases-list/rss.xml",
+    "source_page": "https://www.ungeneva.org/en/news-media/rss"
+  },
+  {
+    "id": "rbi",
+    "publisher": "Reserve Bank of India",
+    "section": "india",
+    "url": "https://www.rbi.org.in/pressreleases_rss.xml",
+    "source_page": "https://www.rbi.org.in/Scripts/rss.aspx",
+    "default_offset": "+0530"
+  },
+  {
+    "id": "uk-foreign-office",
+    "publisher": "UK Foreign, Commonwealth and Development Office",
+    "section": "politics",
+    "url": "https://www.gov.uk/search/news-and-communications.atom?organisations%5B%5D=foreign-commonwealth-development-office",
+    "source_page": "https://www.gov.uk/government/organisations/foreign-commonwealth-development-office"
+  },
+  {
+    "id": "fed",
+    "publisher": "Federal Reserve Board",
+    "section": "business",
+    "url": "https://www.federalreserve.gov/feeds/press_all.xml",
+    "source_page": "https://www.federalreserve.gov/feeds/feeds.htm"
+  },
+  {
+    "id": "nasa",
+    "publisher": "NASA",
+    "section": "tech",
+    "url": "https://www.nasa.gov/news-release/feed/",
+    "source_page": "https://www.nasa.gov/rss-feeds/"
+  },
+  {
+    "id": "uk-sports-safety",
+    "publisher": "UK Sports Grounds Safety Authority",
+    "section": "sports",
+    "url": "https://www.gov.uk/search/news-and-communications.atom?organisations%5B%5D=sports-grounds-safety-authority",
+    "source_page": "https://www.gov.uk/government/organisations/sports-grounds-safety-authority"
+  },
+  {
+    "id": "library-of-congress",
+    "publisher": "Library of Congress",
+    "section": "culture",
+    "url": "https://blogs.loc.gov/loc/feed/",
+    "source_page": "https://www.loc.gov/subscribe/"
+  },
+  {
+    "id": "uk-sports-policy",
+    "publisher": "GOV.UK",
+    "section": "sports",
+    "url": "https://www.gov.uk/search/news-and-communications.atom?keywords=sport",
+    "source_page": "https://www.gov.uk/search/news-and-communications?keywords=sport",
+    "headline_terms": [
+      "sport",
+      "football",
+      "cricket",
+      "stadium",
+      "olympic",
+      "rugby",
+      "athlete",
+      "paralympic"
+    ]
+  },
+  {
+    "id": "uk-museums",
+    "publisher": "GOV.UK",
+    "section": "culture",
+    "url": "https://www.gov.uk/search/news-and-communications.atom?keywords=museum",
+    "source_page": "https://www.gov.uk/search/news-and-communications?keywords=museum",
+    "headline_terms": [
+      "museum",
+      "exhibition",
+      "gallery",
+      "heritage",
+      "cultur",
+      "film",
+      "artwork",
+      "artifacts",
+      "artefacts"
+    ]
+  }
+]

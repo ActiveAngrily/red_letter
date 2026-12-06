@@ -89,7 +89,7 @@ pub fn router(pool: PgPool, token: String, contract: Contract) -> Router {
     router.with_state(state)
 }
 
-async fn locked(pool: &PgPool) -> ApiResult<Transaction<'_, Postgres>> {
+pub(crate) async fn locked(pool: &PgPool) -> ApiResult<Transaction<'_, Postgres>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK_ID)
@@ -305,7 +305,7 @@ fn check_update(prior: Option<&(i32, Value)>, data: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-async fn article(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+pub(crate) async fn article(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
     if exists(
         db,
         "SELECT EXISTS(SELECT 1 FROM article_aliases WHERE alias = $1)",
@@ -484,6 +484,14 @@ async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bo
     }
     let keys: Vec<_> = references.iter().map(|(_, id)| id.clone()).collect();
     let articles = articles(db, &keys).await?;
+    let cutoffs: std::collections::HashMap<String, DateTime<Utc>> = sqlx::query_as(
+        "SELECT article_id, evidence_at FROM news_drafts WHERE article_id = ANY($1)",
+    )
+    .bind(&keys)
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .collect();
     for (section, id) in references {
         let article = articles.get(&id).ok_or_else(|| {
             Problem::conflict("Every referenced article must be publicly readable.")
@@ -493,7 +501,12 @@ async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bo
                 "Article selection does not match the {section} section."
             )));
         }
-        if utc(&article["publishedAt"])? > scheduled {
+        if cutoffs
+            .get(&id)
+            .copied()
+            .unwrap_or(utc(&article["publishedAt"])?)
+            > scheduled
+        {
             return Err(Problem::conflict(
                 "Edition stories must be published by the editorial cutoff.",
             ));
@@ -509,7 +522,7 @@ async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bo
     Ok(false)
 }
 
-async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool> {
+pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool> {
     let scheduled = utc(&data["scheduledAt"])?;
     let current = slot(Utc::now());
     if ![current, current + Duration::hours(12)].contains(&scheduled) {
@@ -557,7 +570,7 @@ async fn require_articles(db: &mut PgConnection, ids: &[String]) -> ApiResult<()
     Ok(())
 }
 
-async fn live(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+pub(crate) async fn live(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
     let prior: Option<(i32, Value)> =
         sqlx::query_as("SELECT revision, content FROM live_events WHERE id = $1")
             .bind(id)
@@ -622,7 +635,7 @@ async fn live(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> 
     Ok(false)
 }
 
-async fn briefing(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+pub(crate) async fn briefing(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
     let current: Option<(String, i32, Value, Vec<String>)> =
         sqlx::query_as("SELECT id, revision, content, invalidated_ids FROM briefing")
             .fetch_optional(&mut *db)

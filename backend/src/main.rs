@@ -1,7 +1,12 @@
 mod cli;
 mod contract;
+mod feeds;
+mod legacy;
+mod news;
 mod publication;
 mod reader;
+mod source_body;
+mod synthesis;
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -183,19 +188,28 @@ async fn migrate(pool: &PgPool) -> Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)")
         .execute(&mut *tx)
         .await?;
-    let applied: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
-            .bind("001_publication.sql")
-            .fetch_one(&mut *tx)
-            .await?;
-    if !applied {
-        sqlx::raw_sql(include_str!("../migrations/001_publication.sql"))
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO schema_migrations VALUES ($1)")
-            .bind("001_publication.sql")
-            .execute(&mut *tx)
-            .await?;
+    for (name, sql) in [
+        (
+            "001_publication.sql",
+            include_str!("../migrations/001_publication.sql"),
+        ),
+        (
+            "002_news_pipeline.sql",
+            include_str!("../migrations/002_news_pipeline.sql"),
+        ),
+    ] {
+        let applied: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !applied {
+            sqlx::raw_sql(sql).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO schema_migrations VALUES ($1)")
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     for (key, default, grants) in [
         (
@@ -212,6 +226,11 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "PUBLISHER_ROLE",
             "red_letter_publisher",
             "GRANT INSERT ON article_revisions, live_revisions TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON feed_reports, news_clusters, news_cluster_reports, news_drafts, feed_health TO",
         ),
     ] {
         let role = env::var(key).unwrap_or_else(|_| default.into());
@@ -312,10 +331,18 @@ async fn main() -> Result<()> {
         Some("scheduler") => {
             publication::schedule(&pool()?, args.get(1).is_some_and(|arg| arg == "--once")).await
         }
+        Some(
+            "ingest" | "draft-news" | "publish-news" | "news-status" | "news-draft"
+            | "approve-draft" | "news-worker",
+        ) => news::run(&pool()?, &args).await,
+        Some("import-legacy") => {
+            let path = args.get(1).context("import-legacy <export.json>")?;
+            legacy::run(&pool()?, path).await
+        }
         Some("init-env") => cli::init_env(),
         Some("seed" | "stage" | "probe" | "smoke") => cli::run(&args).await,
         _ => bail!(
-            "Usage: red-letter reader | publisher | migrate | scheduler [--once] | init-env | seed | stage <file> | probe <url>"
+            "Usage: red-letter reader | publisher | migrate | scheduler [--once] | init-env | ingest | draft-news | publish-news | news-status | news-draft <id> | approve-draft <id> | news-worker | import-legacy <export.json> | seed | stage <file> | probe <url>"
         ),
     }
 }
