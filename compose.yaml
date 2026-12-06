@@ -1,0 +1,86 @@
+name: red-letter-pilot
+
+x-backend: &backend
+  image: red-letter-backend:local
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+
+services:
+  db:
+    image: red-letter-postgres:local
+    build:
+      context: .
+      dockerfile: backend/Postgres.Dockerfile
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: red_letter
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python3 -m backend.local_env first}
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?Run python3 -m backend.local_env first}
+      DB_READER_PASSWORD: ${DB_READER_PASSWORD:?Run python3 -m backend.local_env first}
+      DB_PUBLISHER_PASSWORD: ${DB_PUBLISHER_PASSWORD:?Run python3 -m backend.local_env first}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB -Atqc 'SELECT 1'"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *backend
+    command: ["python", "-m", "backend.migrate"]
+    environment:
+      DATABASE_URL: postgresql://red_letter_owner:${DB_OWNER_PASSWORD}@db/red_letter
+    depends_on:
+      db:
+        condition: service_healthy
+
+  reader:
+    <<: *backend
+    restart: unless-stopped
+    command: ["uvicorn", "backend.app:reader_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      DATABASE_URL: postgresql://red_letter_reader:${DB_READER_PASSWORD}@db/red_letter
+    ports:
+      - "127.0.0.1:${READER_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  publisher:
+    <<: *backend
+    restart: unless-stopped
+    command: ["uvicorn", "backend.app:publisher_app", "--factory", "--host", "0.0.0.0", "--port", "8081"]
+    environment:
+      DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
+      PUBLISHER_TOKEN: ${PUBLISHER_TOKEN:?Run python3 -m backend.local_env first}
+    ports:
+      - "127.0.0.1:${PUBLISHER_PORT:-8081}:8081"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8081/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  scheduler:
+    <<: *backend
+    restart: unless-stopped
+    command: ["python", "-m", "backend.scheduler"]
+    environment:
+      DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  database:
