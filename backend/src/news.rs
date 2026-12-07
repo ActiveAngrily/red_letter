@@ -96,11 +96,15 @@ fn feed_client() -> Result<Client> {
 }
 
 async fn ingest(pool: &PgPool, client: &Client) -> Result<Value> {
-    let outcome = feeds::fetch_all(client, &registry()?).await?;
+    let source_registry = registry()?;
+    let policies = feeds::source_policies(&source_registry)?;
+    sync_source_policies(pool, &policies).await?;
+    let outcome = feeds::fetch_all(client, &source_registry).await?;
     let mut counts = Vec::new();
     let mut successful = 0;
     for entry in outcome {
         let mut tx = pool.begin().await?;
+        let error_code = entry.error_code;
         let (state, count, inserted) = match entry.result {
             Ok(reports) => {
                 successful += 1;
@@ -113,19 +117,65 @@ async fn ingest(pool: &PgPool, client: &Client) -> Result<Value> {
             Err(_) => ("error", 0, 0),
         };
         sqlx::query(
-            "INSERT INTO feed_health VALUES ($1, now(), CASE WHEN $2 = 'ok' THEN now() END, $3, $4, $2)
+            "INSERT INTO feed_health (source_id,attempted_at,succeeded_at,report_count,new_count,state,error_code)
+             VALUES ($1, now(), CASE WHEN $2 = 'ok' THEN now() END, $3, $4, $2, $5)
              ON CONFLICT (source_id) DO UPDATE SET attempted_at = EXCLUDED.attempted_at,
                  succeeded_at = COALESCE(EXCLUDED.succeeded_at, feed_health.succeeded_at),
-                 report_count = EXCLUDED.report_count, new_count = EXCLUDED.new_count, state = EXCLUDED.state",
+                 report_count = EXCLUDED.report_count, new_count = EXCLUDED.new_count,
+                 state = EXCLUDED.state, error_code = EXCLUDED.error_code",
         )
-        .bind(&entry.source_id).bind(state).bind(count).bind(inserted).execute(&mut *tx).await?;
+        .bind(&entry.source_id).bind(state).bind(count).bind(inserted).bind(error_code)
+        .execute(&mut *tx).await?;
         tx.commit().await?;
-        counts.push(json!({"id":entry.source_id,"state":state,"fetched":count,"new":inserted}));
+        counts.push(json!({"id":entry.source_id,"state":state,"fetched":count,"new":inserted,"errorCode":error_code}));
     }
     if successful == 0 {
         bail!("No feeds could be fetched successfully. Prior reports and editions are retained.");
     }
     Ok(json!({"feeds": counts}))
+}
+
+async fn sync_source_policies(
+    pool: &PgPool,
+    policies: &std::collections::HashMap<String, feeds::SourcePolicy>,
+) -> Result<()> {
+    let policy_rows = json!(
+        policies
+            .iter()
+            .map(|(source_id, policy)| json!({
+                "source_id":source_id,
+                "public_reuse":policy.public_reuse,
+                "synthesis_allowed":policy.synthesis_allowed
+            }))
+            .collect::<Vec<_>>()
+    );
+    let active_ids = policies.keys().cloned().collect::<Vec<_>>();
+    let mut tx = publication::locked(pool).await.map_err(as_error)?;
+    sqlx::query(
+        "WITH source_policies AS (
+             SELECT * FROM jsonb_to_recordset($1::jsonb)
+                 AS configured(source_id text, public_reuse boolean, synthesis_allowed boolean)
+         )
+         UPDATE feed_reports report
+         SET public_reuse = configured.public_reuse,
+             synthesis_allowed = configured.synthesis_allowed
+         FROM source_policies configured
+         WHERE report.source_id = configured.source_id
+           AND (report.public_reuse IS DISTINCT FROM configured.public_reuse
+                OR report.synthesis_allowed IS DISTINCT FROM configured.synthesis_allowed)",
+    )
+    .bind(policy_rows)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE feed_reports SET public_reuse = false, synthesis_allowed = false
+         WHERE source_id <> ALL($1) AND (public_reuse OR synthesis_allowed)",
+    )
+    .bind(&active_ids)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 fn registry() -> Result<String> {
@@ -151,12 +201,14 @@ async fn save_report(db: &mut PgConnection, report: &Report) -> Result<u64, sqlx
     let published = report
         .published_at
         .filter(|time| *time <= now + Duration::minutes(5));
+    // URL collisions keep the first source's evidence and rights classification.
     let result = sqlx::query(
-        "INSERT INTO feed_reports (id, url, source_id, publisher, headline, summary, source_published_at, section)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (url) DO NOTHING",
+        "INSERT INTO feed_reports (id, url, source_id, publisher, headline, summary, source_published_at, section, public_reuse, synthesis_allowed)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (url) DO NOTHING",
     ).bind(stable_id("report", &report.url)).bind(&report.url).bind(&report.source_id)
      .bind(&report.publisher).bind(&report.headline).bind(&report.summary).bind(published)
-     .bind(&report.section).execute(db).await?;
+     .bind(&report.section).bind(report.public_reuse).bind(report.synthesis_allowed).execute(db).await?;
     Ok(result.rows_affected())
 }
 
@@ -166,8 +218,8 @@ async fn cluster(pool: &PgPool) -> Result<usize> {
         .bind(CLUSTER_LOCK)
         .execute(&mut *tx)
         .await?;
-    let recent = sqlx::query_as::<_, (String, String, DateTime<Utc>, String)>(
-        "SELECT c.id, f.headline, COALESCE(f.source_published_at,f.discovered_at), f.section
+    let recent = sqlx::query_as::<_, (String, String, DateTime<Utc>, String, bool, bool)>(
+        "SELECT c.id, f.headline, COALESCE(f.source_published_at,f.discovered_at), f.section, f.public_reuse, f.synthesis_allowed
          FROM news_clusters c JOIN feed_reports f ON f.id = c.anchor_report_id
          WHERE c.created_at > now() - interval '4 days' ORDER BY c.created_at, c.id LIMIT 6000",
     )
@@ -175,32 +227,59 @@ async fn cluster(pool: &PgPool) -> Result<usize> {
     .await?;
     let mut anchors: Vec<_> = recent
         .into_iter()
-        .map(|(id, headline, time, section)| (id, title_tokens(&headline), time, section))
+        .map(
+            |(id, headline, time, section, public_reuse, synthesis_allowed)| {
+                (
+                    id,
+                    title_tokens(&headline),
+                    time,
+                    section,
+                    public_reuse,
+                    synthesis_allowed,
+                )
+            },
+        )
         .collect();
-    let incoming = sqlx::query_as::<_, (String, String, DateTime<Utc>, String)>(
-        "SELECT f.id, f.headline, COALESCE(f.source_published_at, f.discovered_at), f.section FROM feed_reports f
+    let incoming = sqlx::query_as::<_, (String, String, DateTime<Utc>, String, bool, bool)>(
+        "SELECT f.id, f.headline, COALESCE(f.source_published_at, f.discovered_at), f.section, f.public_reuse, f.synthesis_allowed FROM feed_reports f
          WHERE f.discovered_at > now() - interval '3 days'
            AND COALESCE(f.source_published_at,f.discovered_at) > $1
            AND NOT EXISTS (SELECT 1 FROM news_cluster_reports r WHERE r.report_id = f.id)
          ORDER BY f.discovered_at, f.id LIMIT 800",
     ).bind(Utc::now() - evidence_age()).fetch_all(&mut *tx).await?;
     let count = incoming.len();
-    for (report, headline, time, section) in incoming {
+    for (report, headline, time, section, public_reuse, synthesis_allowed) in incoming {
         let tokens = title_tokens(&headline);
-        let matching = anchors
-            .iter()
-            .find(|(_, previous, previous_time, previous_section)| {
+        let matching = anchors.iter().find(
+            |(
+                _,
+                previous,
+                previous_time,
+                previous_section,
+                previous_public_reuse,
+                previous_synthesis_allowed,
+            )| {
                 previous_section == &section
+                    && previous_public_reuse == &public_reuse
+                    && previous_synthesis_allowed == &synthesis_allowed
                     && (time - *previous_time).abs() <= Duration::hours(36)
                     && same_story(&tokens, previous)
-            });
-        let id = if let Some((id, _, _, _)) = matching {
+            },
+        );
+        let id = if let Some((id, _, _, _, _, _)) = matching {
             id.clone()
         } else {
             let id = stable_id("news", &report);
             sqlx::query("INSERT INTO news_clusters (id, anchor_report_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
                 .bind(&id).bind(&report).execute(&mut *tx).await?;
-            anchors.push((id.clone(), tokens, time, section));
+            anchors.push((
+                id.clone(),
+                tokens,
+                time,
+                section,
+                public_reuse,
+                synthesis_allowed,
+            ));
             id
         };
         sqlx::query("INSERT INTO news_cluster_reports VALUES ($1,$2) ON CONFLICT DO NOTHING")
@@ -280,6 +359,14 @@ async fn candidates(pool: &PgPool) -> Result<Vec<(String, String)>> {
              FROM news_clusters c JOIN feed_reports f ON f.id = c.anchor_report_id
              WHERE c.retry_after <= now() AND c.created_at > now() - interval '3 days'
              AND NOT EXISTS (SELECT 1 FROM news_drafts d WHERE d.cluster_id = c.id)
+             AND NOT EXISTS (
+                 SELECT 1 FROM news_cluster_reports r JOIN feed_reports member ON member.id = r.report_id
+                 WHERE r.cluster_id = c.id AND (
+                     member.public_reuse IS DISTINCT FROM f.public_reuse
+                     OR member.synthesis_allowed IS DISTINCT FROM f.synthesis_allowed
+                 )
+             )
+             AND f.synthesis_allowed
          ) work WHERE position <= $1 ORDER BY position, section",
     ).bind(DRAFTS_PER_SECTION).fetch_all(&mut *tx).await?;
     let ids: Vec<_> = options.iter().map(|(id, _)| id.clone()).collect();
@@ -399,6 +486,14 @@ async fn commit_drafts(pool: &PgPool) -> Result<usize> {
          WHERE d.evidence_at > $1
            AND (NOT d.requires_review OR d.approved_at IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.id = d.article_id)
+           AND EXISTS (
+               SELECT 1 FROM news_clusters c JOIN feed_reports anchor ON anchor.id = c.anchor_report_id
+               WHERE c.id = d.cluster_id AND anchor.public_reuse AND anchor.synthesis_allowed
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM news_cluster_reports r JOIN feed_reports member ON member.id = r.report_id
+               WHERE r.cluster_id = d.cluster_id AND (NOT member.public_reuse OR NOT member.synthesis_allowed)
+           )
          ORDER BY d.evidence_at DESC, d.article_id LIMIT 75",
     )
     .bind(Utc::now() - evidence_age())
@@ -683,11 +778,13 @@ async fn live_news(pool: &PgPool, contract: &Contract) -> Result<usize> {
 }
 
 async fn status(pool: &PgPool) -> Result<Value> {
-    let row: Value = sqlx::query_scalar(
+    let mut row: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
             'reports', (SELECT count(*) FROM feed_reports),
             'clusters', (SELECT count(*) FROM news_clusters),
             'drafts', (SELECT count(*) FROM news_drafts),
+            'synthesisSources', (SELECT count(DISTINCT source_id) FROM feed_reports WHERE synthesis_allowed),
+            'publicReuseSources', (SELECT count(DISTINCT source_id) FROM feed_reports WHERE public_reuse),
             'pendingReview', COALESCE((SELECT jsonb_agg(article_id ORDER BY article_id)
                 FROM (SELECT article_id FROM news_drafts WHERE requires_review AND approved_at IS NULL
                       ORDER BY evidence_at DESC LIMIT 50) pending), '[]'::jsonb),
@@ -698,7 +795,19 @@ async fn status(pool: &PgPool) -> Result<Value> {
             ) s), '{}'::jsonb)
         )",
     ).fetch_one(pool).await?;
+    let active_sources: HashSet<_> = feeds::source_policies(&registry()?)?.into_keys().collect();
+    filter_feed_health(&mut row, &active_sources);
     Ok(row)
+}
+
+fn filter_feed_health(status: &mut Value, active_sources: &HashSet<String>) {
+    if let Some(feeds) = status.get_mut("feeds").and_then(Value::as_array_mut) {
+        feeds.retain(|feed| {
+            feed.get("source_id")
+                .and_then(Value::as_str)
+                .is_some_and(|source_id| active_sources.contains(source_id))
+        });
+    }
 }
 
 async fn process(
@@ -707,6 +816,8 @@ async fn process(
     source_client: &Client,
     publish: bool,
 ) -> Result<Value> {
+    let source_policies = feeds::source_policies(&registry()?)?;
+    sync_source_policies(pool, &source_policies).await?;
     let contract = Contract::new(true)?;
     let clustered = cluster(pool).await?;
     let (drafts, held) = draft_news(pool, client, source_client, &contract).await?;
@@ -771,16 +882,24 @@ pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
                 bail!("RED_LETTER_NEWS_MODE must be shadow or publish");
             }
             let publish = mode == "publish";
+            let mut last_ingest_tick = None;
             let mut last_cluster_tick = None;
             loop {
-                match ingest(pool, &client).await {
-                    Ok(value) => println!("{value}"),
-                    Err(_) => {
-                        eprintln!("Ingestion cycle failed; existing reports remain available.")
+                let tick = Utc::now().timestamp().div_euclid(1200);
+                let mut ready = last_ingest_tick == Some(tick);
+                if !ready {
+                    match ingest(pool, &client).await {
+                        Ok(value) => {
+                            println!("{value}");
+                            last_ingest_tick = Some(tick);
+                            ready = true;
+                        }
+                        Err(_) => {
+                            eprintln!("Ingestion cycle failed; existing reports remain available.")
+                        }
                     }
                 }
-                let tick = Utc::now().timestamp().div_euclid(1200);
-                if last_cluster_tick != Some(tick) {
+                if ready && last_cluster_tick != Some(tick) {
                     match process(pool, &synthesis_client, &client, publish).await {
                         Ok(value) => {
                             println!("{value}");
@@ -802,6 +921,20 @@ pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_hides_health_for_removed_sources() {
+        let mut status = json!({
+            "feeds": [
+                {"source_id": "current", "state": "ok"},
+                {"source_id": "removed", "state": "error"}
+            ]
+        });
+        let active = HashSet::from(["current".to_string()]);
+        filter_feed_health(&mut status, &active);
+        assert_eq!(status["feeds"].as_array().unwrap().len(), 1);
+        assert_eq!(status["feeds"][0]["source_id"], "current");
+    }
 
     #[test]
     fn live_updates_allow_substantive_new_details() {

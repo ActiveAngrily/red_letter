@@ -6,7 +6,10 @@ use quick_xml::{
 };
 use reqwest::Client;
 use serde_json::Value;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use url::{Host, Url};
 
 const MAX_SOURCES: usize = 200;
@@ -23,10 +26,13 @@ pub struct Report {
     pub published_at: Option<DateTime<Utc>>,
     pub section: String,
     pub source_id: String,
+    pub public_reuse: bool,
+    pub synthesis_allowed: bool,
 }
 
 pub struct FeedResult {
     pub source_id: String,
+    pub error_code: Option<&'static str>,
     pub result: Result<Vec<Report>>,
 }
 
@@ -37,6 +43,29 @@ struct Source {
     section: String,
     default_offset: Option<String>,
     headline_terms: Vec<String>,
+    public_reuse: bool,
+    synthesis_allowed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct SourcePolicy {
+    pub public_reuse: bool,
+    pub synthesis_allowed: bool,
+}
+
+pub fn source_policies(registry: &str) -> Result<HashMap<String, SourcePolicy>> {
+    Ok(parse_sources(registry)?
+        .into_iter()
+        .map(|source| {
+            (
+                source.id,
+                SourcePolicy {
+                    public_reuse: source.public_reuse,
+                    synthesis_allowed: source.synthesis_allowed,
+                },
+            )
+        })
+        .collect())
 }
 
 fn parse_sources(registry: &str) -> Result<Vec<Source>> {
@@ -78,6 +107,24 @@ fn parse_sources(registry: &str) -> Result<Vec<Source>> {
                 publisher.chars().count() <= 120,
                 "Feed publisher exceeds the length limit"
             );
+            let public_reuse = entry
+                .get("public_reuse")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .context("Feed public_reuse must be a boolean")
+                })
+                .transpose()?
+                .unwrap_or(false);
+            let synthesis_allowed = entry
+                .get("synthesis_allowed")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .context("Feed synthesis_allowed must be a boolean")
+                })
+                .transpose()?
+                .unwrap_or(false);
             Ok(Source {
                 id: id.into(),
                 publisher: publisher.into(),
@@ -85,6 +132,8 @@ fn parse_sources(registry: &str) -> Result<Vec<Source>> {
                 section: section.into(),
                 default_offset: optional_offset(entry)?,
                 headline_terms: headline_terms(entry)?,
+                public_reuse,
+                synthesis_allowed,
             })
         })
         .collect()
@@ -138,8 +187,10 @@ pub async fn fetch_all(client: &Client, registry: &str) -> Result<Vec<FeedResult
             let client = client.clone();
             tasks.spawn(async move {
                 let result = fetch_source(&client, &source).await;
+                let error_code = result.as_ref().err().map(classify_feed_error);
                 FeedResult {
                     source_id: source.id,
+                    error_code,
                     result,
                 }
             });
@@ -151,6 +202,43 @@ pub async fn fetch_all(client: &Client, registry: &str) -> Result<Vec<FeedResult
     }
     results.sort_by(|left, right| left.source_id.cmp(&right.source_id));
     Ok(results)
+}
+
+fn classify_feed_error(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+            if request.is_timeout() {
+                return "timeout";
+            }
+            if let Some(status) = request.status() {
+                return if status.is_server_error() {
+                    "http_5xx"
+                } else if status.is_client_error() {
+                    "http_4xx"
+                } else {
+                    "http_error"
+                };
+            }
+            if request.is_redirect() {
+                return "redirect";
+            }
+            return "request_error";
+        }
+        let message = cause.to_string().to_ascii_lowercase();
+        if message.contains("redirect") {
+            return "redirect";
+        }
+        if message.contains("size limit") {
+            return "oversized";
+        }
+        if message.contains("parse rss or atom xml") || message.contains("nonstandard entity") {
+            return "invalid_xml";
+        }
+        if message.contains("feed must") || message.contains("feed contains") {
+            return "invalid_feed";
+        }
+    }
+    "source_error"
 }
 
 async fn fetch_source(client: &Client, source: &Source) -> Result<Vec<Report>> {
@@ -249,6 +337,8 @@ impl Entry {
             published_at,
             section: source.section.clone(),
             source_id: source.id.clone(),
+            public_reuse: source.public_reuse,
+            synthesis_allowed: source.synthesis_allowed,
         })
     }
 }
@@ -495,6 +585,8 @@ mod tests {
             section: "world".into(),
             default_offset: None,
             headline_terms: Vec::new(),
+            public_reuse: false,
+            synthesis_allowed: false,
         }
     }
 
@@ -551,5 +643,55 @@ mod tests {
         ] {
             assert!(parse_feed(invalid, &source()).is_err());
         }
+    }
+
+    #[test]
+    fn classifies_feed_errors_without_exposing_error_text() {
+        let invalid_xml = anyhow::anyhow!(
+            "parse RSS or Atom XML: invalid document at https://secret.example/feed"
+        );
+        let redirect = anyhow::anyhow!("Feed endpoint redirected; update the source registry");
+        let unrelated = anyhow::anyhow!("unexpected response from https://secret.example/feed");
+
+        assert_eq!(classify_feed_error(&invalid_xml), "invalid_xml");
+        assert_eq!(classify_feed_error(&redirect), "redirect");
+        assert_eq!(classify_feed_error(&unrelated), "source_error");
+    }
+
+    #[test]
+    fn checked_in_feed_registry_obeys_parser_constraints() {
+        let sources = parse_sources(include_str!("../feeds.json")).expect("feed registry parses");
+
+        assert!(sources.len() >= 50);
+        assert!(sources.iter().all(|source| !source.public_reuse));
+    }
+
+    #[test]
+    fn public_reuse_requires_an_explicit_boolean_opt_in() {
+        let entry = r#"[{"id":"private","publisher":"Private Press","section":"world","url":"https://example.org/feed.xml"}]"#;
+        let source = parse_sources(entry).unwrap().remove(0);
+        assert!(!source.public_reuse);
+        assert!(!source.synthesis_allowed);
+
+        let entry = r#"[{"id":"cleared","publisher":"Cleared Press","section":"world","url":"https://example.org/feed.xml","public_reuse":true,"synthesis_allowed":true}]"#;
+        let source = parse_sources(entry).unwrap().remove(0);
+        assert!(source.public_reuse);
+        assert!(source.synthesis_allowed);
+
+        let entry = r#"[{"id":"invalid","publisher":"Press","section":"world","url":"https://example.org/feed.xml","public_reuse":"yes"}]"#;
+        assert!(parse_sources(entry).is_err());
+    }
+
+    #[test]
+    fn source_policy_snapshot_carries_both_gates() {
+        let registry = r#"[
+          {"id":"reader","publisher":"Reader Press","section":"world","url":"https://reader.example/feed.xml"},
+          {"id":"licensed","publisher":"Licensed Press","section":"world","url":"https://licensed.example/feed.xml","public_reuse":false,"synthesis_allowed":true}
+        ]"#;
+        let policies = source_policies(registry).unwrap();
+        let reader = policies.get("reader").unwrap();
+        assert!(!reader.public_reuse && !reader.synthesis_allowed);
+        let licensed = policies.get("licensed").unwrap();
+        assert!(!licensed.public_reuse && licensed.synthesis_allowed);
     }
 }

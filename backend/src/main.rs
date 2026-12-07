@@ -197,6 +197,14 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "002_news_pipeline.sql",
             include_str!("../migrations/002_news_pipeline.sql"),
         ),
+        (
+            "003_feed_error_codes.sql",
+            include_str!("../migrations/003_feed_error_codes.sql"),
+        ),
+        (
+            "004_feed_reuse_status.sql",
+            include_str!("../migrations/004_feed_reuse_status.sql"),
+        ),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
