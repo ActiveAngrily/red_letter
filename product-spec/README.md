@@ -50,6 +50,7 @@ Stage 1's deliverable is this baseline and its evidence below. Stage 2 is now de
 | [PRODUCT-IDEA.md](PRODUCT-IDEA.md) | Develop the idea, then expand it into the complete product specification | Revised newspaper concept; full review pending |
 | [BRAND-SPEC.md](BRAND-SPEC.md) | Apply the approved identity to the settled product | Canonical references recorded; application rules pending |
 | [FRONTEND-SPEC.md](FRONTEND-SPEC.md) | Complete frontend behavior and implementation handoff | Outline only |
+| [NEWSROOM-ARCHITECTURE.md](NEWSROOM-ARCHITECTURE.md) | Editorial discovery, source retrieval, writing, image storage and publication | Architecture accepted for backend implementation |
 | [DECISIONS.md](DECISIONS.md) | Dated decisions, alternatives, rationale, and affected requirements | Newspaper/process directions confirmed; superseded proposals marked |
 | [OPEN-QUESTIONS.md](OPEN-QUESTIONS.md) | Questions to resolve at the appropriate stage | Initial questions resolved at direction level; scope/live details remain |
 | [CHANGELOG.md](CHANGELOG.md) | Concise changes to this specification | Main study and Stage 2 revision recorded |

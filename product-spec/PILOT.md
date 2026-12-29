@@ -1,5 +1,7 @@
 # Red Letter backend pilot
 
+The [accepted newsroom architecture](NEWSROOM-ARCHITECTURE.md) in DEC-025 supersedes the earlier feed-brief production flow for the backend worker. The REST publication contract and earlier pilot verification records below provide the foundation for this implementation.
+
 ## Pilot outcome
 
 Run a complete local publication backend with Docker Compose and no cloud account. Start with clearly labeled fixtures, then run a closed pilot with approved RSS sources and reviewed story inputs. Readers should be able to navigate a complete edition, revisit a durable article URL, see a correction or withdrawal, and follow live coverage and catch-up between editions.

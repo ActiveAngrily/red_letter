@@ -14,7 +14,10 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use subtle::ConstantTimeEq;
 
 struct Publisher {
@@ -150,7 +153,19 @@ async fn publish(
         Command::Article => article(&mut db, id, &data).await?,
         Command::Alias => alias(&mut db, id, &data).await?,
         Command::Withdrawal => withdraw(&mut db, id, &data).await?,
-        Command::Edition => activate(&mut db, id, &data).await?,
+        Command::Edition => {
+            let scheduled = utc(&data["scheduledAt"])?;
+            let managed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM staged_editions WHERE scheduled_at = $1 AND bundle IS NOT NULL)
+                 AND NOT EXISTS(SELECT 1 FROM editions WHERE id = $2)",
+            ).bind(scheduled).bind(id).fetch_one(&mut *db).await?;
+            if managed {
+                return Err(Problem::conflict(
+                    "A managed edition must be activated by the scheduler.",
+                ));
+            }
+            activate(&mut db, id, &data).await?
+        }
         Command::Stage => stage(&mut db, &data).await?,
         Command::Live => live(&mut db, id, &data).await?,
         Command::Briefing => briefing(&mut db, id, &data).await?,
@@ -189,6 +204,44 @@ fn unique_ids(items: &[Value]) -> bool {
         == items.len()
 }
 
+fn paragraph_count(markdown: &str) -> u64 {
+    let mut count = 0;
+    let mut in_paragraph = false;
+    let mut fence: Option<&str> = None;
+    for line in markdown.lines() {
+        let line = line.trim();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            let marker = if line.starts_with("```") {
+                "```"
+            } else {
+                "~~~"
+            };
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+            in_paragraph = false;
+        } else if fence.is_some() || line.is_empty() {
+            in_paragraph = false;
+        } else if line.starts_with('#')
+            || line.starts_with('>')
+            || line.starts_with("- ")
+            || line.starts_with("* ")
+            || line.starts_with("+ ")
+            || line
+                .split_once(". ")
+                .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            in_paragraph = false;
+        } else if !in_paragraph {
+            count += 1;
+            in_paragraph = true;
+        }
+    }
+    count
+}
+
 fn validate(command: Command, data: &Value) -> ApiResult<()> {
     match command {
         Command::Article => {
@@ -201,6 +254,20 @@ fn validate(command: Command, data: &Value) -> ApiResult<()> {
             for correction in corrections {
                 if !(start..=end).contains(&utc(&correction["publishedAt"])?) {
                     return Err(Problem::invalid());
+                }
+            }
+            if let Some(placements) = data["inlineMedia"].as_array() {
+                let mut last = 0;
+                let paragraphs =
+                    paragraph_count(data["bodyMarkdown"].as_str().ok_or_else(Problem::invalid)?);
+                for placement in placements {
+                    let paragraph = placement["afterParagraph"]
+                        .as_u64()
+                        .ok_or_else(Problem::invalid)?;
+                    if paragraph <= last || paragraph > paragraphs {
+                        return Err(Problem::invalid());
+                    }
+                    last = paragraph;
                 }
             }
         }
@@ -305,7 +372,84 @@ fn check_update(prior: Option<&(i32, Value)>, data: &Value) -> ApiResult<()> {
     Ok(())
 }
 
+fn managed_media_url(value: &Value) -> bool {
+    let Some(url) = value.as_str().and_then(|raw| url::Url::parse(raw).ok()) else {
+        return false;
+    };
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments: Vec<_> = segments.collect();
+    segments.windows(2).any(|pair| pair == ["v1", "media"])
+}
+
+fn uses_managed_media(data: &Value) -> bool {
+    managed_media_url(&data["image"]["url"])
+        || data["inlineMedia"].as_array().is_some_and(|placements| {
+            placements
+                .iter()
+                .any(|placement| managed_media_url(&placement["image"]["url"]))
+        })
+}
+
+// Manual and legacy writes have no evidence authorization. Managed media
+// must enter through the verified publication paths below.
 pub(crate) async fn article(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+    if uses_managed_media(data) {
+        return Err(Problem::conflict(
+            "Managed media requires verified publication with candidate evidence.",
+        ));
+    }
+    lock_newsroom(db).await?;
+    let protected: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM article_revision_evidence WHERE article_id = $1)
+         OR EXISTS(SELECT 1 FROM newsroom_assignments WHERE article_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
+    if protected {
+        return Err(Problem::conflict(
+            "Newsroom articles require verified publication for every revision.",
+        ));
+    }
+    write_article(db, id, data).await
+}
+
+// Lock order is publisher, then editor. This also protects unclaimed IDs
+// against concurrent newsroom assignment creation.
+async fn lock_newsroom(db: &mut PgConnection) -> ApiResult<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::newsroom::EDITOR_LOCK)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+fn publish_mode(preferred: Option<&str>, fallback: Option<&str>) -> bool {
+    preferred
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .or_else(|| fallback.map(str::trim).filter(|mode| !mode.is_empty()))
+        == Some("publish")
+}
+
+fn require_publish_mode() -> ApiResult<()> {
+    let preferred = std::env::var("RED_LETTER_NEWSROOM_MODE").ok();
+    let fallback = std::env::var("RED_LETTER_NEWS_MODE").ok();
+    if !publish_mode(preferred.as_deref(), fallback.as_deref()) {
+        return Err(Problem::conflict(
+            "Newsroom publication is disabled in shadow mode.",
+        ));
+    }
+    Ok(())
+}
+
+async fn write_article(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+    validate(Command::Article, data)?;
+    if data["id"] != id {
+        return Err(Problem::invalid());
+    }
     if exists(
         db,
         "SELECT EXISTS(SELECT 1 FROM article_aliases WHERE alias = $1)",
@@ -402,7 +546,7 @@ async fn alias(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool>
     Ok(false)
 }
 
-async fn withdraw(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+pub(crate) async fn withdraw(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
     let (previous, content, withdrawal): (i32, Value, Option<Value>) =
         sqlx::query_as("SELECT revision, content, withdrawal FROM articles WHERE id = $1")
             .bind(id)
@@ -438,7 +582,333 @@ async fn withdraw(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bo
     Ok(false)
 }
 
+#[derive(Clone)]
+struct Evidence {
+    at: DateTime<Utc>,
+    snapshots: Vec<String>,
+    images: Vec<String>,
+}
+
+#[derive(Clone)]
+struct BundleEntry {
+    article: Value,
+    evidence: Evidence,
+    assignment: Option<String>,
+    assignment_version: Option<i32>,
+}
+
+impl BundleEntry {
+    fn json(&self) -> Value {
+        json!({
+            "article":self.article, "evidenceAt":timestamp(self.evidence.at),
+            "assignmentId":self.assignment, "assignmentVersion":self.assignment_version,
+            "snapshotIds":self.evidence.snapshots,
+            "imageCandidateIds":self.evidence.images
+        })
+    }
+}
+
+fn bundle_ids(value: Option<&Value>, required: bool) -> ApiResult<Vec<String>> {
+    let Some(value) = value else {
+        return if required {
+            Err(Problem::invalid())
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let values = list(value)?;
+    let mut result = Vec::with_capacity(values.len());
+    let mut seen = HashSet::new();
+    for value in values {
+        let id = value
+            .as_str()
+            .filter(|id| valid_id(id))
+            .ok_or_else(Problem::invalid)?;
+        if !seen.insert(id) {
+            return Err(Problem::invalid());
+        }
+        result.push(id.to_owned());
+    }
+    if required && result.is_empty() {
+        return Err(Problem::invalid());
+    }
+    Ok(result)
+}
+
+fn bundle_entry(contract: &Contract, value: &Value) -> ApiResult<BundleEntry> {
+    let fields = value.as_object().ok_or_else(Problem::invalid)?;
+    if fields.keys().any(|key| {
+        ![
+            "article",
+            "evidenceAt",
+            "assignmentId",
+            "assignmentVersion",
+            "snapshotIds",
+            "imageCandidateIds",
+        ]
+        .contains(&key.as_str())
+    }) {
+        return Err(Problem::invalid());
+    }
+    let article = contract.normalize("Article", value["article"].clone())?;
+    validate(Command::Article, &article)?;
+    let assignment = match value.get("assignmentId") {
+        None | Some(Value::Null) => None,
+        Some(id) => Some(
+            id.as_str()
+                .filter(|id| valid_id(id))
+                .ok_or_else(Problem::invalid)?
+                .to_owned(),
+        ),
+    };
+    let assignment_version = match value.get("assignmentVersion") {
+        None | Some(Value::Null) => None,
+        Some(version) => {
+            let version = version
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .ok_or_else(Problem::invalid)?;
+            if assignment.is_none() {
+                return Err(Problem::invalid());
+            }
+            Some(version)
+        }
+    };
+    Ok(BundleEntry {
+        article,
+        evidence: Evidence {
+            at: utc(&value["evidenceAt"])?,
+            snapshots: bundle_ids(value.get("snapshotIds"), true)?,
+            images: bundle_ids(value.get("imageCandidateIds"), false)?,
+        },
+        assignment,
+        assignment_version,
+    })
+}
+
+async fn allowed(db: &mut PgConnection, evidence: &Evidence, article: &Value) -> ApiResult<()> {
+    // A claimed cutoff cannot precede the actual retrieval of any snapshot.
+    let observed: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM source_snapshots WHERE id = ANY($1) AND fetched_at <= $2 FOR SHARE",
+    )
+    .bind(&evidence.snapshots)
+    .bind(evidence.at)
+    .fetch_all(&mut *db)
+    .await?;
+    if observed.len() != evidence.snapshots.len() {
+        return Err(Problem::conflict(
+            "Article evidence predates a referenced source snapshot.",
+        ));
+    }
+    let permitted =
+        crate::retrieval::publication_allowed(db, &evidence.snapshots, &evidence.images, article)
+            .await
+            .map_err(|error| {
+                eprintln!("Could not check publication evidence: {error}");
+                Problem::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "Publication evidence is temporarily unavailable.",
+                )
+            })?;
+    if !permitted {
+        return Err(Problem::conflict(
+            "The article's sources or images are no longer eligible for publication.",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum AssignmentUse {
+    Edition,
+    Immediate,
+}
+
+fn assignment_status_allowed(status: Option<&str>, usage: AssignmentUse, replayed: bool) -> bool {
+    match status {
+        Some("ready" | "staged") => true,
+        Some("validating") => matches!(usage, AssignmentUse::Immediate),
+        Some("published") => replayed,
+        _ => false,
+    }
+}
+
+async fn validate_assignment(
+    db: &mut PgConnection,
+    entry: &BundleEntry,
+    usage: AssignmentUse,
+    replayed: bool,
+) -> ApiResult<()> {
+    lock_newsroom(db).await?;
+    let article_id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
+    let rows: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT id, article_id, current_version FROM newsroom_assignments
+         WHERE id = $1 OR article_id = $2 FOR SHARE",
+    )
+    .bind(entry.assignment.as_deref())
+    .bind(article_id)
+    .fetch_all(&mut *db)
+    .await?;
+    if rows.is_empty() {
+        // Standalone verified fixtures may carry an external assignment label.
+        // A version is meaningful only for a registered newsroom assignment.
+        return if entry.assignment_version.is_none() {
+            Ok(())
+        } else {
+            Err(Problem::conflict("The newsroom assignment does not exist."))
+        };
+    }
+    let [(assignment, assigned_article, current)] = rows.as_slice() else {
+        return Err(Problem::conflict(
+            "The assignment and article identifiers do not match.",
+        ));
+    };
+    if entry.assignment.as_ref() != Some(assignment)
+        || assigned_article != article_id
+        || entry.assignment_version != Some(*current)
+    {
+        return Err(Problem::conflict(
+            "The newsroom assignment version is no longer current.",
+        ));
+    }
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM newsroom_assignment_versions
+         WHERE assignment_id = $1 AND version = $2 FOR SHARE",
+    )
+    .bind(assignment)
+    .bind(current)
+    .fetch_optional(&mut *db)
+    .await?;
+    if !assignment_status_allowed(status.as_deref(), usage, replayed) {
+        return Err(Problem::conflict(
+            "The newsroom assignment is no longer ready for publication.",
+        ));
+    }
+    // A version can have several draft attempts. Only its latest approved
+    // draft may enter the edition or the immediate publication path.
+    let draft: Option<(String, Value)> = sqlx::query_as(
+        "SELECT id, entry FROM newsroom_drafts WHERE assignment_id = $1 AND version = $2
+         ORDER BY attempt DESC LIMIT 1 FOR SHARE",
+    )
+    .bind(assignment)
+    .bind(current)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((draft_id, saved)) = draft else {
+        return Err(Problem::conflict(
+            "The newsroom assignment has no approved draft.",
+        ));
+    };
+    let decision: Option<String> =
+        sqlx::query_scalar("SELECT decision FROM newsroom_reviews WHERE draft_id = $1 FOR SHARE")
+            .bind(draft_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if decision.as_deref() != Some("approve") || saved != entry.json() {
+        return Err(Problem::conflict(
+            "The submitted article is not the latest approved newsroom draft.",
+        ));
+    }
+    Ok(())
+}
+
+async fn current_evidence(
+    db: &mut PgConnection,
+    keys: &[String],
+) -> ApiResult<HashMap<String, Evidence>> {
+    let rows: Vec<(String, DateTime<Utc>, Vec<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT e.article_id, e.evidence_at, e.snapshot_ids, e.image_candidate_ids
+         FROM article_revision_evidence e
+         JOIN articles a ON a.id = e.article_id AND a.revision = e.revision
+         WHERE e.article_id = ANY($1)",
+    )
+    .bind(keys)
+    .fetch_all(&mut *db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, at, snapshots, images)| {
+            (
+                id,
+                Evidence {
+                    at,
+                    snapshots,
+                    images,
+                },
+            )
+        })
+        .collect())
+}
+
+async fn validate_references(
+    db: &mut PgConnection,
+    data: &Value,
+    overlay: &HashMap<String, (Value, DateTime<Utc>)>,
+) -> ApiResult<()> {
+    let scheduled = utc(&data["scheduledAt"])?;
+    let mut references = Vec::new();
+    for (section, groups) in data["groupsBySection"]
+        .as_object()
+        .ok_or_else(Problem::invalid)?
+    {
+        for group in list(groups)? {
+            references.extend(
+                ids(&group["articleIds"])
+                    .into_iter()
+                    .map(|id| (section, id)),
+            );
+        }
+    }
+    let keys: Vec<_> = references.iter().map(|(_, id)| id.clone()).collect();
+    let articles = articles(db, &keys).await?;
+    let evidence = current_evidence(db, &keys).await?;
+    let legacy_cutoffs: HashMap<String, DateTime<Utc>> = sqlx::query_as(
+        "SELECT article_id, evidence_at FROM news_drafts WHERE article_id = ANY($1)",
+    )
+    .bind(&keys)
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .collect();
+    let mut checked = HashSet::new();
+    for (section, id) in references {
+        let (article, at) =
+            if let Some((article, at)) = overlay.get(&id) {
+                (article, *at)
+            } else {
+                let article = articles.get(&id).ok_or_else(|| Problem::conflict(
+                "Every referenced article must be publicly readable or included in the bundle.",
+            ))?;
+                let at = if let Some(record) = evidence.get(&id) {
+                    if checked.insert(id.clone()) {
+                        allowed(db, record, article).await?;
+                    }
+                    record.at
+                } else if let Some(at) = legacy_cutoffs.get(&id) {
+                    *at
+                } else {
+                    utc(&article["updatedAt"])?
+                };
+                (article, at)
+            };
+        if section != "frontpage" && !ids(&article["sectionSlugs"]).contains(section) {
+            return Err(Problem::conflict(&format!(
+                "Article selection does not match the {section} section."
+            )));
+        }
+        if at > scheduled {
+            return Err(Problem::conflict(
+                "Edition evidence must be available by the editorial cutoff.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+    validate(Command::Edition, data)?;
     let scheduled = utc(&data["scheduledAt"])?;
     let groups = &data["groupsBySection"];
     if let Some((previous, layout)) = sqlx::query_as::<_, (DateTime<Utc>, Value)>(
@@ -472,46 +942,7 @@ async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bo
             "This slot or a newer slot already has an edition.",
         ));
     }
-    let mut references = Vec::new();
-    for (section, group_list) in groups.as_object().ok_or_else(Problem::invalid)? {
-        for group in list(group_list)? {
-            references.extend(
-                ids(&group["articleIds"])
-                    .into_iter()
-                    .map(|id| (section, id)),
-            );
-        }
-    }
-    let keys: Vec<_> = references.iter().map(|(_, id)| id.clone()).collect();
-    let articles = articles(db, &keys).await?;
-    let cutoffs: std::collections::HashMap<String, DateTime<Utc>> = sqlx::query_as(
-        "SELECT article_id, evidence_at FROM news_drafts WHERE article_id = ANY($1)",
-    )
-    .bind(&keys)
-    .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .collect();
-    for (section, id) in references {
-        let article = articles.get(&id).ok_or_else(|| {
-            Problem::conflict("Every referenced article must be publicly readable.")
-        })?;
-        if section != "frontpage" && !ids(&article["sectionSlugs"]).contains(section) {
-            return Err(Problem::conflict(&format!(
-                "Article selection does not match the {section} section."
-            )));
-        }
-        if cutoffs
-            .get(&id)
-            .copied()
-            .unwrap_or(utc(&article["publishedAt"])?)
-            > scheduled
-        {
-            return Err(Problem::conflict(
-                "Edition stories must be published by the editorial cutoff.",
-            ));
-        }
-    }
+    validate_references(db, data, &HashMap::new()).await?;
     sqlx::query("INSERT INTO editions VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(scheduled)
@@ -523,6 +954,7 @@ async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bo
 }
 
 pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool> {
+    validate(Command::Stage, data)?;
     let scheduled = utc(&data["scheduledAt"])?;
     let current = slot(Utc::now());
     if ![current, current + Duration::hours(12)].contains(&scheduled) {
@@ -541,23 +973,346 @@ pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool
             "This slot already has a published edition.",
         ));
     }
-    let previous: Option<Value> =
-        sqlx::query_scalar("SELECT content FROM staged_editions WHERE scheduled_at = $1")
+    let previous: Option<(Value, Option<Value>)> =
+        sqlx::query_as("SELECT content, bundle FROM staged_editions WHERE scheduled_at = $1")
             .bind(scheduled)
             .fetch_optional(&mut *db)
             .await?;
-    if previous.as_ref() == Some(data) {
+    if previous
+        .as_ref()
+        .is_some_and(|(_, bundle)| bundle.is_some())
+    {
+        return Err(Problem::conflict(
+            "This slot contains a privately staged article bundle.",
+        ));
+    }
+    if previous
+        .as_ref()
+        .is_some_and(|(content, _)| content == data)
+    {
         return Ok(true);
     }
     sqlx::query(
-        "INSERT INTO staged_editions VALUES ($1, $2)
-        ON CONFLICT (scheduled_at) DO UPDATE SET content = EXCLUDED.content",
+        "INSERT INTO staged_editions (scheduled_at, content, bundle) VALUES ($1, $2, NULL)
+        ON CONFLICT (scheduled_at) DO UPDATE SET content = EXCLUDED.content, bundle = NULL",
     )
     .bind(scheduled)
     .bind(data)
     .execute(db)
     .await?;
     Ok(false)
+}
+
+async fn prepare_entry(
+    db: &mut PgConnection,
+    entry: &BundleEntry,
+    now: DateTime<Utc>,
+    usage: AssignmentUse,
+) -> ApiResult<BundleEntry> {
+    let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
+    if entry.evidence.at > now {
+        return Err(Problem::conflict(
+            "Article evidence cannot be in the future.",
+        ));
+    }
+    if exists(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM article_aliases WHERE alias = $1)",
+        id,
+    )
+    .await?
+    {
+        return Err(Problem::conflict(
+            "This identifier is reserved as an article alias.",
+        ));
+    }
+    let prior: Option<(i32, Value, Option<Value>)> =
+        sqlx::query_as("SELECT revision, content, withdrawal FROM articles WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if prior
+        .as_ref()
+        .is_some_and(|(_, _, withdrawn)| withdrawn.is_some())
+    {
+        return Err(Problem::conflict(
+            "A withdrawn article cannot be republished.",
+        ));
+    }
+    let replayed = prior
+        .as_ref()
+        .is_some_and(|(rev, _, _)| revision(&entry.article).ok() == Some(*rev));
+    let mut article = entry.article.clone();
+    match prior {
+        Some((rev, content, _)) if revision(&article)? == rev => {
+            // An already published article keeps its actual timestamps.
+            article["publishedAt"] = content["publishedAt"].clone();
+            article["updatedAt"] = content["updatedAt"].clone();
+            if article != content {
+                return Err(Problem::conflict(
+                    "Supply the next revision or the identical published article.",
+                ));
+            }
+        }
+        Some((rev, content, _)) => {
+            if i64::from(revision(&article)?) != i64::from(rev) + 1 {
+                return Err(Problem::conflict("Supply the next article revision."));
+            }
+            article["publishedAt"] = content["publishedAt"].clone();
+            article["updatedAt"] = json!(timestamp(now));
+            check_update(Some(&(rev, content.clone())), &article)?;
+            if !list(&article["corrections"])?.starts_with(list(&content["corrections"])?) {
+                return Err(Problem::conflict(
+                    "Existing correction notes must remain in the revision history.",
+                ));
+            }
+        }
+        None => {
+            if revision(&article)? != 1 || !list(&article["corrections"])?.is_empty() {
+                return Err(Problem::conflict(
+                    "A new article must start at revision one without corrections.",
+                ));
+            }
+            article["publishedAt"] = json!(timestamp(now));
+            article["updatedAt"] = json!(timestamp(now));
+        }
+    }
+    validate(Command::Article, &article)?;
+    validate_assignment(db, entry, usage, replayed).await?;
+    allowed(db, &entry.evidence, &article).await?;
+    Ok(BundleEntry {
+        article,
+        evidence: entry.evidence.clone(),
+        assignment: entry.assignment.clone(),
+        assignment_version: entry.assignment_version,
+    })
+}
+
+// Resolve drafts against the current public revisions without writing anything.
+// The same checks run again when the scheduler activates the staged bundle.
+async fn preview_bundle(
+    db: &mut PgConnection,
+    edition: &Value,
+    entries: &[BundleEntry],
+    now: DateTime<Utc>,
+) -> ApiResult<Vec<BundleEntry>> {
+    let scheduled = utc(&edition["scheduledAt"])?;
+    let referenced: HashSet<_> = edition["groupsBySection"]
+        .as_object()
+        .ok_or_else(Problem::invalid)?
+        .values()
+        .flat_map(|groups| groups.as_array().into_iter().flatten())
+        .flat_map(|group| ids(&group["articleIds"]))
+        .collect();
+    let mut overlay = HashMap::new();
+    let mut prepared = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
+        if !referenced.contains(id) || overlay.contains_key(id) {
+            return Err(Problem::conflict(
+                "Bundle articles must be unique and referenced by the edition.",
+            ));
+        }
+        if entry.evidence.at > scheduled {
+            return Err(Problem::conflict(
+                "Article evidence was received after the editorial cutoff.",
+            ));
+        }
+        let entry = prepare_entry(db, entry, now, AssignmentUse::Edition).await?;
+        let article = &entry.article;
+        overlay.insert(id.to_owned(), (article.clone(), entry.evidence.at));
+        prepared.push(entry);
+    }
+    validate_references(db, edition, &overlay).await?;
+    Ok(prepared)
+}
+
+/// Stage a complete edition and its private article revisions. Activation is
+/// performed by the scheduler under the same publisher lock as manual writes.
+pub(crate) async fn stage_bundle(
+    pool: &PgPool,
+    edition: &Value,
+    articles: &[Value],
+) -> ApiResult<bool> {
+    require_publish_mode()?;
+    let contract = Contract::new(true).map_err(|error| {
+        eprintln!("Could not load publisher contract: {error}");
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Publisher contract is unavailable.",
+        )
+    })?;
+    let edition = contract.normalize("EditionInput", edition.clone())?;
+    validate(Command::Stage, &edition)?;
+    let entries = articles
+        .iter()
+        .map(|value| bundle_entry(&contract, value))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let bundle = Value::Array(entries.iter().map(BundleEntry::json).collect());
+    let scheduled = utc(&edition["scheduledAt"])?;
+    let id = edition["id"].as_str().ok_or_else(Problem::invalid)?;
+    let mut db = locked(pool).await?;
+    let prior: Option<(Value, Option<Value>)> =
+        sqlx::query_as("SELECT content, bundle FROM staged_editions WHERE scheduled_at = $1")
+            .bind(scheduled)
+            .fetch_optional(&mut *db)
+            .await?;
+    let published: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM editions WHERE scheduled_at = $1 AND id = $2)",
+    )
+    .bind(scheduled)
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
+    if prior
+        .as_ref()
+        .is_some_and(|(content, saved)| content == &edition && saved.as_ref() == Some(&bundle))
+    {
+        if scheduled < slot(Utc::now()) && !published {
+            return Err(Problem::conflict("This edition slot has expired."));
+        }
+        preview_bundle(&mut db, &edition, &entries, Utc::now()).await?;
+        db.commit().await?;
+        return Ok(true);
+    }
+    let current = slot(Utc::now());
+    if ![current, current + Duration::hours(12)].contains(&scheduled) {
+        return Err(Problem::conflict(
+            "Stage an edition for the current or next UTC slot.",
+        ));
+    }
+    if prior
+        .as_ref()
+        .is_some_and(|(content, _)| content["id"] != id)
+    {
+        return Err(Problem::conflict(
+            "This slot is already staged with another edition identifier.",
+        ));
+    }
+    let occupied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM editions WHERE scheduled_at >= $1 OR id = $2)
+         OR EXISTS(SELECT 1 FROM staged_editions WHERE scheduled_at <> $1 AND content->>'id' = $2)",
+    )
+    .bind(scheduled)
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
+    if occupied {
+        return Err(Problem::conflict(
+            "This edition identifier or slot is already occupied.",
+        ));
+    }
+    preview_bundle(&mut db, &edition, &entries, Utc::now()).await?;
+    sqlx::query(
+        "INSERT INTO staged_editions (scheduled_at, content, bundle) VALUES ($1, $2, $3)
+         ON CONFLICT (scheduled_at) DO UPDATE SET content = EXCLUDED.content, bundle = EXCLUDED.bundle",
+    ).bind(scheduled).bind(&edition).bind(&bundle).execute(&mut *db).await?;
+    db.commit().await?;
+    Ok(false)
+}
+
+async fn record_evidence(db: &mut PgConnection, entry: &BundleEntry) -> ApiResult<()> {
+    let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
+    let rev = revision(&entry.article)?;
+    sqlx::query(
+        "INSERT INTO article_revision_evidence
+         (article_id, revision, evidence_at, assignment_id, snapshot_ids, image_candidate_ids, assignment_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(rev)
+    .bind(entry.evidence.at)
+    .bind(&entry.assignment)
+    .bind(&entry.evidence.snapshots)
+    .bind(&entry.evidence.images)
+    .bind(entry.assignment_version)
+    .execute(&mut *db)
+    .await?;
+    let saved: (
+        DateTime<Utc>,
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+        Option<i32>,
+    ) = sqlx::query_as(
+        "SELECT evidence_at, assignment_id, snapshot_ids, image_candidate_ids, assignment_version
+         FROM article_revision_evidence WHERE article_id = $1 AND revision = $2",
+    )
+    .bind(id)
+    .bind(rev)
+    .fetch_one(db)
+    .await?;
+    if saved
+        != (
+            entry.evidence.at,
+            entry.assignment.clone(),
+            entry.evidence.snapshots.clone(),
+            entry.evidence.images.clone(),
+            entry.assignment_version,
+        )
+    {
+        return Err(Problem::conflict(
+            "Published revision evidence cannot be changed.",
+        ));
+    }
+    Ok(())
+}
+
+/// Publish an urgent verified article or correction through the publisher.
+/// The same evidence checks and revision history apply as for an edition.
+pub(crate) async fn publish_verified(pool: &PgPool, entry: &Value) -> ApiResult<bool> {
+    require_publish_mode()?;
+    let contract = Contract::new(true).map_err(|error| {
+        eprintln!("Could not load publisher contract: {error}");
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Publisher contract is unavailable.",
+        )
+    })?;
+    let entry = bundle_entry(&contract, entry)?;
+    let mut db = locked(pool).await?;
+    let entry = prepare_entry(&mut db, &entry, Utc::now(), AssignmentUse::Immediate).await?;
+    let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
+    let replayed = write_article(&mut db, id, &entry.article).await?;
+    record_evidence(&mut db, &entry).await?;
+    db.commit().await?;
+    Ok(replayed)
+}
+
+async fn activate_bundle(
+    db: &mut PgConnection,
+    edition: &Value,
+    bundle: &Value,
+) -> ApiResult<bool> {
+    require_publish_mode()?;
+    let now = Utc::now();
+    if utc(&edition["scheduledAt"])? != slot(now) {
+        return Err(Problem::conflict(
+            "Only the current 00:00 or 12:00 UTC slot can be published.",
+        ));
+    }
+    let contract = Contract::new(true).map_err(|error| {
+        eprintln!("Could not load publisher contract: {error}");
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Publisher contract is unavailable.",
+        )
+    })?;
+    let entries = list(bundle)?
+        .iter()
+        .map(|value| bundle_entry(&contract, value))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let prepared = preview_bundle(db, edition, &entries, now).await?;
+    for entry in &prepared {
+        let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
+        write_article(db, id, &entry.article).await?;
+        record_evidence(db, entry).await?;
+    }
+    let id = edition["id"].as_str().ok_or_else(Problem::invalid)?;
+    activate(db, id, edition).await
 }
 
 async fn require_articles(db: &mut PgConnection, ids: &[String]) -> ApiResult<()> {
@@ -702,18 +1457,22 @@ pub(crate) async fn briefing(db: &mut PgConnection, id: &str, data: &Value) -> A
 async fn activate_staged(pool: &PgPool) -> ApiResult<Option<String>> {
     let mut db = locked(pool).await?;
     let slot = slot(Utc::now());
-    let staged: Option<Value> = sqlx::query_scalar(
-        "SELECT content FROM staged_editions s WHERE s.scheduled_at = $1
+    let staged: Option<(Value, Option<Value>)> = sqlx::query_as(
+        "SELECT content, bundle FROM staged_editions s WHERE s.scheduled_at = $1
          AND NOT EXISTS (SELECT 1 FROM editions e WHERE e.scheduled_at = s.scheduled_at)",
     )
     .bind(slot)
     .fetch_optional(&mut *db)
     .await?;
-    let Some(data) = staged else {
+    let Some((data, bundle)) = staged else {
         return Ok(None);
     };
     let id = data["id"].as_str().ok_or_else(Problem::invalid)?;
-    activate(&mut db, id, &data).await?;
+    if let Some(bundle) = bundle {
+        activate_bundle(&mut db, &data, &bundle).await?;
+    } else {
+        activate(&mut db, id, &data).await?;
+    }
     db.commit().await?;
     Ok(Some(id.to_owned()))
 }
@@ -734,5 +1493,163 @@ pub async fn schedule(pool: &PgPool, once: bool) -> Result<()> {
             (1200 - now.rem_euclid(1200)) as u64,
         ))
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn article_fixture() -> Value {
+        json!({
+            "id":"story-1", "revision":1, "headline":"A report", "kind":"news",
+            "publishedAt":"2026-12-01T00:00:00Z", "updatedAt":"2026-12-01T00:00:00Z",
+            "bodyMarkdown":"# Report\n\nFirst paragraph.\n\nSecond paragraph.",
+            "sectionSlugs":["world"], "publicationByline":"Red Letter",
+            "sources":[{"id":"source-1","publisher":"Example","url":"https://example.org/story"}]
+        })
+    }
+
+    #[test]
+    fn bundle_entries_require_unique_evidence_and_validate_article() {
+        let contract = Contract::new(true).unwrap();
+        let entry = json!({
+            "article":article_fixture(), "evidenceAt":"2026-12-01T05:30:00+05:30",
+            "assignmentId":"assignment-1", "assignmentVersion":2,
+            "snapshotIds":["ss_123"], "imageCandidateIds":[]
+        });
+        let parsed = bundle_entry(&contract, &entry).unwrap();
+        assert_eq!(timestamp(parsed.evidence.at), "2026-12-01T00:00:00Z");
+        assert_eq!(parsed.assignment.as_deref(), Some("assignment-1"));
+        assert_eq!(parsed.assignment_version, Some(2));
+        assert_eq!(parsed.json()["assignmentVersion"], 2);
+        assert_eq!(parsed.evidence.snapshots, ["ss_123"]);
+        for invalid in [
+            json!({"article":article_fixture(),"evidenceAt":"2026-12-01T00:00:00Z"}),
+            json!({"article":article_fixture(),"evidenceAt":"2026-12-01T00:00:00Z","snapshotIds":["ss_1","ss_1"]}),
+            json!({"article":article_fixture(),"evidenceAt":"2026-12-01T00:00:00Z","snapshotIds":["ss_1"],"extra":true}),
+            json!({"article":article_fixture(),"evidenceAt":"2026-12-01T00:00:00Z","snapshotIds":["ss_1"],"assignmentVersion":1}),
+            json!({"article":article_fixture(),"evidenceAt":"2026-12-01T00:00:00Z","snapshotIds":["ss_1"],"assignmentId":"a","assignmentVersion":0}),
+            json!({"article":{},"evidenceAt":"2026-12-01T00:00:00Z","snapshotIds":["ss_1"]}),
+        ] {
+            assert!(bundle_entry(&contract, &invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn managed_publication_requires_publish_mode_and_current_ready_work() {
+        assert!(!publish_mode(None, None));
+        assert!(!publish_mode(Some("shadow"), Some("publish")));
+        assert!(!publish_mode(Some("invalid"), Some("publish")));
+        assert!(publish_mode(Some(" publish "), None));
+        assert!(publish_mode(Some(" "), Some("publish")));
+        assert!(assignment_status_allowed(
+            Some("ready"),
+            AssignmentUse::Edition,
+            false
+        ));
+        assert!(assignment_status_allowed(
+            Some("staged"),
+            AssignmentUse::Edition,
+            false
+        ));
+        assert!(!assignment_status_allowed(
+            Some("validating"),
+            AssignmentUse::Edition,
+            false
+        ));
+        assert!(assignment_status_allowed(
+            Some("validating"),
+            AssignmentUse::Immediate,
+            false
+        ));
+        assert!(!assignment_status_allowed(
+            Some("published"),
+            AssignmentUse::Immediate,
+            false
+        ));
+        assert!(assignment_status_allowed(
+            Some("published"),
+            AssignmentUse::Immediate,
+            true
+        ));
+        assert!(!assignment_status_allowed(
+            Some("superseded"),
+            AssignmentUse::Edition,
+            true
+        ));
+    }
+
+    #[test]
+    fn inline_images_are_ordered_and_fit_body_paragraphs() {
+        let contract = Contract::new(true).unwrap();
+        let image = json!({"url":"https://example.org/image.jpg","alt":"A scene"});
+        let mut article = article_fixture();
+        article["inlineMedia"] = json!([
+            {"afterParagraph":1,"image":image},
+            {"afterParagraph":2,"image":image}
+        ]);
+        let normalized = contract.normalize("Article", article.clone()).unwrap();
+        assert!(validate(Command::Article, &normalized).is_ok());
+        article["inlineMedia"][1]["afterParagraph"] = json!(1);
+        assert!(
+            validate(
+                Command::Article,
+                &contract.normalize("Article", article.clone()).unwrap()
+            )
+            .is_err()
+        );
+        article["inlineMedia"][1]["afterParagraph"] = json!(3);
+        assert!(
+            validate(
+                Command::Article,
+                &contract.normalize("Article", article).unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            paragraph_count("# Heading\n\nOne line\ncontinued.\n\n```\ncode\n\ncode\n```\n\nTwo."),
+            2
+        );
+    }
+
+    #[test]
+    fn manual_articles_cannot_reference_managed_media() {
+        let mut article = article_fixture();
+        article["image"] = json!({"url":"https://example.org/photo.jpg","alt":"Photo"});
+        assert!(!uses_managed_media(&article));
+        article["image"]["url"] = json!("https://reader.example/v1/media/ma_123?candidate=im_123");
+        assert!(uses_managed_media(&article));
+        article["image"]["url"] = json!("https://example.org/photo.jpg");
+        article["inlineMedia"] = json!([{
+            "afterParagraph":1,
+            "image":{"url":"https://reader.example/prefix/v1/media/ma_123?candidate=im_123","alt":"Photo"}
+        }]);
+        assert!(uses_managed_media(&article));
+        article["inlineMedia"][0]["image"]["url"] = json!("https://example.org/inline.jpg");
+        assert!(!uses_managed_media(&article));
+    }
+
+    #[test]
+    fn edition_requires_all_sections_and_no_duplicate_stories_in_a_section() {
+        let groups: serde_json::Map<_, _> = SECTIONS
+            .iter()
+            .map(|section| {
+                (
+                    section.to_string(),
+                    json!([{"id":section,"articleIds":["story-1"]}]),
+                )
+            })
+            .collect();
+        let mut edition =
+            json!({"id":"issue-1","scheduledAt":"2026-12-01T00:00:00Z","groupsBySection":groups});
+        assert!(validate(Command::Stage, &edition).is_ok());
+        edition["groupsBySection"]["world"][0]["articleIds"] = json!(["story-1", "story-1"]);
+        assert!(validate(Command::Stage, &edition).is_err());
+        edition["groupsBySection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("world");
+        assert!(validate(Command::Stage, &edition).is_err());
     }
 }

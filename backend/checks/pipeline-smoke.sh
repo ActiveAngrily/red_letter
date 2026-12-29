@@ -10,8 +10,17 @@ reader=${2:?Usage: pipeline-smoke.sh <disposable-project> <reader-base-url>}
 }
 compose=(docker compose -p "$project" --profile news)
 db() { "${compose[@]}" exec -T db psql -U postgres -d red_letter -v ON_ERROR_STOP=1 "$@"; }
+fixture_registry=$(mktemp)
+trap 'rm -f "$fixture_registry"' EXIT
+jq -n '["fixture-a","fixture-b","fixture-c","fixture-d"] |
+  map({id:.,publisher:.,section:"world",url:("https://example.org/"+.),
+       public_reuse:true,synthesis_allowed:true})' > "$fixture_registry"
+chmod 644 "$fixture_registry"
 publish() {
-  "${compose[@]}" run --rm --no-deps -e RED_LETTER_AUTO_LIVE=true news publish-news --once
+  "${compose[@]}" run --rm --no-deps -e RED_LETTER_AUTO_LIVE=true \
+    -e RED_LETTER_SYNTHESIS_URL= -e RED_LETTER_RETRIEVE_BODY=false \
+    -e RED_LETTER_FEED_REGISTRY=/fixtures/feeds.json \
+    -v "$fixture_registry:/fixtures/feeds.json:ro" news publish-news --once
 }
 
 "${compose[@]}" exec -T publisher red-letter smoke

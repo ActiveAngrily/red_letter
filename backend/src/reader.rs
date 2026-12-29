@@ -18,7 +18,8 @@ pub fn router(pool: PgPool) -> Router {
         .route("/v1/articles/{identifier}", get(article))
         .route("/v1/live/{identifier}", get(live))
         .route("/v1/catch-up", get(catch_up))
-        .with_state(pool)
+        .with_state(pool.clone())
+        .merge(crate::retrieval::media_router(pool))
 }
 
 async fn snapshot(pool: &PgPool) -> ApiResult<Transaction<'_, Postgres>> {

@@ -1,10 +1,13 @@
 mod cli;
 mod contract;
+mod discovery;
 mod feeds;
 mod legacy;
 mod news;
+mod newsroom;
 mod publication;
 mod reader;
+mod retrieval;
 mod source_body;
 mod synthesis;
 
@@ -148,6 +151,10 @@ async fn bootstrap_local_roles() -> Result<()> {
         .bind(LOCK_ID)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&mut *tx)
+        .await
+        .context("Install pgvector in the Red Letter database")?;
     for (role, key) in [
         ("red_letter_owner", "DB_OWNER_PASSWORD"),
         ("red_letter_reader", "DB_READER_PASSWORD"),
@@ -205,6 +212,34 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "004_feed_reuse_status.sql",
             include_str!("../migrations/004_feed_reuse_status.sql"),
         ),
+        (
+            "005_feed_polling.sql",
+            include_str!("../migrations/005_feed_polling.sql"),
+        ),
+        (
+            "006_semantic_discovery.sql",
+            include_str!("../migrations/006_semantic_discovery.sql"),
+        ),
+        (
+            "007_source_evidence.sql",
+            include_str!("../migrations/007_source_evidence.sql"),
+        ),
+        (
+            "008_newsroom.sql",
+            include_str!("../migrations/008_newsroom.sql"),
+        ),
+        (
+            "009_edition_bundle.sql",
+            include_str!("../migrations/009_edition_bundle.sql"),
+        ),
+        (
+            "010_managed_media_provenance.sql",
+            include_str!("../migrations/010_managed_media_provenance.sql"),
+        ),
+        (
+            "011_publication_assignment_version.sql",
+            include_str!("../migrations/011_publication_assignment_version.sql"),
+        ),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
@@ -239,6 +274,41 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "PUBLISHER_ROLE",
             "red_letter_publisher",
             "GRANT SELECT, INSERT, UPDATE ON feed_reports, news_clusters, news_cluster_reports, news_drafts, feed_health TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON feed_sightings, feed_report_revisions, report_embeddings, discovery_clusters, discovery_cluster_reports, discovery_cluster_snapshots, discovery_snapshot_reports TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON source_snapshots, source_snapshot_images, media_assets, source_retrieval_observations, retrieval_host_limits TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT USAGE, SELECT ON SEQUENCE source_retrieval_observations_id_seq TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON newsroom_assignments, newsroom_assignment_versions, newsroom_assignment_sources, newsroom_jobs, newsroom_events, newsroom_drafts, newsroom_reviews, newsroom_edition_plans, newsroom_model_calls, newsroom_dependencies TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT USAGE, SELECT ON SEQUENCE newsroom_events_id_seq, newsroom_model_calls_id_seq TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT ON article_revision_evidence TO",
+        ),
+        (
+            "READER_ROLE",
+            "red_letter_reader",
+            "GRANT SELECT ON published_media_assets TO",
         ),
     ] {
         let role = env::var(key).unwrap_or_else(|_| default.into());
@@ -343,6 +413,10 @@ async fn main() -> Result<()> {
             "ingest" | "draft-news" | "publish-news" | "news-status" | "news-draft"
             | "approve-draft" | "news-worker",
         ) => news::run(&pool()?, &args).await,
+        Some(
+            "newsroom-worker" | "newsroom-run" | "newsroom-status" | "newsroom-poll"
+            | "newsroom-cluster" | "newsroom-editor" | "newsroom-writer" | "newsroom-stage",
+        ) => newsroom::run(&pool()?, &args).await,
         Some("import-legacy") => {
             let path = args.get(1).context("import-legacy <export.json>")?;
             legacy::run(&pool()?, path).await
@@ -350,7 +424,7 @@ async fn main() -> Result<()> {
         Some("init-env") => cli::init_env(),
         Some("seed" | "stage" | "probe" | "smoke") => cli::run(&args).await,
         _ => bail!(
-            "Usage: red-letter reader | publisher | migrate | scheduler [--once] | init-env | ingest | draft-news | publish-news | news-status | news-draft <id> | approve-draft <id> | news-worker | import-legacy <export.json> | seed | stage <file> | probe <url>"
+            "Usage: red-letter reader | publisher | migrate | scheduler [--once] | init-env | newsroom-worker | newsroom-run | newsroom-status | newsroom-poll | newsroom-cluster | newsroom-editor | newsroom-writer | newsroom-stage | ingest | draft-news | publish-news | news-status | news-draft <id> | approve-draft <id> | news-worker | import-legacy <export.json> | seed | stage <file> | probe <url>"
         ),
     }
 }

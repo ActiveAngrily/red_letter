@@ -26,5 +26,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim
 COPY --from=toolchain /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /red-letter /usr/local/bin/red-letter
+RUN mkdir -p /var/lib/red-letter/media && chown 65534:65534 /var/lib/red-letter/media
 USER 65534
 ENTRYPOINT ["red-letter"]

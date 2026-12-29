@@ -213,3 +213,11 @@ Existing approvals, process instructions, user clarifications, and superseded pr
 - **Direction:** The user selected Rust for the backend infrastructure. Use one binary for Axum REST services, the edition scheduler, migrations, local tooling, and integration checks.
 - **Compatibility:** Keep the PostgreSQL schema and durable IDs. Keep the v1 HTTP paths and response shapes. Retain Compose and PostgreSQL as deployment and storage infrastructure.
 - **Follow-through:** Connect RSS, synthesis, and Azure in the later pilot phases using Rust components and the existing publishing API.
+
+## DEC-025 — Adopt the editor-led newsroom and edition-based publication
+
+The user approved continuous RSS metadata discovery, headline and description embeddings, editorial selection of article assignments, full retrieval of their selected source pages and relevant images, attributed writing, and automated validation. This develops the selective full-story retrieval direction recorded as DEC-024 on the frontend pilot branch.
+
+Ordinary articles become public with the complete twelve-hour issue. Urgent verified coverage and corrections can publish between issues. Store reusable source snapshots and image provenance in PostgreSQL, with managed media files in persistent storage. Article count is a configurable editorial target. The user's 100-article example is a production sizing scenario.
+
+The [newsroom architecture](NEWSROOM-ARCHITECTURE.md) records the agreed workflow, storage model, publication behavior and acceptance criteria.

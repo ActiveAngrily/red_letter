@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Fictional evidence, local model responses, and a fresh disposable Compose project.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+project="red-letter-check-newsroom-$(date +%s)-$$"
+scratch=$(mktemp -d)
+model_pid=
+export READER_PORT=${READER_PORT:-18680}
+export PUBLISHER_PORT=${PUBLISHER_PORT:-18681}
+reader="http://127.0.0.1:$READER_PORT"
+publisher="http://127.0.0.1:$PUBLISHER_PORT"
+compose=(docker compose -f "$PWD/compose.yaml" -p "$project" --profile news)
+# Docker Desktop resolves host.docker.internal itself. Native Linux needs
+# Docker's host-gateway mapping for the same keyless fixture endpoint.
+if [[ $(uname -s) == Linux ]]; then
+  cat > "$scratch/compose.fixture.yaml" <<'EOF'
+services:
+  news:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+EOF
+  compose+=(-f "$scratch/compose.fixture.yaml")
+fi
+
+cleanup() {
+  status=$?
+  if [[ -n $model_pid ]]; then kill "$model_pid" 2>/dev/null || true; fi
+  if [[ $status -eq 0 && ${RED_LETTER_SMOKE_KEEP:-0} != 1 ]]; then
+    "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+    rm -rf "$scratch"
+  else
+    echo "Disposable smoke project: $project. Fixture directory: $scratch" >&2
+    echo "Remove with: docker compose -p $project --profile news down --volumes" >&2
+  fi
+}
+trap cleanup EXIT
+
+python3 backend/checks/newsroom-fixture.py prepare "$scratch"
+python3 backend/checks/newsroom-fixture.py serve 0 > "$scratch/model.port" &
+model_pid=$!
+for _ in $(seq 1 50); do
+  [[ -s $scratch/model.port ]] && break
+  sleep 0.2
+done
+model_port=$(cat "$scratch/model.port")
+[[ $model_port =~ ^[0-9]+$ ]]
+export RED_LETTER_FEED_REGISTRY_FILE="$scratch/feeds.json"
+export RED_LETTER_MEDIA_BASE_URL="$reader"
+export RED_LETTER_EMBEDDING_URL="http://host.docker.internal:$model_port/embeddings"
+export RED_LETTER_EMBEDDING_MODEL=fixture-embedding
+export RED_LETTER_EMBEDDING_VERSION=fixture-1
+export RED_LETTER_EMBEDDING_KEY=
+export RED_LETTER_EMBEDDING_ALLOW_HTTP=1
+export RED_LETTER_SYNTHESIS_URL="http://host.docker.internal:$model_port/chat/completions"
+export RED_LETTER_SYNTHESIS_MODEL=fixture-newsroom
+export RED_LETTER_SYNTHESIS_KEY=
+export RED_LETTER_MODEL_ALLOW_HTTP=1
+export RED_LETTER_EDITOR_URL= RED_LETTER_EDITOR_MODEL= RED_LETTER_EDITOR_KEY=
+export RED_LETTER_WRITER_URL= RED_LETTER_WRITER_MODEL= RED_LETTER_WRITER_KEY=
+export RED_LETTER_VALIDATOR_URL= RED_LETTER_VALIDATOR_MODEL= RED_LETTER_VALIDATOR_KEY=
+export RED_LETTER_EDITION_URL= RED_LETTER_EDITION_MODEL= RED_LETTER_EDITION_KEY=
+export RED_LETTER_ARTICLE_TARGET=7 RED_LETTER_EDITOR_TARGET=7
+export RED_LETTER_NEWS_MODE=shadow RED_LETTER_NEWSROOM_MODE=shadow
+export RED_LETTER_AUTO_LIVE=false
+
+if [[ ${RED_LETTER_SMOKE_BUILD:-1} == 1 ]]; then
+  "${compose[@]}" build news
+fi
+# Leave the scheduler stopped until private staging has been checked.
+"${compose[@]}" up -d --wait db migrate reader publisher
+db() { "${compose[@]}" exec -T db psql -U postgres -d red_letter -X -v ON_ERROR_STOP=1 "$@"; }
+worker() { "${compose[@]}" run --rm --no-deps news "$@"; }
+db < "$scratch/seed.sql"
+"${compose[@]}" run --rm --no-deps --entrypoint sh \
+  -v "$scratch/media:/fixture-media:ro" news \
+  -c 'cp -R /fixture-media/. "$RED_LETTER_MEDIA_DIR/"'
+
+worker newsroom-cluster
+[[ $(db -Atc 'SELECT COUNT(*) FROM report_embeddings') == 14 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM discovery_clusters') == 7 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM discovery_cluster_snapshots WHERE independent_count=2') == 7 ]]
+worker newsroom-editor --current
+[[ $(db -Atc 'SELECT COUNT(*) FROM newsroom_assignments') == 7 ]]
+for _ in $(seq 1 12); do
+  worker newsroom-writer
+  if [[ $(db -Atc "SELECT COUNT(*) FROM newsroom_assignment_versions WHERE status='ready'") == 7 ]]; then
+    break
+  fi
+done
+worker newsroom-status
+[[ $(db -Atc "SELECT COUNT(*) FROM newsroom_assignment_versions WHERE status='ready'") == 7 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM source_snapshots') == 14 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM articles') == 0 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM staged_editions') == 0 ]]
+[[ $(curl -sS -o /dev/null -w '%{http_code}' "$reader/v1/editions/current") == 503 ]]
+
+world_candidate=$(db -Atc "SELECT i.id FROM source_snapshot_images i JOIN source_snapshots s ON s.id=i.snapshot_id WHERE s.report_id='report-world-a'")
+asset=$(cat "$scratch/asset.txt")
+[[ $(curl -sS -o /dev/null -w '%{http_code}' "$reader/v1/media/$asset?candidate=$world_candidate") == 404 ]]
+
+"${compose[@]}" run --rm --no-deps -e RED_LETTER_NEWSROOM_MODE=publish news newsroom-stage --current
+[[ $(db -Atc 'SELECT COUNT(*) FROM staged_editions WHERE bundle IS NOT NULL') == 1 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM articles') == 0 ]]
+[[ $(curl -sS -o /dev/null -w '%{http_code}' "$reader/v1/editions/current") == 503 ]]
+# A shadow scheduler must leave even a previously staged newsroom bundle private.
+if "${compose[@]}" run --rm --no-deps scheduler scheduler --once > "$scratch/shadow-scheduler.log" 2>&1; then
+  echo "Shadow scheduler unexpectedly activated a staged newsroom bundle" >&2
+  exit 1
+fi
+if ! grep -q "Newsroom publication is disabled in shadow mode" "$scratch/shadow-scheduler.log"; then
+  cat "$scratch/shadow-scheduler.log" >&2
+  echo "Shadow scheduler failed for an unexpected reason" >&2
+  exit 1
+fi
+[[ $(db -Atc 'SELECT COUNT(*) FROM articles') == 0 ]]
+# A staged bundle must be rejected atomically if any current assignment is held.
+IFS='|' read -r held_assignment held_version <<< "$(db -Atc \
+  "SELECT v.assignment_id,v.version FROM newsroom_assignment_versions v
+   JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+   WHERE v.status='staged' ORDER BY v.assignment_id LIMIT 1")"
+[[ $held_assignment =~ ^[A-Za-z0-9_-]+$ && $held_version =~ ^[0-9]+$ ]]
+[[ $(db -Atc "WITH changed AS (
+  UPDATE newsroom_assignment_versions SET status='held'
+  WHERE assignment_id='$held_assignment' AND version=$held_version AND status='staged'
+  RETURNING 1) SELECT COUNT(*) FROM changed") == 1 ]]
+if "${compose[@]}" run --rm --no-deps -e RED_LETTER_NEWSROOM_MODE=publish \
+  scheduler scheduler --once > "$scratch/held-scheduler.log" 2>&1; then
+  echo "Scheduler unexpectedly activated a held assignment" >&2
+  exit 1
+fi
+if ! grep -q "The newsroom assignment is no longer ready for publication" "$scratch/held-scheduler.log"; then
+  cat "$scratch/held-scheduler.log" >&2
+  echo "Held-assignment activation failed for an unexpected reason" >&2
+  exit 1
+fi
+[[ $(db -Atc 'SELECT COUNT(*) FROM articles') == 0 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM editions') == 0 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM article_revisions') == 0 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM article_revision_evidence') == 0 ]]
+[[ $(db -Atc "WITH changed AS (
+  UPDATE newsroom_assignment_versions SET status='staged'
+  WHERE assignment_id='$held_assignment' AND version=$held_version AND status='held'
+  RETURNING 1) SELECT COUNT(*) FROM changed") == 1 ]]
+"${compose[@]}" run --rm --no-deps -e RED_LETTER_NEWSROOM_MODE=publish scheduler scheduler --once
+
+curl -fsS "$reader/v1/editions/current" |
+  jq -e '(.groupsBySection | length) == 8 and (all(.groupsBySection[]; length > 0))'
+[[ $(db -Atc 'SELECT COUNT(*) FROM articles') == 7 ]]
+[[ $(db -Atc 'SELECT COUNT(*) FROM article_revision_evidence') == 7 ]]
+world_id=$(db -Atc "SELECT id FROM articles WHERE content->'sectionSlugs' ? 'world'")
+india_id=$(db -Atc "SELECT id FROM articles WHERE content->'sectionSlugs' ? 'india'")
+curl -fsS "$reader/v1/articles/$world_id" > "$scratch/world.json"
+jq -e '(.sources | length) == 2 and (.image.caption | length) > 0 and (.image.credit | length) > 0' "$scratch/world.json"
+world_image=$(jq -r '.image.url' "$scratch/world.json")
+india_image=$(curl -fsS "$reader/v1/articles/$india_id" | jq -r '.image.url')
+curl -fsS "$world_image" > "$scratch/published.jpg"
+cmp "$scratch/published.jpg" backend/checks/newsroom-fixture.jpg
+curl -fsS "$india_image" > /dev/null
+
+# The authenticated legacy publisher cannot use an unmanaged candidate reference.
+publisher_token=$("${compose[@]}" exec -T publisher sh -c 'printf %s "$PUBLISHER_TOKEN"')
+jq 'del(.relatedLiveId) | .id = "unverified-media-fixture"' "$scratch/world.json" > "$scratch/unverified.json"
+unverified_status=$(curl -sS -o "$scratch/unverified-response.json" -w '%{http_code}' \
+  -X PUT -H "Authorization: Bearer $publisher_token" -H 'Content-Type: application/json' \
+  --data-binary "@$scratch/unverified.json" "$publisher/v1/publish/articles/unverified-media-fixture")
+[[ $unverified_status == 409 || $unverified_status == 422 ]]
+curl -fsS -X PUT -H "Authorization: Bearer $publisher_token" -H 'Content-Type: application/json' \
+  -d '{"revision":2,"notice":"Synthetic newsroom smoke withdrawal."}' \
+  "$publisher/v1/publish/articles/$world_id/withdrawal" > /dev/null
+unset publisher_token
+[[ $(curl -sS -o /dev/null -w '%{http_code}' "$reader/v1/articles/$world_id") == 410 ]]
+[[ $(curl -sS -o /dev/null -w '%{http_code}' "$world_image") == 404 ]]
+curl -fsS "$india_image" > /dev/null
+"${compose[@]}" run --rm --no-deps -e RED_LETTER_NEWSROOM_MODE=publish scheduler scheduler --once
+[[ $(db -Atc 'SELECT COUNT(*) FROM editions') == 1 ]]
+echo 'Newsroom smoke passed: embeddings, commissioning, private drafting and staging, atomic edition, source and image provenance, and withdrawal.'

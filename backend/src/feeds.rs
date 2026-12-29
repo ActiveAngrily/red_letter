@@ -28,6 +28,12 @@ pub struct Report {
     pub source_id: String,
     pub public_reuse: bool,
     pub synthesis_allowed: bool,
+    pub feed_url: String,
+    pub original_url: String,
+    pub language: Option<String>,
+    pub embedding_allowed: bool,
+    pub independence_group: Option<String>,
+    pub syndication_group: Option<String>,
 }
 
 pub struct FeedResult {
@@ -45,12 +51,49 @@ struct Source {
     headline_terms: Vec<String>,
     public_reuse: bool,
     synthesis_allowed: bool,
+    poll_minutes: i64,
+    min_poll_minutes: i64,
+    embedding_allowed: bool,
+    language: Option<String>,
+    independence_group: Option<String>,
+    syndication_group: Option<String>,
 }
 
 #[derive(Clone, Copy)]
 pub struct SourcePolicy {
     pub public_reuse: bool,
     pub synthesis_allowed: bool,
+}
+
+#[derive(Clone)]
+pub struct DiscoveryPolicy {
+    pub publisher: String,
+    pub feed_url: String,
+    pub public_reuse: bool,
+    pub synthesis_allowed: bool,
+    pub embedding_allowed: bool,
+    pub independence_group: Option<String>,
+    pub syndication_group: Option<String>,
+}
+
+pub fn discovery_policies(registry: &str) -> Result<HashMap<String, DiscoveryPolicy>> {
+    Ok(parse_sources(registry)?
+        .into_iter()
+        .map(|s| {
+            (
+                s.id,
+                DiscoveryPolicy {
+                    publisher: s.publisher,
+                    feed_url: s.url.to_string(),
+                    public_reuse: s.public_reuse,
+                    synthesis_allowed: s.synthesis_allowed,
+                    embedding_allowed: s.embedding_allowed,
+                    independence_group: s.independence_group,
+                    syndication_group: s.syndication_group,
+                },
+            )
+        })
+        .collect())
 }
 
 pub fn source_policies(registry: &str) -> Result<HashMap<String, SourcePolicy>> {
@@ -125,6 +168,39 @@ fn parse_sources(registry: &str) -> Result<Vec<Source>> {
                 })
                 .transpose()?
                 .unwrap_or(false);
+            let embedding_allowed = entry
+                .get("embedding_allowed")
+                .map(|v| {
+                    v.as_bool()
+                        .context("Feed embedding_allowed must be a boolean")
+                })
+                .transpose()?
+                .unwrap_or(true);
+            let poll_minutes = entry.get("poll_minutes").map_or(Ok(20), |v| {
+                v.as_i64()
+                    .filter(|n| (5..=1440).contains(n))
+                    .context("Feed poll_minutes must be an integer between 5 and 1440")
+            })?;
+            // An explicit minimum permits faster polling when a publisher allows it.
+            let min_poll_minutes = entry
+                .get("min_poll_minutes")
+                .map_or(Ok(poll_minutes), |v| {
+                    v.as_i64()
+                        .filter(|n| (5..=poll_minutes).contains(n))
+                        .context("Feed min_poll_minutes must be between 5 and poll_minutes")
+                })?;
+            let optional_text = |key: &str| -> Result<Option<String>> {
+                entry
+                    .get(key)
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+                            .map(str::to_owned)
+                            .with_context(|| format!("Feed {key} must be short nonempty text"))
+                    })
+                    .transpose()
+            };
             Ok(Source {
                 id: id.into(),
                 publisher: publisher.into(),
@@ -134,6 +210,12 @@ fn parse_sources(registry: &str) -> Result<Vec<Source>> {
                 headline_terms: headline_terms(entry)?,
                 public_reuse,
                 synthesis_allowed,
+                poll_minutes,
+                min_poll_minutes,
+                embedding_allowed,
+                language: optional_text("language")?,
+                independence_group: optional_text("independence_group")?,
+                syndication_group: optional_text("syndication_group")?,
             })
         })
         .collect()
@@ -202,6 +284,184 @@ pub async fn fetch_all(client: &Client, registry: &str) -> Result<Vec<FeedResult
     }
     results.sort_by(|left, right| left.source_id.cmp(&right.source_id));
     Ok(results)
+}
+
+#[derive(Clone, Default)]
+pub struct PollState {
+    pub feed_url: Option<String>,
+    pub next_poll_at: Option<DateTime<Utc>>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+pub struct PollResult {
+    pub source_id: String,
+    pub feed_url: String,
+    pub poll_minutes: i64,
+    pub min_poll_minutes: i64,
+    pub attempted_at: DateTime<Utc>,
+    pub completed_at: DateTime<Utc>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub retry_after_seconds: Option<i64>,
+    pub error_code: Option<&'static str>,
+    /// `None` is a successful 304 response, `Some` is a parsed feed.
+    pub result: Result<Option<Vec<Report>>>,
+}
+
+pub async fn fetch_scheduled(
+    client: &Client,
+    registry: &str,
+    states: &HashMap<String, PollState>,
+    force: bool,
+) -> Result<Vec<PollResult>> {
+    let now = Utc::now();
+    let mut sources = parse_sources(registry)?.into_iter().filter(|source| {
+        force
+            || states.get(&source.id).is_none_or(|s| {
+                s.feed_url.as_deref() != Some(source.url.as_str())
+                    || s.next_poll_at.is_none_or(|t| t <= now)
+            })
+    });
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut results = Vec::new();
+    loop {
+        while tasks.len() < MAX_PARALLEL {
+            let Some(source) = sources.next() else { break };
+            let state = states
+                .get(&source.id)
+                .filter(|s| s.feed_url.as_deref() == Some(source.url.as_str()))
+                .cloned()
+                .unwrap_or_default();
+            let client = client.clone();
+            tasks.spawn(async move {
+                let attempted_at = Utc::now();
+                let (result, etag, last_modified, retry_after_seconds) =
+                    fetch_conditional(&client, &source, &state).await;
+                let error_code = result.as_ref().err().map(classify_feed_error);
+                PollResult {
+                    source_id: source.id,
+                    feed_url: source.url.to_string(),
+                    poll_minutes: source.poll_minutes,
+                    min_poll_minutes: source.min_poll_minutes,
+                    attempted_at,
+                    completed_at: Utc::now(),
+                    etag,
+                    last_modified,
+                    retry_after_seconds,
+                    error_code,
+                    result,
+                }
+            });
+        }
+        let Some(joined) = tasks.join_next().await else {
+            break;
+        };
+        results.push(joined.context("Feed polling task failed")?);
+    }
+    results.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    Ok(results)
+}
+
+async fn fetch_conditional(
+    client: &Client,
+    source: &Source,
+    state: &PollState,
+) -> (
+    Result<Option<Vec<Report>>>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+) {
+    let mut request = client
+        .get(source.url.clone())
+        .header(
+            reqwest::header::ACCEPT,
+            "application/rss+xml, application/atom+xml, application/xml, text/xml",
+        )
+        .timeout(Duration::from_secs(15));
+    if let Some(etag) = &state.etag {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    if let Some(modified) = &state.last_modified {
+        request = request.header(reqwest::header::IF_MODIFIED_SINCE, modified);
+    }
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => return (Err(error.into()), None, None, None),
+    };
+    if response.url() != &source.url
+        || response.status().is_redirection()
+            && response.status() != reqwest::StatusCode::NOT_MODIFIED
+    {
+        return (
+            Err(anyhow::anyhow!(
+                "Feed endpoint redirected; update the source registry"
+            )),
+            None,
+            None,
+            None,
+        );
+    }
+    let header = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 1024)
+            .map(str::to_owned)
+    };
+    let etag = header(reqwest::header::ETAG);
+    let modified = header(reqwest::header::LAST_MODIFIED);
+    let retry_after = if matches!(response.status().as_u16(), 429 | 503) {
+        header(reqwest::header::RETRY_AFTER)
+            .and_then(|value| retry_after_seconds(&value, Utc::now()))
+    } else {
+        None
+    };
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return (
+            Ok(None),
+            etag.or_else(|| state.etag.clone()),
+            modified.or_else(|| state.last_modified.clone()),
+            None,
+        );
+    }
+    let result = async {
+        response.error_for_status_ref()?;
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|n| n <= MAX_BYTES as u64),
+            "Feed response exceeds the size limit"
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                chunk.len() <= MAX_BYTES - bytes.len(),
+                "Feed response exceeds the size limit"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        parse_feed(&bytes, source).map(Some)
+    }
+    .await;
+    (result, etag, modified, retry_after)
+}
+
+fn retry_after_seconds(value: &str, now: DateTime<Utc>) -> Option<i64> {
+    let seconds = value
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0)
+        .or_else(|| {
+            DateTime::parse_from_rfc2822(value.trim())
+                .ok()
+                .map(|date| (date.with_timezone(&Utc) - now).num_seconds().max(0))
+        })?;
+    // Bound malformed or unreasonable server values to one month.
+    Some(seconds.min(30 * 24 * 60 * 60))
 }
 
 fn classify_feed_error(error: &anyhow::Error) -> &'static str {
@@ -303,7 +563,7 @@ impl Entry {
     }
 
     fn report(self, source: &Source) -> Option<Report> {
-        let headline = clean_text(&self.title, 300);
+        let headline = clean_headline(&self.title, &source.publisher);
         if !source.headline_terms.is_empty() {
             let lowercase = headline.to_lowercase();
             if !source
@@ -323,6 +583,7 @@ impl Entry {
         {
             return None;
         }
+        let original_url = link.to_string();
         let url = canonicalize(link);
         if url.len() > 2083 {
             return None;
@@ -339,6 +600,12 @@ impl Entry {
             source_id: source.id.clone(),
             public_reuse: source.public_reuse,
             synthesis_allowed: source.synthesis_allowed,
+            feed_url: source.url.to_string(),
+            original_url,
+            language: source.language.clone(),
+            embedding_allowed: source.embedding_allowed,
+            independence_group: source.independence_group.clone(),
+            syndication_group: source.syndication_group.clone(),
         })
     }
 }
@@ -375,6 +642,20 @@ fn clean_text(raw: &str, limit: usize) -> String {
         .collect::<String>()
         .trim_end()
         .to_owned()
+}
+
+fn clean_headline(raw: &str, publisher: &str) -> String {
+    let mut title = clean_text(raw, 300);
+    for separator in [" | ", " - ", " – ", " — "] {
+        if let Some((prefix, suffix)) = title.rsplit_once(separator) {
+            if suffix.to_lowercase() == publisher.to_lowercase() {
+                let length = prefix.len();
+                title.truncate(length);
+                break;
+            }
+        }
+    }
+    title.trim().to_owned()
 }
 
 fn clean_description(raw: &str) -> String {
@@ -414,7 +695,24 @@ fn clean_description(raw: &str) -> String {
         _ => None,
     })
     .unwrap_or(std::borrow::Cow::Borrowed(&plain));
-    clean_text(&plain, 550)
+    let mut plain = clean_text(&plain, 550);
+    for suffix in [
+        " Read more",
+        " Read more.",
+        " Continue reading",
+        " Continue reading.",
+    ] {
+        if plain.to_lowercase().ends_with(&suffix.to_lowercase()) {
+            let length = plain
+                .char_indices()
+                .rev()
+                .nth(suffix.chars().count() - 1)
+                .map_or(plain.len(), |(i, _)| i);
+            plain.truncate(length);
+            break;
+        }
+    }
+    plain.trim().to_owned()
 }
 
 fn parse_date(value: &str, default_offset: Option<&str>) -> Option<DateTime<Utc>> {
@@ -476,6 +774,8 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
     let mut field = None::<(usize, Field)>;
     let mut reports = Vec::new();
     let mut seen = HashSet::new();
+    let mut language = source.language.clone();
+    let mut language_depth = None;
     loop {
         let event = reader.read_event().context("Parse RSS or Atom XML")?;
         match event {
@@ -490,8 +790,24 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
                         b"RDF" | b"feed" => 2,
                         _ => bail!("Response is not an RSS or Atom feed"),
                     });
+                    if language.is_none() {
+                        for attribute in tag.attributes() {
+                            let attribute = attribute?;
+                            if attribute.key.as_ref() == b"xml:lang" {
+                                language =
+                                    Some(attribute.unescape_value()?.chars().take(35).collect());
+                            }
+                        }
+                    }
                 }
                 let name = tag.local_name();
+                if entry.is_none()
+                    && name.as_ref() == b"language"
+                    && depth <= 3
+                    && language.is_none()
+                {
+                    language_depth = Some(depth);
+                }
                 if root == Some(depth) && matches!(name.as_ref(), b"item" | b"entry") {
                     entry = Some((depth, Entry::default()));
                 } else if let Some((entry_depth, current)) = entry.as_mut() {
@@ -531,6 +847,18 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
                 }
             }
             Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) => {
+                if language_depth == Some(depth) {
+                    let value = match &event {
+                        Event::Text(text) => text.decode()?.into_owned(),
+                        Event::CData(text) => text.decode()?.into_owned(),
+                        Event::GeneralRef(reference) => reference_text(reference)?,
+                        _ => unreachable!(),
+                    };
+                    let value = value.trim();
+                    if !value.is_empty() && value.len() <= 35 {
+                        language = Some(value.to_owned());
+                    }
+                }
                 if let (Some((_, current)), Some((_, target))) = (entry.as_mut(), field) {
                     let piece = match event {
                         Event::Text(text) => text.decode()?.into_owned(),
@@ -545,6 +873,9 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
                 }
             }
             Event::End(_) => {
+                if language_depth == Some(depth) {
+                    language_depth = None;
+                }
                 if field.is_some_and(|(field_depth, _)| field_depth == depth) {
                     field = None;
                 }
@@ -570,6 +901,11 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
         root.is_some() && depth == 0,
         "Response is not a complete feed"
     );
+    for report in &mut reports {
+        if report.language.is_none() {
+            report.language = language.clone();
+        }
+    }
     Ok(reports)
 }
 
@@ -587,7 +923,55 @@ mod tests {
             headline_terms: Vec::new(),
             public_reuse: false,
             synthesis_allowed: false,
+            poll_minutes: 20,
+            min_poll_minutes: 20,
+            embedding_allowed: true,
+            language: None,
+            independence_group: None,
+            syndication_group: None,
         }
+    }
+
+    #[test]
+    fn reads_discovery_controls_and_feed_language() {
+        let registry = r#"[{"id":"test","publisher":"Test Press","url":"https://example.org/feed.xml",
+            "section":"world","poll_minutes":10,"embedding_allowed":false,"independence_group":"desk"}]"#;
+        let source = parse_sources(registry).unwrap().remove(0);
+        assert_eq!(source.poll_minutes, 10);
+        assert!(!source.embedding_allowed);
+        let items = parse_feed(br#"<rss><channel><language>en-IN</language><item>
+            <title>Flood response | Test Press</title><link>https://example.org/story?utm_source=rss</link>
+            <description>Local response Read more</description></item></channel></rss>"#, &source).unwrap();
+        assert_eq!(items[0].headline, "Flood response");
+        assert_eq!(items[0].summary.as_deref(), Some("Local response"));
+        assert_eq!(items[0].language.as_deref(), Some("en-IN"));
+        assert_eq!(items[0].url, "https://example.org/story");
+        assert_eq!(
+            items[0].original_url,
+            "https://example.org/story?utm_source=rss"
+        );
+        assert!(!items[0].embedding_allowed);
+    }
+
+    #[test]
+    fn validates_rate_floor_and_retry_after() {
+        let registry = serde_json::json!([{"id":"test","publisher":"Test Press",
+            "url":"https://example.org/feed.xml","section":"world","poll_minutes":60,"min_poll_minutes":30}]);
+        let source = parse_sources(&registry.to_string()).unwrap().remove(0);
+        assert_eq!(source.min_poll_minutes, 30);
+        let mut invalid = registry.clone();
+        invalid[0]["min_poll_minutes"] = 61.into();
+        assert!(parse_sources(&invalid.to_string()).is_err());
+        let now = DateTime::parse_from_rfc3339("2015-10-21T07:27:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(retry_after_seconds("120", now), Some(120));
+        assert_eq!(
+            retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT", now),
+            Some(60)
+        );
+        assert_eq!(retry_after_seconds("invalid", now), None);
+        assert_eq!(retry_after_seconds("-1", now), None);
     }
 
     #[test]
