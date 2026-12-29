@@ -657,9 +657,9 @@ async fn catch_up(pool: &PgPool) -> Result<bool> {
     Ok(true)
 }
 
-fn live_eligible(reports: &[StoryReport]) -> bool {
-    let independent: HashSet<_> = reports.iter().map(|report| &report.publisher).collect();
-    let live_terms = [
+fn has_live_term(headline: &str) -> bool {
+    let tokens = title_tokens(headline);
+    [
         "emergency",
         "evacuation",
         "earthquake",
@@ -668,111 +668,261 @@ fn live_eligible(reports: &[StoryReport]) -> bool {
         "wildfire",
         "warning",
         "ongoing",
-    ];
-    independent.len() >= 2
-        && reports.iter().any(|report| {
-            let title = title_tokens(&report.headline);
-            live_terms.iter().any(|term| title.contains(*term))
-        })
+    ]
+    .iter()
+    .any(|term| tokens.contains(*term))
 }
 
 async fn live_news(pool: &PgPool, contract: &Contract) -> Result<usize> {
     if !enabled("RED_LETTER_AUTO_LIVE") {
         return Ok(0);
     }
-    let jobs: Vec<(String, Value)> = sqlx::query_as(
-        "SELECT a.id, a.content FROM news_drafts d JOIN articles a ON a.id = d.article_id
-         WHERE a.withdrawal IS NULL AND d.evidence_at > now() - interval '24 hours'
-         ORDER BY d.evidence_at DESC LIMIT 20",
+    // Oldest outstanding membership first ensures a busy stream cannot starve older events.
+    let jobs: Vec<String> = sqlx::query_scalar(
+        "SELECT a.id FROM news_drafts d JOIN articles a ON a.id=d.article_id
+         JOIN news_clusters c ON c.id=d.cluster_id JOIN feed_reports anchor ON anchor.id=c.anchor_report_id
+         LEFT JOIN news_live_progress p ON p.article_id=a.id
+         JOIN LATERAL (
+             SELECT min(r.sequence) AS first_sequence FROM news_cluster_reports r
+             JOIN feed_reports f ON f.id=r.report_id
+             WHERE r.cluster_id=d.cluster_id AND r.sequence > COALESCE(p.last_sequence,0)
+               AND f.public_reuse AND f.synthesis_allowed
+               AND f.discovered_at > now() - interval '24 hours'
+         ) work ON work.first_sequence IS NOT NULL
+         WHERE a.withdrawal IS NULL AND anchor.public_reuse AND anchor.synthesis_allowed
+           AND NOT EXISTS (
+               SELECT 1 FROM news_cluster_reports r JOIN feed_reports f ON f.id=r.report_id
+               WHERE r.cluster_id=d.cluster_id AND (NOT f.public_reuse OR NOT f.synthesis_allowed)
+           )
+           AND NOT COALESCE(p.saturated,false)
+         ORDER BY work.first_sequence, a.id LIMIT 20",
     )
     .fetch_all(pool)
     .await?;
     let mut changed = 0;
-    for (article_id, article) in jobs {
-        let reports = evidence(pool, &article_id).await?;
-        if !live_eligible(&reports) {
-            continue;
-        }
+    for article_id in jobs {
         let id = stable_id("live", &article_id);
         let mut tx = publication::locked(pool).await.map_err(as_error)?;
+        // Re-read under the lock to honor a withdrawal or correction since job selection.
+        let article: Option<Value> =
+            sqlx::query_scalar("SELECT a.content FROM articles a JOIN news_drafts d ON a.id=d.article_id
+             JOIN news_clusters c ON c.id=d.cluster_id JOIN feed_reports anchor ON anchor.id=c.anchor_report_id
+             WHERE a.id=$1 AND a.withdrawal IS NULL AND anchor.public_reuse AND anchor.synthesis_allowed
+               AND NOT EXISTS (
+                   SELECT 1 FROM news_cluster_reports r JOIN feed_reports f ON f.id=r.report_id
+                   WHERE r.cluster_id=d.cluster_id AND (NOT f.public_reuse OR NOT f.synthesis_allowed)
+               )")
+                .bind(&article_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(article) = article else {
+            continue;
+        };
+        // Re-read after acquiring the publisher lock: another worker may have completed it.
         let previous: Option<Value> =
-            sqlx::query_scalar("SELECT content FROM live_events WHERE id = $1")
+            sqlx::query_scalar("SELECT content FROM live_events WHERE id=$1")
                 .bind(&id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let existing: Vec<Value> = previous
-            .as_ref()
-            .and_then(|value| value["updates"].as_array())
-            .cloned()
-            .unwrap_or_default();
-        let old: HashSet<_> = existing
-            .iter()
-            .filter_map(|item| item["id"].as_str())
-            .collect();
-        let latest = previous
+        let progress: Option<(i64, Option<DateTime<Utc>>, Value, Option<DateTime<Utc>>, Vec<String>)> =
+            sqlx::query_as("SELECT last_sequence, baseline, publishers, live_term_at, pending_ids FROM news_live_progress WHERE article_id=$1")
+                .bind(&article_id).fetch_optional(&mut *tx).await?;
+        // Keep the upgrade watermark across every page, not only the first one.
+        let default_baseline = previous
             .as_ref()
             .and_then(|value| utc(&value["updatedAt"]).ok());
-        let current = Utc::now();
-        // Compare against the source headlines of every existing entry, including earlier
-        // reports in this batch, so repeated coverage does not become a new development.
-        let mut seen: Vec<_> = reports
-            .iter()
-            .filter(|report| old.contains(report.id.as_str()))
-            .map(|report| title_tokens(&report.headline))
+        let (last, baseline, saved_publishers, mut term_at, mut pending) =
+            progress.unwrap_or((0, default_baseline, json!([]), None, Vec::new()));
+        let now = Utc::now();
+        let cutoff = now - Duration::hours(24);
+        let mut publishers: Vec<(String, DateTime<Utc>)> = saved_publishers
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| Some((item["name"].as_str()?.to_owned(), utc(&item["at"]).ok()?)))
+            .filter(|(_, at)| *at > cutoff)
             .collect();
-        let mut new = Vec::new();
-        for report in &reports {
-            if old.contains(report.id.as_str())
-                || latest.is_some_and(|last| report.discovered <= last)
-                || report.discovered <= current - Duration::hours(24)
-            {
-                continue;
-            }
-            let tokens = title_tokens(&report.headline);
-            if seen
-                .iter()
-                .any(|previous| near_duplicate(previous, &tokens))
-            {
-                continue;
-            }
-            seen.push(tokens);
-            new.push(report);
+        if term_at.is_some_and(|at| at <= cutoff) {
+            term_at = None;
         }
-        if new.is_empty() || existing.len() + new.len() > 300 {
+        // Pending candidates can age out independently while admission is waiting.
+        pending = sqlx::query_scalar("SELECT id FROM feed_reports WHERE id=ANY($1) AND discovered_at > $2 AND public_reuse AND synthesis_allowed ORDER BY discovered_at,id")
+            .bind(&pending).bind(cutoff).fetch_all(&mut *tx).await?;
+        let rows = sqlx::query(
+            "SELECT r.sequence, f.* FROM news_cluster_reports r JOIN feed_reports f ON f.id=r.report_id
+             JOIN news_drafts d ON d.cluster_id=r.cluster_id
+             WHERE d.article_id=$1 AND r.sequence > $2 AND f.public_reuse AND f.synthesis_allowed
+               AND f.discovered_at > now() - interval '24 hours'
+             ORDER BY r.sequence LIMIT 100")
+            .bind(&article_id).bind(last).fetch_all(&mut *tx).await?;
+        if rows.is_empty() {
             continue;
         }
-        let first_time = previous
-            .as_ref()
-            .and_then(|value| value["publishedAt"].as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| timestamp(current));
-        let revision = previous
-            .as_ref()
-            .and_then(|value| value["revision"].as_i64())
-            .unwrap_or(0)
-            + 1;
-        let mut updates = existing;
-        for item in &new {
-            updates.push(json!({"id":item.id,"publishedAt":timestamp(current),
-                "text":format!("{} reports: {}",item.publisher,item.headline),"sources":[item.public_source()]}));
+        let mut reports = Vec::with_capacity(rows.len());
+        let mut cursor = last;
+        for row in rows {
+            let sequence: i64 = row.try_get("sequence")?;
+            reports.push((
+                sequence,
+                StoryReport {
+                    id: row.try_get("id")?,
+                    publisher: row.try_get("publisher")?,
+                    source_id: row.try_get("source_id")?,
+                    url: row.try_get("url")?,
+                    headline: row.try_get("headline")?,
+                    summary: row.try_get("summary")?,
+                    published: row.try_get("source_published_at")?,
+                    discovered: row.try_get("discovered_at")?,
+                },
+            ));
         }
-        let newest = new.last().unwrap();
-        let event = contract
-            .normalize(
-                "LiveInput",
-                json!({
-                    "id":id,"revision":revision,"headline":article["headline"],
-                    "summary":format!("Latest report from {}: {}",newest.publisher,newest.headline),
-                    "status":"active","publishedAt":first_time,"updatedAt":timestamp(current),
-                    "updates":updates,"relatedArticleIds":[article_id]
-                }),
+        let existing: Vec<Value> = previous
+            .as_ref()
+            .and_then(|v| v["updates"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        if existing.len() >= 300 {
+            // Preserve unconsumed work without repeatedly scheduling a full event.
+            eprintln!(
+                "Live event {article_id} reached its 300-update limit; later reports remain unprocessed."
+            );
+            sqlx::query("INSERT INTO news_live_progress (article_id,last_sequence,saturated) VALUES ($1,$2,true)
+                ON CONFLICT (article_id) DO UPDATE SET saturated=true")
+                .bind(&article_id).bind(last).execute(&mut *tx).await?;
+            tx.commit().await?;
+            continue;
+        }
+        let old: Vec<String> = existing
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect();
+        let mut seen_ids = old.clone();
+        seen_ids.extend(pending.iter().cloned());
+        let old_headlines: Vec<String> =
+            sqlx::query_scalar("SELECT headline FROM feed_reports WHERE id=ANY($1)")
+                .bind(&seen_ids)
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut seen: Vec<_> = old_headlines.iter().map(|h| title_tokens(h)).collect();
+        for (sequence, report) in &reports {
+            let prior_cursor = cursor;
+            cursor = *sequence;
+            if previous.is_none() {
+                // The two most recent distinct publishers and most recent live term are
+                // sufficient to evaluate the rolling 24-hour admission requirement.
+                if let Some((_, at)) = publishers
+                    .iter_mut()
+                    .find(|(name, _)| name == &report.publisher)
+                {
+                    *at = (*at).max(report.discovered);
+                } else {
+                    publishers.push((report.publisher.clone(), report.discovered));
+                }
+                publishers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                publishers.truncate(2);
+                if has_live_term(&report.headline) {
+                    term_at =
+                        Some(term_at.map_or(report.discovered, |at| at.max(report.discovered)));
+                }
+            }
+            let tokens = title_tokens(&report.headline);
+            if baseline.is_none_or(|time| report.discovered > time)
+                && !seen_ids.contains(&report.id)
+                && !seen.iter().any(|old| near_duplicate(old, &tokens))
+            {
+                if existing.len() + pending.len() >= 300 {
+                    // Before admission, retain recent candidates when the bounded queue fills.
+                    // Published entries cannot be removed, so full events stop below.
+                    if previous.is_some() {
+                        cursor = prior_cursor;
+                        break;
+                    }
+                    let oldest: Option<(String, DateTime<Utc>)> = sqlx::query_as("SELECT id,discovered_at FROM feed_reports WHERE id=ANY($1) ORDER BY discovered_at,id LIMIT 1")
+                        .bind(&pending).fetch_optional(&mut *tx).await?;
+                    let Some((oldest_id, oldest_at)) = oldest else {
+                        continue;
+                    };
+                    if oldest_at >= report.discovered {
+                        continue;
+                    }
+                    pending.retain(|id| id != &oldest_id);
+                    eprintln!("Live candidate limit reached; oldest pending report was dropped.");
+                }
+                seen.push(tokens);
+                seen_ids.push(report.id.clone());
+                pending.push(report.id.clone());
+            }
+        }
+        let eligible = previous.is_some() || (publishers.len() >= 2 && term_at.is_some());
+        let mut saturated = false;
+        if eligible && !pending.is_empty() {
+            // Bounded by the 300-entry live event limit, including candidates retained
+            // from earlier pages before the event had enough corroboration.
+            let rows = sqlx::query(
+                "SELECT * FROM feed_reports WHERE id=ANY($1) ORDER BY array_position($1,id)",
             )
-            .map_err(as_error)?;
-        publication::live(&mut tx, &id, &event)
-            .await
-            .map_err(as_error)?;
+            .bind(&pending)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut updates = existing;
+            let current = timestamp(now);
+            let first_time = previous
+                .as_ref()
+                .and_then(|v| v["publishedAt"].as_str())
+                .unwrap_or(&current);
+            let revision = previous
+                .as_ref()
+                .and_then(|v| v["revision"].as_i64())
+                .unwrap_or(0)
+                + 1;
+            let mut newest = None;
+            for row in rows {
+                let item = StoryReport {
+                    id: row.try_get("id")?,
+                    publisher: row.try_get("publisher")?,
+                    source_id: row.try_get("source_id")?,
+                    url: row.try_get("url")?,
+                    headline: row.try_get("headline")?,
+                    summary: row.try_get("summary")?,
+                    published: row.try_get("source_published_at")?,
+                    discovered: row.try_get("discovered_at")?,
+                };
+                updates.push(json!({"id":item.id,"publishedAt":current,
+                    "text":format!("{} reports: {}",item.publisher,item.headline),"sources":[item.public_source()]}));
+                newest = Some(item);
+            }
+            let newest = newest.context("Pending report disappeared")?;
+            saturated = updates.len() >= 300;
+            if saturated {
+                eprintln!(
+                    "Live event {article_id} reached its 300-update limit; later reports remain unprocessed."
+                );
+            }
+            let event = contract.normalize("LiveInput", json!({
+                "id":id,"revision":revision,"headline":article["headline"],
+                "summary":format!("Latest report from {}: {}",newest.publisher,newest.headline),
+                "status":"active","publishedAt":first_time,"updatedAt":current,
+                "updates":updates,"relatedArticleIds":[article_id]
+            })).map_err(as_error)?;
+            publication::live(&mut tx, &id, &event)
+                .await
+                .map_err(as_error)?;
+            pending.clear();
+            changed += 1;
+        }
+        let publishers = json!(
+            publishers
+                .iter()
+                .map(|(name, at)| json!({"name":name,"at":timestamp(*at)}))
+                .collect::<Vec<_>>()
+        );
+        sqlx::query("INSERT INTO news_live_progress (article_id,last_sequence,baseline,publishers,live_term_at,pending_ids,saturated)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (article_id) DO UPDATE SET
+            last_sequence=EXCLUDED.last_sequence, baseline=EXCLUDED.baseline,
+            publishers=EXCLUDED.publishers,live_term_at=EXCLUDED.live_term_at,pending_ids=EXCLUDED.pending_ids,saturated=EXCLUDED.saturated")
+            .bind(&article_id).bind(cursor).bind(baseline).bind(publishers).bind(term_at).bind(pending).bind(saturated)
+            .execute(&mut *tx).await?;
         tx.commit().await?;
-        changed += 1;
     }
     Ok(changed)
 }

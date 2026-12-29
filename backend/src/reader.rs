@@ -59,7 +59,7 @@ pub fn ids(value: &Value) -> Vec<String> {
 
 fn card(context: &Value) -> Value {
     let mut result = serde_json::Map::new();
-    for key in ["id", "headline", "kind", "publishedAt", "summary", "image"] {
+    for key in ["id", "headline", "kind", "publishedAt", "summary", "image", "sectionSlugs"] {
         result.insert(key.into(), context[key].clone());
     }
     Value::Object(result)
@@ -94,6 +94,7 @@ async fn current(pool: &PgPool, section: Option<String>) -> ApiResult {
                 let cards: Vec<_> = ids(&group["articleIds"])
                     .iter()
                     .filter_map(|id| records.get(id))
+                    .filter(|article| name == "frontpage" || ids(&article["sectionSlugs"]).contains(name))
                     .map(card)
                     .collect();
                 (!cards.is_empty())

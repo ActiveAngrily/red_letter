@@ -209,6 +209,10 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             include_str!("../migrations/003_feed_error_codes.sql"),
         ),
         (
+            "003_live_progress.sql",
+            include_str!("../migrations/003_live_progress.sql"),
+        ),
+        (
             "004_feed_reuse_status.sql",
             include_str!("../migrations/004_feed_reuse_status.sql"),
         ),
@@ -264,6 +268,11 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "PUBLISHER_ROLE",
             "red_letter_publisher",
             "GRANT SELECT, INSERT, UPDATE ON articles, editions, live_events, briefing, article_aliases, staged_editions TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON news_live_progress TO",
         ),
         (
             "PUBLISHER_ROLE",
