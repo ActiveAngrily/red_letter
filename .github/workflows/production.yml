@@ -49,3 +49,44 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm run test:integration
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/prod' && vars.PRODUCTION_DEPLOY_ENABLED == 'true'
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure deployment connection
+        env:
+          DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PRODUCTION_KNOWN_HOSTS }}
+        run: |
+          set -eu
+          test -n "$DEPLOY_KEY" && test -n "$KNOWN_HOSTS"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
+      - name: Build and deploy
+        env:
+          DEPLOY_HOST: ${{ secrets.PRODUCTION_HOST }}
+          DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9.-]+$ ]]
+          [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git ls-remote origin refs/heads/prod | cut -f1)" = "$RELEASE_SHA" || { echo 'A newer prod commit exists; skipping this release.'; exit 0; }
+          docker build -f Dockerfile.staging -t "red-letter:$RELEASE_SHA" .
+          target="$DEPLOY_USER@$DEPLOY_HOST"
+          ssh -o BatchMode=yes "$target" "mkdir -p ~/.red-letter/releases/$RELEASE_SHA/backend"
+          scp -o BatchMode=yes compose.production.yaml "$target:.red-letter/releases/$RELEASE_SHA/compose.production.yaml"
+          scp -o BatchMode=yes backend/feeds.production.json "$target:.red-letter/releases/$RELEASE_SHA/backend/feeds.production.json"
+          docker save "red-letter:$RELEASE_SHA" | gzip -1 | ssh -o BatchMode=yes "$target" 'gunzip | docker load'
+          test "$(git ls-remote origin refs/heads/prod | cut -f1)" = "$RELEASE_SHA" || { echo 'A newer prod commit exists; skipping activation.'; exit 0; }
+          ssh -o BatchMode=yes "$target" "cd ~/.red-letter/releases/$RELEASE_SHA && test -f ../../.env.production && ln -sfn ../../.env.production .env.production && RED_LETTER_IMAGE=red-letter:$RELEASE_SHA docker compose -f compose.production.yaml up -d --no-build --wait --wait-timeout 180"

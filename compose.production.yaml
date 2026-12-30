@@ -1,0 +1,42 @@
+name: red-letter-prod
+services:
+  production:
+    image: ${RED_LETTER_IMAGE:-red-letter:production}
+    build:
+      context: .
+      dockerfile: Dockerfile.staging
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    env_file:
+      - .env.production
+    environment:
+      RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
+      RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
+      RED_LETTER_MEDIA_BASE_URL: https://redletter.page
+      RED_LETTER_FEED_FIXED_INTERVAL: "true"
+      RED_LETTER_CLUSTER_SIMILARITY: "0.72"
+      RED_LETTER_EDITOR_TARGET: 100
+      RED_LETTER_ARTICLE_TARGET: 100
+      RED_LETTER_EDITOR_BATCH: 18
+      RED_LETTER_EDITOR_REVIEW_REVISION: related-reports-v3
+      RED_LETTER_EDITOR_INTERVAL_SECONDS: 120
+      RED_LETTER_LAYOUT_STRATEGY: priority
+      RED_LETTER_WRITER_CONCURRENCY: 1
+      RED_LETTER_MODEL_SOURCE_CHARS: 45000
+      RED_LETTER_AUTO_LIVE: "false"
+      RED_LETTER_PREVIEW_ENABLED: "false"
+    volumes:
+      - database:/var/lib/postgresql/data
+      - media:/var/lib/red-letter/media
+      - ./backend/feeds.production.json:/etc/red-letter/feeds.json:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "red-letter probe http://127.0.0.1:8080/ready && red-letter probe http://127.0.0.1:8081/ready && node -e \"fetch('http://127.0.0.1:3000/about').then(r=>process.exit(r.ok?0:1))\""]
+      interval: 15s
+      timeout: 8s
+      start_period: 45s
+volumes:
+  database:
+  media:

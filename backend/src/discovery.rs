@@ -258,11 +258,20 @@ async fn link_google_sightings(db: &mut PgConnection) -> Result<()> {
     ).execute(db).await?;
     Ok(())
 }
-fn next_interval(base: i64, minimum: i64, fetched: usize, added: u64, failures: i32) -> i64 {
+fn next_interval(
+    base: i64,
+    minimum: i64,
+    fetched: usize,
+    added: u64,
+    failures: i32,
+    fixed: bool,
+) -> i64 {
     if failures > 0 {
         return (base * (1_i64 << (failures - 1).clamp(0, 6))).min(1440);
     }
-    if added > 0 && fetched >= 20 {
+    if fixed {
+        base
+    } else if added > 0 && fetched >= 20 {
         base.min(10).max(minimum)
     } else if added == 0 {
         (base * 2).min(1440)
@@ -330,6 +339,7 @@ pub async fn poll(pool: &PgPool, force: bool) -> Result<Value> {
             count,
             added,
             failures,
+            std::env::var("RED_LETTER_FEED_FIXED_INTERVAL").is_ok_and(|v| v == "true"),
         );
         let delay = (interval * 60).max(outcome.retry_after_seconds.unwrap_or(0));
         let next = outcome.completed_at + Duration::seconds(delay);
@@ -1476,12 +1486,14 @@ mod tests {
     }
     #[test]
     fn schedule_uses_backoff_and_activity() {
-        assert_eq!(next_interval(20, 20, 0, 0, 1), 20);
-        assert_eq!(next_interval(20, 20, 0, 0, 4), 160);
-        assert_eq!(next_interval(20, 10, 50, 1, 0), 10);
-        assert_eq!(next_interval(60, 60, 50, 1, 0), 60);
-        assert_eq!(next_interval(60, 30, 50, 1, 0), 30);
-        assert_eq!(next_interval(20, 20, 10, 0, 0), 40);
+        assert_eq!(next_interval(20, 20, 0, 0, 1, false), 20);
+        assert_eq!(next_interval(20, 20, 0, 0, 4, false), 160);
+        assert_eq!(next_interval(20, 10, 50, 1, 0, false), 10);
+        assert_eq!(next_interval(60, 60, 50, 1, 0, false), 60);
+        assert_eq!(next_interval(60, 30, 50, 1, 0, false), 30);
+        assert_eq!(next_interval(20, 20, 10, 0, 0, false), 40);
+        assert_eq!(next_interval(60, 60, 0, 0, 0, true), 60);
+        assert_eq!(next_interval(60, 60, 0, 0, 2, true), 120);
     }
     #[test]
     fn embedding_configuration_rejects_plaintext_keys_and_defaults_blank_values() {
