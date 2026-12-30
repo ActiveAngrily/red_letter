@@ -37,7 +37,9 @@ export function Unavailable() {
 
 export function Sources({
   sources,
+  id,
 }: {
+  id?: string;
   sources: {
     id: string;
     publisher: string;
@@ -47,24 +49,23 @@ export function Sources({
   }[];
 }) {
   return (
-    <section className="sources" aria-label="Sources">
+    <section className="sources" aria-label="Sources" id={id}>
       <h2>Sources</h2>
       <ul>
         {sources.map((source) => {
           const url = safeUrl(source.url);
           return (
             <li key={source.id}>
+              <span className="source-publisher">{source.publisher}</span>
               {url ? (
-                <a href={url}>{source.title || source.publisher}</a>
+                <a className="source-title" href={url} aria-label={source.title ? undefined : 'Read original report from ' + source.publisher}>
+                  {source.title || 'Read original report'}
+                </a>
               ) : (
-                source.title || source.publisher
+                source.title && <span className="source-title">{source.title}</span>
               )}
-              {source.title && <> · {source.publisher}</>}
               {source.publishedAt && (
-                <>
-                  {' '}
-                  · <DateLabel value={source.publishedAt} />
-                </>
+                <div className="source-date"><DateLabel value={source.publishedAt} /></div>
               )}
             </li>
           );

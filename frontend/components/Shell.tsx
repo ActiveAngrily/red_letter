@@ -1,7 +1,8 @@
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { useEffect, useRef, useState } from 'react';
-import Navigation from './Navigation';
+import Navigation, { sectionName } from './Navigation';
+import { sections } from '@/lib/types';
 import Icon from './Icons';
 
 export default function Shell({
@@ -46,9 +47,11 @@ export default function Shell({
   }, [events]);
   const date = scheduledAt ? new Date(scheduledAt) : null;
   const compact = pathname.startsWith('/article/') || pathname.startsWith('/live/');
+  const editionLabel = preview ? 'Upcoming edition' : sample ? 'Sample edition' : 'International edition';
   return (
     <>
       <div className={'navigation-progress' + (navigating ? ' active' : '')} aria-hidden="true" />
+      {compact && <div className="reading-progress" aria-hidden="true" />}
       <a className="skip-link" href="#main-content">
         Skip to content
       </a>
@@ -73,14 +76,17 @@ export default function Shell({
                     timeZone: 'UTC',
                   })}
                 </time>
-                <span>{preview ? 'Next edition preview' : sample ? 'Sample edition' : 'International edition'}</span>
+                <span>{editionLabel}</span>
               </>
             ) : (
               <Link href="/">Back to front page</Link>
             )}
           </div>
           <Link href="/" aria-label="Red Letter home" className="brand">
-            <img src="/wordmark.svg" alt="Red Letter" width="320" height="61" />
+            <picture>
+              <source media="(max-width: 350px)" srcSet="/compact.svg" />
+              <img src="/wordmark.svg" alt="Red Letter" width="320" height="61" fetchPriority="high" />
+            </picture>
           </Link>
           <div className="tools">
             <Link href="/search" aria-label="Search this edition">
@@ -93,7 +99,6 @@ export default function Shell({
             </Link>
           </div>
         </div>
-        <Navigation />
         {date && (
           <div className="mobile-date">
             <time dateTime={scheduledAt}>
@@ -105,10 +110,13 @@ export default function Shell({
                 timeZone: 'UTC',
               })}
             </time>
-            <span>{preview ? 'Next edition preview' : sample ? 'Sample edition' : 'International edition'}</span>
+            <span>{editionLabel}</span>
           </div>
         )}
       </header>
+      <div className="section-nav-shell">
+        <div className="container"><Navigation /></div>
+      </div>
       <dialog
         className="drawer"
         ref={menu}
@@ -131,11 +139,20 @@ export default function Shell({
       </dialog>
       <div className="container">{children}</div>
       <footer className="container footer">
-        <Link href="/">
-          <img src="/wordmark.svg" width="164" height="32" alt="Red Letter" />
-        </Link>
-        <Link href="/about">About this newspaper</Link>
-        <a href="#main-content">Back to top ↑</a>
+        <div className="footer-head">
+          <Link href="/" aria-label="Red Letter home"><img src="/wordmark.svg" width="164" height="32" alt="Red Letter" /></Link>
+          <a href="#main-content">Back to top ↑</a>
+        </div>
+        <nav className="footer-sections" aria-label="More sections">
+          {sections.map((slug) => (
+            <Link key={slug} href={'/section/' + slug} prefetch={false}>{sectionName(slug)}</Link>
+          ))}
+        </nav>
+        <div className="footer-links">
+          <Link href="/about">About Red Letter</Link>
+          <Link href="/search">Search</Link>
+          <Link href="/saved">Saved stories</Link>
+        </div>
       </footer>
     </>
   );

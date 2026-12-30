@@ -1,5 +1,12 @@
 // Only accept publisher-managed IDs, or explicitly mirrored local illustrations.
 const managed = /^\/v1\/media\/ma_[0-9a-f]{64}\?candidate=im_[0-9a-f]{64}$/;
+export const photoWidths = [128, 256, 384, 512, 768, 1024, 1536] as const;
+
+export function photoSources(path: string) {
+  if (!managed.test(path)) return undefined;
+  return photoWidths.map((width) => `${path}&w=${width} ${width}w`).join(', ');
+}
+
 export function safeMediaPath(value?: string | null): string | undefined {
   if (!value) return;
   if (managed.test(value)) return value;

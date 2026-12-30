@@ -1,9 +1,9 @@
-import Link from 'next/link';
 import Head from 'next/head';
 import type { GetServerSideProps } from 'next';
 import type { EditionSection, ReadResult } from '@/lib/types';
 import { getSection } from '@/lib/api';
-import { Story, StoryList, uniqueStories } from '@/components/Story';
+import { uniqueStories } from '@/components/Story';
+import { EditorialHighlights, selectHighlights, StoryColumns } from '@/components/FrontPage';
 import { DateLabel, Unavailable } from '@/components/reader/shared';
 
 const sections: Record<string, string> = {
@@ -38,30 +38,35 @@ export default function SectionPage({
 }) {
   if (result.status !== 'ok') return <Unavailable />;
   const edition = result.data;
-  const [lead] = uniqueStories(edition.groups);
+  const stories = uniqueStories(edition.groups);
+  const highlights = selectHighlights(stories);
   return (
     <main id="main-content">
       <Head>
         <title>{sections[slug]} | Red Letter</title>
       </Head>
-      <header className="section-heading">
+      <header className="section-page-heading">
         <h1>{sections[slug]}</h1>
-        <DateLabel value={edition.isPreview ? edition.scheduledAt : edition.publishedAt} />
+        <div className="section-page-meta">
+          {edition.isPreview && <strong>Next edition preview</strong>}
+          <span>{stories.length} {stories.length === 1 ? 'story' : 'stories'}</span>
+          <DateLabel value={edition.isPreview ? edition.scheduledAt : edition.publishedAt} />
+        </div>
       </header>
-      {edition.isPreview && <p className="edition-preview">Next edition preview · Reviewed stories</p>}
       {edition.isDelayed && (
         <p className="status">Edition delayed. You’re reading the last complete edition.</p>
       )}
-      {lead ? (
+      {highlights.lead ? (
         <>
-          <Story article={lead} section={slug} lead />
-          <StoryList
-            groups={edition.groups.map((g) => ({
-              ...g,
-              articles: g.articles.filter((item) => item.id !== lead.id),
-            }))}
-            section={slug}
-          />
+          <EditorialHighlights highlights={highlights} section={slug} />
+          {!!highlights.remaining.length && (
+            <section className="desk-band" aria-labelledby="section-more">
+              <div className="desk-heading">
+                <h2 id="section-more">More {sections[slug].toLowerCase()} stories</h2>
+              </div>
+              <StoryColumns stories={highlights.remaining} section={slug} />
+            </section>
+          )}
         </>
       ) : (
         <p className="status">This section has no available stories in the current edition.</p>

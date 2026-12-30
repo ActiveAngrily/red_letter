@@ -40,7 +40,6 @@ export default function Library({
           <input
             type="search"
             name="q"
-            autoFocus
             value={term}
             maxLength={180}
             onChange={(e) => setTerm(e.target.value)}

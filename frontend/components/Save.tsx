@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import Icon from './Icons';
 
 const key = 'red-letter:saved';
@@ -8,15 +8,15 @@ export function savedIds(): string[] {
     ? ids.filter((id) => typeof id === 'string' && /^[a-z0-9_-]{1,128}$/i.test(id))
     : [];
 }
-export function useSaved() {
-  const [ids, set] = useState<string[] | null>(null);
-  const [error, setError] = useState(false);
+const SavedContext = createContext<{ ids: string[] | null; error: boolean }>({ ids: null, error: false });
+export function SavedProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<{ ids: string[] | null; error: boolean }>({ ids: null, error: false });
   useEffect(() => {
     function sync() {
       try {
-        set(savedIds());
+        setState({ ids: savedIds(), error: false });
       } catch {
-        setError(true);
+        setState({ ids: null, error: true });
       }
     }
     sync();
@@ -27,7 +27,10 @@ export function useSaved() {
       window.removeEventListener('saved-change', sync);
     };
   }, []);
-  return { ids, error };
+  return <SavedContext.Provider value={state}>{children}</SavedContext.Provider>;
+}
+export function useSaved() {
+  return useContext(SavedContext);
 }
 export function Save({ id, label = false }: { id: string; label?: boolean }) {
   const { ids, error } = useSaved();

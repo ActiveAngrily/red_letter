@@ -171,7 +171,7 @@ export default function LiveCoverage({
     );
 
   return (
-    <article ref={articleRef}>
+    <article ref={articleRef} className="live-coverage">
       <header>
         <p className="status">{event.status === 'active' ? 'Live' : 'Ended'}</p>
         <h1 ref={headlineRef} tabIndex={-1}>

@@ -42,22 +42,15 @@ export default function Home({
       <Head>
         <title>Red Letter | Front page</title>
       </Head>
-      {edition.data.isPreview && (
-        <p className="edition-preview">
-          Next edition preview · {storyCount} reviewed stories · Scheduled for{' '}
-          {new Date(edition.data.scheduledAt).toLocaleString('en-GB', {
-            day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'UTC',
-          })} UTC
-        </p>
-      )}
+      <h1 className="sr-only">Front page</h1>
       {edition.data.isDelayed && (
         <p className="status">Edition delayed. You’re reading the last complete edition.</p>
       )}
       {hasStories ? (
-        <FrontPage key={edition.data.id} groups={groups} briefing={initial} />
+        <FrontPage key={edition.data.id} groups={groups} briefing={initial}
+          preview={edition.data.isPreview ? { count: storyCount, scheduledAt: edition.data.scheduledAt } : undefined} />
       ) : (
         <>
-          <h1>Front page</h1>
           <p className="status">There are no stories in this edition.</p>
           <CatchUp initial={initial} />
         </>

@@ -1,4 +1,37 @@
-# Pilot implementation audit
+# Red Letter reader design audit
+
+## Staging edition
+
+The review used the actual upcoming edition with 91 distinct stories, seven desks and five photographs. The edition changed during testing, so visual comparisons of headline density include different story lengths. The approved wordmark, Newsreader and Manrope, warm paper palette and crimson accents remain the identity.
+
+| Area | Finding | Change |
+| --- | --- | --- |
+| Front page | A text lead and a photograph belonging to a different report read like one story. Long photo credits determined the height of adjacent rows. | Keep the editor’s lead first, pair each photograph with its own headline and caption, and stack briefs separately from illustrated stories. |
+| Section discovery | Repeated generic headings and equal-weight cards made a long issue difficult to scan. | Use named desks, independent columns, a headline rail, a catch-up strip and direct links to the full desk. |
+| Navigation | Readers lost the section links after scrolling. Narrow screens required opening a drawer to change desks. | Keep the section bar visible, identify the current desk and bring it into view on narrow screens. Retain the keyboard-operated drawer. |
+| Reading | A long opening, small attribution and hard-to-find original reports interrupted short articles. | Group byline, reading time, source count, save and share. Align the source list with the reading column, stack it below the story on narrow screens and link to more coverage from the same desk. |
+| Accessibility | Repeated controls needed consistent hit areas. The masthead crowded controls on very small screens. | Use the approved compact mark on small phones, a skip link, visible focus, an active navigation indicator and reduced-motion rules. Keep 44px bookmark targets within story columns. |
+| Delivery | Small photographs received the same full-size JPEG as article readers. Every bookmark subscribed separately to storage changes. | Serve width-specific WebP copies after checking the media grant, preload compressed fonts and synchronize bookmarks through one shared provider. |
+| Recovery | Unknown addresses reached a generic framework error screen. | Use the same newspaper heading, recovery message and front-page link for unknown routes and missing stories. Next.js 16.5 uses its experimental global not-found switch to serve this page alongside API routes. |
+
+## Verification and limits
+
+The production frontend passed its type check and 16 integration checks. The 100-story fixture includes a repeated story across two groups and verifies complete, unique coverage. Live checks exercised save and removal, search, original source links, keyboard dismissal, focus return, sticky navigation and all five photographs.
+
+The deployed site passed layout checks on 13 routes at 320, 390 and 1440 CSS pixels. These covered the front page, every desk, a story, search, saved stories, About and a missing page. The checks verified HTTP status, one primary heading per page, story uniqueness and horizontal fit within the viewport and story columns.
+
+Chromium checks covered front pages at 320, 390, 768, 1024 and 1440 CSS pixels. The local preview contained nine story headlines within a 1440 × 960 screen and four within a 390 × 844 screen. The prior edition showed eight and two respectively. Every current front-page story appeared once, with the editor's first selection leading.
+
+| Local Lighthouse run | Performance | Accessibility | Best practices | Largest contentful paint | Layout shift |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Desktop | 99 | 100 | 100 | 0.9 s | 0.00 |
+| Simulated mobile | 91 | 100 | 100 | 3.5 s | 0.00 |
+
+These are lab measurements on staging. Mobile paint time still exceeds the 2.5-second target. Both SEO scores were 63 because the upcoming issue deliberately carries `noindex`. The accessibility scores cover automated checks. Manual screen-reader testing and testing on physical iOS and Android devices remain open.
+
+The issue supplied photographs for World and Politics. Other desks used text-led layouts. One preview article about UK flood defences included an internal reference to evidence blocks in the summary. That wording needs editorial review before publication.
+
+## Pilot implementation audit
 
 Audit checkpoint: 7 December 2026. Branch `frontend-pilot` is based on `backend-pilot`; the separate `feed-expansion` work was still in progress during this audit.
 

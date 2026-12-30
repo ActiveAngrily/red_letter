@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { writeFile, unlink } from 'node:fs/promises';
+import sharp from 'sharp';
 
 const date = '2026-12-06T12:00:00Z';
 const source = { id: 'src', publisher: 'Source', url: 'https://example.org/story' };
@@ -47,6 +48,8 @@ const briefing = {
   ],
 };
 const managed = '/v1/media/ma_' + 'a'.repeat(64) + '?candidate=im_' + 'b'.repeat(64);
+const original = await sharp({ create: { width: 512, height: 288, channels: 3, background: '#faf9f6' } })
+  .jpeg().toBuffer();
 let withdrawn = false;
 article.bodyMarkdown += '\n\nSecond paragraph.';
 article.inlineMedia = [
@@ -61,6 +64,7 @@ article.inlineMedia = [
   },
 ];
 let editionDown = false;
+let frontpageGroups = groups;
 let liveDown = false;
 let liveReads = 0;
 const backend = createServer((req, res) => {
@@ -71,7 +75,7 @@ const backend = createServer((req, res) => {
       return res.end();
     }
     res.writeHead(200, { 'Content-Type': 'image/jpeg' });
-    return res.end('verified-fixture-bytes');
+    return res.end(original);
   }
   if (req.url === '/v1/editions/current') {
     if (editionDown) {
@@ -81,7 +85,7 @@ const backend = createServer((req, res) => {
     const groupsBySection = Object.fromEntries(
       ['frontpage', 'world', 'india', 'politics', 'business', 'tech', 'sports', 'culture'].map((s) => [
         s,
-        groups,
+        s === 'frontpage' ? frontpageGroups : groups,
       ]),
     );
     return res.end(JSON.stringify({ ...metadata, groupsBySection }));
@@ -163,6 +167,31 @@ try {
     assert.match(body, /href="\/live\/event"/);
     assert.match(body, /Briefing live link/);
   });
+  await test('dense edition keeps all 100 distinct stories across desks', async () => {
+    const desks = ['world', 'india', 'politics', 'business', 'tech', 'sports', 'culture'];
+    const stories = Array.from({ length: 100 }, (_, index) => ({
+      id: 'edition-story-' + index,
+      headline: 'Edition story ' + index,
+      kind: 'news',
+      publishedAt: date,
+      sectionSlugs: [desks[index % desks.length]],
+      image: index === 5 ? image : null,
+    }));
+    frontpageGroups = [
+      { id: 'first', articles: stories.slice(0, 50) },
+      { id: 'second', articles: [stories[0], ...stories.slice(50)] },
+    ];
+    try {
+      const { body } = await response('/', 200);
+      const ids = [...body.matchAll(/data-story-id="([^"]+)"/g)].map((match) => match[1]);
+      assert.equal(ids[0], stories[0].id);
+      assert.equal(ids.length, 100);
+      assert.deepEqual(new Set(ids), new Set(stories.map((story) => story.id)));
+      for (const desk of desks) assert.match(body, new RegExp('id="desk-' + desk + '"'));
+    } finally {
+      frontpageGroups = groups;
+    }
+  });
   await test('article source, body, and live link', async () => {
     const { body } = await response('/article/good', 200, /Full/);
     assert.match(body, /https:\/\/example.org\/story/);
@@ -176,7 +205,12 @@ try {
     const { body } = await response('/live/event', 200, /Live update/);
     assert.match(body, /href="\/article\/good"/);
   });
-  await test('missing article returns 404', () => response('/article/missing', 404));
+  await test('missing articles and unknown pages provide a route back to the paper', async () => {
+    for (const path of ['/article/missing', '/missing-page', '/section/missing']) {
+      const { body } = await response(path, 404, /Page not found/);
+      assert.match(body, /href="\/">Return to the front page/);
+    }
+  });
   await test('withdrawn article returns 410 and notice', () =>
     response('/article/withdrawn', 410, /Public notice/));
   await test('unavailable article returns 503 and Retry-After', async () => {
@@ -227,13 +261,23 @@ try {
     assert.ok(body.includes('Desk credit') && body.includes(managed));
   });
   await test('only bound media requests are proxied and revocations take effect immediately', async () => {
-    const { r, body } = await response(managed, 200);
-    assert.equal(body, 'verified-fixture-bytes');
+    const r = await fetch(base + managed);
+    assert.equal(r.status, 200);
+    assert.deepEqual(Buffer.from(await r.arrayBuffer()), original);
     assert.match(r.headers.get('cache-control'), /no-store/);
     assert.equal(r.headers.get('content-type'), 'image/jpeg');
     await response(managed + '&candidate=evil', 404);
+    await response(managed + '&w=128&w=384', 404);
+    await response(managed + '&w=99999', 404);
+    const thumb = await fetch(base + managed + '&w=128');
+    assert.equal(thumb.headers.get('content-type'), 'image/webp');
+    assert.match(thumb.headers.get('cache-control'), /no-store/);
+    const metadata = await sharp(await thumb.arrayBuffer()).metadata();
+    assert.equal(metadata.width, 128);
+    assert.equal(metadata.height, 72);
     withdrawn = true;
     await response(managed, 404);
+    await response(managed + '&w=128', 404);
   });
   await test('bookmarks recheck availability and avoid returning full articles', async () => {
     const { r, body } = await response('/api/saved?id=good&id=withdrawn&id=missing', 200);

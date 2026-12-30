@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { safeMediaPath } from '@/lib/media';
+import { photoSources, safeMediaPath } from '@/lib/media';
 import type { Image } from '@/lib/types';
 import { ImageCredit } from './ImageCredit';
 
@@ -8,9 +8,11 @@ export function ImageFigure({ image, priority = false }: { image?: Image | null;
   const url = safeMediaPath(image?.url);
   if (!image || !url || url === failed) return null;
   return (
-    <figure>
+    <figure className={priority ? 'article-figure primary-photo' : 'article-figure'}>
       <img
         src={url}
+        srcSet={photoSources(url)}
+        sizes="(max-width: 820px) 100vw, (max-width: 1150px) 67vw, 780px"
         alt={image.alt}
         loading={priority ? 'eager' : 'lazy'}
         fetchPriority={priority ? 'high' : 'auto'}
@@ -18,7 +20,8 @@ export function ImageFigure({ image, priority = false }: { image?: Image | null;
       />
       {(image.caption || image.alt || image.credit) && (
         <figcaption>
-          {image.caption || image.alt} {image.credit && <span><ImageCredit credit={image.credit} /></span>}
+          {image.caption || image.alt}
+          {image.credit && <span className="image-credit"><ImageCredit credit={image.credit} /></span>}
         </figcaption>
       )}
     </figure>

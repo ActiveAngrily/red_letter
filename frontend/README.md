@@ -37,7 +37,7 @@ From `frontend/`, use Node 22 or later and run `npm ci` followed by `npm run dev
 - `READER_API_URL` is the server-to-server origin. Compose uses the reader service on its internal network.
 - `READER_MEDIA_ORIGIN` matches the absolute origin used by the publisher for images. Compose derives it from `RED_LETTER_MEDIA_BASE_URL`. Set the same origin on all relevant services.
 
-Managed images pass through the Next.js route at `/v1/media/{asset}?candidate={candidate}`. The route checks both identifiers and fetches JPEGs from the configured reader, with private, no-store responses. Withdrawing an article removes public access to its image references. A separately approved use of the same photograph can remain available. Local illustrations in `public/media` are for mirrored static assets and fixtures only. The four sample illustrations were generated specifically for the fictional edition.
+Managed images pass through the Next.js route at `/v1/media/{asset}?candidate={candidate}`. The route checks both identifiers and fetches JPEGs from the configured reader, with private, no-store responses. For responsive images the browser selects a width from `photoWidths` using `&w=`. Each request rechecks the original candidate before producing a WebP at that width. Withdrawing an article removes public access to its image references. A separately approved use of the same photograph can remain available. Local illustrations in `public/media` are for mirrored static assets and fixtures only. The four sample illustrations were generated specifically for the fictional edition.
 
 ## Verification
 

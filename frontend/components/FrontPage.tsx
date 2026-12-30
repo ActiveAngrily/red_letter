@@ -1,87 +1,144 @@
+import Link from 'next/link';
 import CatchUp from './CatchUp';
-import { Story, uniqueStories } from './Story';
-import { safeMediaPath } from '@/lib/media';
-import type { ArticleCard, Briefing, Group } from '@/lib/types';
+import Icon from './Icons';
+import { sectionName } from './Navigation';
+import { Story, hasPhoto, uniqueStories } from './Story';
+import { sections, type ArticleCard, type Briefing, type Group } from '@/lib/types';
 
-// Keep each story in its first editorial position, even if a feed repeats it.
-function remainingGroups(groups: Group[], used: Set<string>): Group[] {
-  return groups.flatMap((group) => {
-    const articles = group.articles.filter((article) => {
-      if (used.has(article.id)) return false;
-      used.add(article.id);
-      return true;
-    });
-    return articles.length ? [{ ...group, articles }] : [];
-  });
+type EditionPreview = { count: number; scheduledAt: string };
+
+// The editor's first story remains the lead. When it has no photo, a separate
+// illustrated story can occupy the visual column under its own headline.
+export function selectHighlights(stories: ArticleCard[]) {
+  const lead = stories[0];
+  const companion = lead && !hasPhoto(lead) ? stories.slice(1).find(hasPhoto) : undefined;
+  const queue = stories.slice(1).filter((story) => story.id !== companion?.id);
+  const supporting = queue.splice(0, 2);
+  const visualSupport = companion && queue.length > 3 ? queue.splice(0, 1) : [];
+  const headlines = queue.splice(0, 4);
+  return { lead, companion, supporting, visualSupport, headlines, remaining: queue };
 }
 
-function StoryGroup({ group, first }: { group: Group; first: boolean }) {
-  const rows: ArticleCard[][] = [];
-  let offset = 0;
-  // Give the first illustrated story a little more room when the group supports it.
-  const feature = group.articles.length >= 3 && !!safeMediaPath(group.articles[0].image?.url);
-  if (feature) {
-    rows.push(group.articles.slice(0, 3));
-    offset = 3;
-  }
-  while (offset < group.articles.length) {
-    const remaining = group.articles.length - offset;
-    const count = remaining === 5 ? 3 : Math.min(4, remaining);
-    rows.push(group.articles.slice(offset, offset + count));
-    offset += count;
-  }
+export function EditorialHighlights({
+  highlights,
+  section,
+  preview,
+}: {
+  highlights: ReturnType<typeof selectHighlights>;
+  section?: string;
+  preview?: EditionPreview;
+}) {
+  const { lead, companion, supporting, visualSupport, headlines } = highlights;
+  if (!lead) return null;
+  const grid = ['highlights', companion ? 'with-companion' : 'no-companion', headlines.length ? 'with-rail' : 'no-rail'].join(' ');
   return (
-    <section className="front-group">
-      <h2 className="front-section-title">{group.heading || (first ? 'More top stories' : 'More stories')}</h2>
-      {rows.map((row, index) => {
-        const featured = feature && index === 0;
-        return (
-          <div
-            className={'front-story-row' + (featured ? ' with-feature' : '')}
-            style={{ '--story-count': row.length } as React.CSSProperties}
-            key={row[0].id}
-          >
-            {row.map((article, i) => (
-              <Story key={article.id} article={article} layout={featured && i === 0 ? 'front-feature' : 'front'} />
+    <section className="editorial-highlights" aria-labelledby="top-stories-heading">
+      <div className="highlights-heading">
+        <h2 className="edition-band-title" id="top-stories-heading">Top stories</h2>
+        {preview && (
+          <div className="edition-preview">
+            <strong>Next edition preview</strong>
+            <span>{preview.count} reviewed stories</span>
+            <time dateTime={preview.scheduledAt}>
+              Scheduled for {new Date(preview.scheduledAt).toLocaleString('en-GB', {
+                day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'UTC',
+              })} UTC
+            </time>
+          </div>
+        )}
+      </div>
+      <div className={grid}>
+        <div className="highlight-column primary-column">
+          <Story article={lead} variant="lead" section={section} headingLevel={3} priority={hasPhoto(lead)} />
+          {!!supporting.length && (
+            <div className="supporting-stories">
+              {supporting.map((article) => (
+                <Story key={article.id} article={article} variant="brief" section={section} headingLevel={3} eager={hasPhoto(article)} />
+              ))}
+            </div>
+          )}
+        </div>
+        {companion && (
+          <div className="highlight-column visual-column">
+            <Story article={companion} variant="feature" section={section} headingLevel={3} priority />
+            {visualSupport.map((article) => (
+              <Story key={article.id} article={article} variant="brief" section={section} headingLevel={3} eager={hasPhoto(article)} />
             ))}
           </div>
-        );
-      })}
+        )}
+        {!!headlines.length && (
+          <aside className="highlight-column headlines-column" aria-label="More headlines">
+            <h3 className="rail-title">More headlines</h3>
+            {headlines.map((article) => (
+              <Story key={article.id} article={article} variant="brief" section={section} headingLevel={4} eager={hasPhoto(article)} />
+            ))}
+          </aside>
+        )}
+      </div>
     </section>
   );
 }
 
-export default function FrontPage({ groups, briefing }: { groups: Group[]; briefing: Briefing | null }) {
-  const ordered = uniqueStories(groups);
-  const lead = ordered[0];
-  if (!lead) return null;
-  // A separate illustrated story can provide the photograph when the lead has none.
-  const companion = !safeMediaPath(lead.image?.url)
-    ? ordered.slice(1).find((article) => safeMediaPath(article.image?.url))
-    : undefined;
-  const others = ordered.filter((article) => article.id !== lead.id && article.id !== companion?.id);
-  const rail = [
-    ...others.filter((article) => !safeMediaPath(article.image?.url)),
-    ...others.filter((article) => safeMediaPath(article.image?.url)),
-  ].slice(0, 3);
-  const used = new Set([lead.id, ...(companion ? [companion.id] : []), ...rail.map((article) => article.id)]);
-  const lower = remainingGroups(groups, used);
+// Independent columns let small briefs sit directly under their preceding
+// stories instead of inheriting the height of an unrelated image or headline.
+export function StoryColumns({ stories, section }: { stories: ArticleCard[]; section?: string }) {
+  const count = stories.length <= 3 ? stories.length : stories.length <= 5 ? 2 : 3;
+  if (!count) return null;
+  const columns = Array.from({ length: count }, (_, index) => {
+    const start = Math.floor(index * stories.length / count);
+    const end = Math.floor((index + 1) * stories.length / count);
+    return stories.slice(start, end);
+  });
+  return (
+    <div className="desk-columns" data-columns={count}>
+      {columns.map((column) => (
+        <div className="desk-column" key={column[0].id}>
+          {column.map((article, index) => (
+            <Story
+              key={article.id}
+              article={article}
+              variant={index === 0 || hasPhoto(article) ? 'standard' : 'brief'}
+              section={section}
+              headingLevel={3}
+            />
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export default function FrontPage({ groups, briefing, preview }: { groups: Group[]; briefing: Briefing | null; preview?: EditionPreview }) {
+  const highlights = selectHighlights(uniqueStories(groups));
+  if (!highlights.lead) return null;
+  const desks = new Map<string, ArticleCard[]>(sections.map((slug) => [slug, []]));
+  const other: ArticleCard[] = [];
+  for (const article of highlights.remaining) {
+    const desk = article.sectionSlugs?.find((slug) => desks.has(slug));
+    if (desk) desks.get(desk)!.push(article);
+    else other.push(article);
+  }
   return (
     <div className="front-page">
-      <div className={'front-top' + (!rail.length ? ' no-rail' : '')}>
-        <div className={'front-feature' + (companion ? ' has-companion' : '')}>
-          <Story article={lead} lead layout="feature" />
-          {companion && <Story article={companion} layout="front-feature" />}
-        </div>
-        {!!rail.length && (
-          <aside className="headline-rail" aria-label="More headlines">
-            <h2 className="front-section-title">More headlines</h2>
-            {rail.map((article) => <Story key={article.id} article={article} layout="rail" />)}
-          </aside>
-        )}
-      </div>
-      {lower.map((group, index) => <StoryGroup key={group.id} group={group} first={index === 0} />)}
+      <EditorialHighlights highlights={highlights} preview={preview} />
       <CatchUp initial={briefing} />
+      {[...desks, ['more', other] as const].map(([slug, stories]) => {
+        if (!stories.length) return null;
+        const title = slug === 'more' ? 'More stories' : sectionName(slug);
+        return (
+          <section className="desk-band" key={slug} aria-labelledby={`desk-${slug}`}>
+            <div className="desk-heading">
+              <h2 id={`desk-${slug}`}>{title}</h2>
+              {slug !== 'more' && (
+                <Link href={'/section/' + slug} prefetch={false} className="section-link">
+                  All {title} <Icon name="forward" />
+                </Link>
+              )}
+            </div>
+            <StoryColumns stories={stories} section={slug === 'more' ? undefined : slug} />
+          </section>
+        );
+      })}
     </div>
   );
 }

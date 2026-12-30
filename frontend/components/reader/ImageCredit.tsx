@@ -4,7 +4,17 @@ const licenceNotice = 'Contains public sector information licensed under the ';
 
 export function ImageCredit({ credit }: { credit: string }) {
   const notice = licenceNotice + licenceName + ' (' + licenceUrl + ').';
-  if (!credit.endsWith(notice)) return <>{credit}</>;
+  if (!credit.endsWith(notice)) {
+    const cc = /\((https:\/\/creativecommons\.org\/licenses\/[a-z-]+\/[0-9.]+\/)\)/i.exec(credit);
+    if (cc) {
+      return (
+        <>
+          {credit.slice(0, cc.index)}(<a href={cc[1]}>licence</a>){credit.slice(cc.index + cc[0].length)}
+        </>
+      );
+    }
+    return <>{credit}</>;
+  }
 
   return (
     <>
