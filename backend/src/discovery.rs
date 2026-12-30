@@ -13,7 +13,7 @@ use std::{
 };
 
 const POLL_LOCK: i64 = 20541003;
-const CLUSTER_LOCK: i64 = 20541004;
+pub(crate) const CLUSTER_LOCK: i64 = 20541004;
 const EMBEDDING_BATCH: usize = 64;
 const WORK_LIMIT: i64 = 1000;
 const MATCH_HOURS: i64 = 36;
@@ -112,7 +112,8 @@ async fn promote_same_publisher_sightings(db: &mut PgConnection, policies: &[Val
          JOIN p ON p.source_id=s.source_id AND p.embedding_allowed AND lower(p.publisher)=lower(f.publisher)
          JOIN LATERAL (SELECT metadata_hash,metadata FROM feed_report_revisions
              WHERE report_id=f.id AND source_id=p.source_id ORDER BY observed_at DESC,metadata_hash LIMIT 1) v ON true
-         WHERE NOT f.embedding_allowed
+         WHERE (NOT f.embedding_allowed OR f.source_id LIKE 'bing-news-%' OR f.source_id LIKE 'google-news-%' OR f.source_id='yahoo-news')
+           AND p.source_id NOT LIKE 'bing-news-%' AND p.source_id NOT LIKE 'google-news-%' AND p.source_id<>'yahoo-news'
          ORDER BY f.id,s.last_seen_at DESC NULLS LAST,p.source_id"
     ).bind(json!(policies)).fetch_all(&mut *db).await?;
     let mut replacements = Vec::new();
@@ -148,7 +149,8 @@ async fn promote_same_publisher_sightings(db: &mut PgConnection, policies: &[Val
          FROM jsonb_to_recordset($1::jsonb) AS i(id text,source_id text,publisher text,headline text,summary text,
              section text,published timestamptz,language text,original_url text,metadata_hash text,input_hash text,
              public_reuse boolean,synthesis_allowed boolean,independence_group text,syndication_group text)
-         WHERE f.id=i.id AND NOT f.embedding_allowed"
+         WHERE f.id=i.id AND (NOT f.embedding_allowed OR f.source_id LIKE 'bing-news-%'
+            OR f.source_id LIKE 'google-news-%' OR f.source_id='yahoo-news')"
     ).bind(json!(replacements)).execute(db).await?;
     Ok(())
 }
@@ -160,9 +162,11 @@ async fn save_reports(
     if reports.is_empty() {
         return Ok(0);
     }
+    let mut urls = HashSet::new();
     let records = json!(
         reports
             .iter()
+            .filter(|r| urls.insert(&r.url))
             .map(|r| report_record(r, seen))
             .collect::<Vec<_>>()
     );
@@ -213,6 +217,25 @@ async fn save_reports(
               feed_url=EXCLUDED.feed_url,original_url=EXCLUDED.original_url"
     ).bind(&records).bind(seen).execute(db).await?;
     Ok(inserted)
+}
+async fn link_google_sightings(db: &mut PgConnection) -> Result<()> {
+    sqlx::query(
+        "WITH matches AS (
+          SELECT DISTINCT ON (g.source_id,d.id) g.source_id,d.id,a.first_seen_at,a.last_seen_at,
+                 g.source_published_at,a.feed_url,a.original_url
+          FROM feed_reports g JOIN feed_sightings a ON a.report_id=g.id AND a.source_id=g.source_id
+          JOIN feed_reports d ON lower(d.publisher)=lower(g.publisher) AND lower(d.headline)=lower(g.headline)
+          WHERE g.source_id LIKE 'google-news-%' AND d.source_id NOT LIKE 'google-news-%'
+            AND d.source_id NOT LIKE 'bing-news-%' AND d.source_id<>'yahoo-news'
+            AND g.id<>d.id AND g.discovered_at > now()-interval '7 days'
+            AND abs(extract(epoch from coalesce(g.source_published_at,g.discovered_at)
+                 - coalesce(d.source_published_at,d.discovered_at))) < 172800
+          ORDER BY g.source_id,d.id,a.last_seen_at DESC)
+         INSERT INTO feed_sightings(source_id,report_id,first_seen_at,last_seen_at,source_published_at,feed_url,original_url)
+         SELECT source_id,id,first_seen_at,last_seen_at,source_published_at,feed_url,original_url FROM matches
+         ON CONFLICT (source_id,report_id) DO UPDATE SET last_seen_at=GREATEST(feed_sightings.last_seen_at,EXCLUDED.last_seen_at)"
+    ).execute(db).await?;
+    Ok(())
 }
 fn next_interval(base: i64, minimum: i64, fetched: usize, added: u64, failures: i32) -> i64 {
     if failures > 0 {
@@ -316,6 +339,7 @@ pub async fn poll(pool: &PgPool, force: bool) -> Result<Value> {
             "nextPollAt":stamp(next),"errorCode":outcome.error_code}),
         );
     }
+    link_google_sightings(&mut tx).await?;
     tx.commit().await?;
     Ok(json!({"state":"complete","feeds":outcomes}))
 }
@@ -980,7 +1004,10 @@ async fn cluster_incoming(db: &mut PgConnection, model: &str) -> Result<(usize, 
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.84)
-        .clamp(0.75, 0.99);
+        .clamp(0.70, 0.99);
+    if threshold < 0.84 {
+        reconcile_singles(db, model, threshold, &mut touched).await?;
+    }
     for row in incoming {
         let story = Story::from_row(&row)?;
         let hash = story
@@ -1083,6 +1110,50 @@ async fn cluster_incoming(db: &mut PgConnection, model: &str) -> Result<(usize, 
         touched.insert(cluster_id);
     }
     Ok((count, touched))
+}
+
+// Reconcile recent, unassigned singleton events after an embedding or threshold
+// change. Never move a commissioned report or use a newly joined report as an anchor.
+async fn reconcile_singles(db: &mut PgConnection, model: &str, threshold: f64, touched: &mut HashSet<String>) -> Result<()> {
+    let rows = sqlx::query(
+        "SELECT f.*, c.id AS cluster_id FROM discovery_clusters c
+         JOIN discovery_cluster_snapshots s ON s.id=c.current_snapshot_id
+         JOIN feed_reports f ON f.id=c.anchor_report_id
+         JOIN discovery_cluster_reports r ON r.cluster_id=c.id AND r.report_id=f.id
+         WHERE c.last_activity_at > now()-interval '7 days' AND f.embedding_allowed
+           AND NOT EXISTS (SELECT 1 FROM discovery_cluster_reports x WHERE x.cluster_id=c.id AND x.report_id<>f.id)
+           AND NOT EXISTS (SELECT 1 FROM newsroom_assignments a WHERE a.cluster_id=c.id)
+         ORDER BY c.last_activity_at DESC LIMIT 2500"
+    ).fetch_all(&mut *db).await?;
+    let mut stories = HashMap::new();
+    for row in rows {
+        let story = Story::from_row(&row)?;
+        stories.insert(story.id.clone(), (row.try_get::<String,_>("cluster_id")?, story));
+    }
+    let ids: Vec<_> = stories.keys().cloned().collect();
+    let pairs: Vec<(String,String,f64)> = sqlx::query_as(
+        "WITH recent AS MATERIALIZED (
+            SELECT f.id, f.publisher, e.embedding, coalesce(f.source_published_at,f.discovered_at) AS stamp
+            FROM feed_reports f JOIN report_embeddings e ON e.input_hash=f.embedding_input_hash AND e.model=$1
+            WHERE f.id=ANY($2::text[]))
+         SELECT a.id,b.id,1-(a.embedding <=> b.embedding) AS similarity FROM recent a JOIN recent b
+         ON a.id<b.id AND a.publisher<>b.publisher AND vector_dims(a.embedding)=vector_dims(b.embedding)
+         AND abs(extract(epoch from a.stamp-b.stamp))<86400
+         WHERE 1-(a.embedding <=> b.embedding)>=$3 ORDER BY similarity DESC,a.id,b.id"
+    ).bind(model).bind(ids).bind(threshold).fetch_all(&mut *db).await?;
+    let mut used = HashSet::new();
+    for (left,right,similarity) in pairs {
+        if used.contains(&left) || used.contains(&right) { continue; }
+        let (target,a) = &stories[&left];
+        let (old,b) = &stories[&right];
+        let needed = if a.section == b.section {threshold} else {threshold+0.04};
+        if !same_event(a,b,similarity,needed) || syndicated(a,b) || independence(&[a.clone(),b.clone()]).1 < 2 { continue; }
+        sqlx::query("UPDATE discovery_cluster_reports SET cluster_id=$1 WHERE report_id=$2 AND cluster_id=$3")
+            .bind(target).bind(&right).bind(old).execute(&mut *db).await?;
+        touched.extend([target.clone(),old.clone()]);
+        used.extend([left,right]);
+    }
+    Ok(())
 }
 
 async fn snapshot(db: &mut PgConnection, cluster_id: &str) -> Result<bool> {
@@ -1241,7 +1312,9 @@ pub async fn clusters_for_editor(
            AND EXISTS (SELECT 1 FROM discovery_snapshot_reports candidate
                        WHERE candidate.snapshot_id=s.id
                          AND candidate.report->>'sourceId' = ANY($3::text[]))
-         ORDER BY c.last_activity_at DESC,c.id LIMIT $2"
+         ORDER BY (SELECT count(DISTINCT COALESCE(r.report->>'independenceGroup',lower(r.report->>'publisher')))
+             FROM discovery_snapshot_reports r WHERE r.snapshot_id=s.id AND r.report->>'sourceId'=ANY($3::text[])) DESC,
+             c.last_activity_at DESC,c.id LIMIT $2"
     ).bind(hours).bind(limit).bind(sources).bind(considered).fetch_all(pool).await?;
     Ok(rows)
 }

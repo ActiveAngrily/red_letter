@@ -241,7 +241,13 @@ docker compose -f compose.staging.yaml logs --tail 30
 
 Open [the reader](http://127.0.0.1:3000). The worker checks for due feeds every 30 seconds, clusters every 20 minutes and commissions up to 100 stories per edition. The scheduler publishes at 00:00 and 12:00 UTC when all seven desks have reviewed coverage. A smaller issue can qualify. Inspect feed errors in `feed_health`, job retries in `newsroom_jobs` and model timings in `newsroom_model_calls`.
 
-The [staging registry](feeds.staging.json) enables headline discovery separately from full-text reporting and image publication. The local editor commissions primary-source announcements, decisions and results. Photo selection uses item grants, captions and a relevance check. The writer and both review passes share the 8B model. Restart both Python processes after reboot and restart the editorial service after changing the adapter.
+The [staging registry](feeds.staging.json) enables headline discovery, publisher-feed briefs, full-text reporting and image publication independently. The editor prioritizes events reported by independent outlets. A single eligible official source can still support its own announcement, decision or result.
+
+Staging polls publisher feeds alongside Google News topic and regional feeds, Bing News and Yahoo News. Google News publisher names are read from the RSS source field. Exact headline and outlet matches retain the Google link as a discovery sighting of a direct publisher report. Bing's explicit destination URL is extracted when present. Aggregator entries remain discovery leads until eligible publisher evidence is available. Feeds returning redirects, errors or rate limits retry through the normal poll schedule.
+
+Entries with `feed_brief_allowed` can supply their own published headline and substantive RSS description for short, independently corroborated briefs. The worker stores these as `publisher_feed` snapshots and labels the evidence scope for the model. Full-text retrieval remains available for sources with explicit body grants. The writer needs two independent cited accounts for regular news and links each supporting source. Both review passes check that reports concern the same event.
+
+Photo selection uses item grants, captions and a relevance check. For a contextual photo, `reference_images` maps an exact article URL to specific licensed image URLs and the associated item overrides record caption, credit and licence. The dated image description is supplied to both writer and reviewer. The writer and both review passes share the 8B model. Restart both Python processes after reboot and restart the editorial service after changing the adapter.
 
 ## Import a prior export
 

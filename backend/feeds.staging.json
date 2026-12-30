@@ -1553,11 +1553,17 @@
     "synthesis_allowed": true,
     "public_reuse": false,
     "terms_url": "https://globalvoices.org/about/global-voices-attribution-policy/",
-    "body_retrieval_allowed": false,
-    "article_evidence_allowed": false,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "independence_group": "globalvoices",
+    "article_hosts": [
+      "globalvoices.org"
+    ],
+    "body_model_allowed": true,
+    "policy_version": "globalvoices-cc-by"
   },
   {
     "id": "global-voices-sub-saharan-africa",
@@ -1568,11 +1574,17 @@
     "synthesis_allowed": true,
     "public_reuse": false,
     "terms_url": "https://globalvoices.org/about/global-voices-attribution-policy/",
-    "body_retrieval_allowed": false,
-    "article_evidence_allowed": false,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "independence_group": "globalvoices",
+    "article_hosts": [
+      "globalvoices.org"
+    ],
+    "body_model_allowed": true,
+    "policy_version": "globalvoices-cc-by"
   },
   {
     "id": "global-voices-mena",
@@ -1583,11 +1595,17 @@
     "synthesis_allowed": true,
     "public_reuse": false,
     "terms_url": "https://globalvoices.org/about/global-voices-attribution-policy/",
-    "body_retrieval_allowed": false,
-    "article_evidence_allowed": false,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "independence_group": "globalvoices",
+    "article_hosts": [
+      "globalvoices.org"
+    ],
+    "body_model_allowed": true,
+    "policy_version": "globalvoices-cc-by"
   },
   {
     "id": "ecdc-epidemiology",
@@ -1900,7 +1918,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "indianexpress.com"
+    ],
+    "independence_group": "indian"
   },
   {
     "id": "cna-latest",
@@ -1915,7 +1938,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.channelnewsasia.com"
+    ],
+    "independence_group": "cna"
   },
   {
     "id": "livemint-news",
@@ -1930,7 +1958,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.livemint.com"
+    ],
+    "independence_group": "livemint"
   },
   {
     "id": "ndtv-top-stories",
@@ -1945,7 +1978,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.ndtv.com"
+    ],
+    "independence_group": "ndtv"
   },
   {
     "id": "rnz-news",
@@ -1960,7 +1998,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.rnz.co.nz"
+    ],
+    "independence_group": "rnz"
   },
   {
     "id": "nytimes-homepage",
@@ -1976,7 +2019,11 @@
     "image_storage_allowed": false,
     "image_publication_allowed": false,
     "poll_minutes": 30,
-    "independence_group": "nyt"
+    "independence_group": "nyt",
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.nytimes.com"
+    ]
   },
   {
     "id": "npr-top-stories",
@@ -1991,7 +2038,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.npr.org"
+    ],
+    "independence_group": "npr"
   },
   {
     "id": "bbc-top-stories",
@@ -2006,7 +2058,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ],
+    "independence_group": "bbc"
   },
   {
     "id": "sky-news-home",
@@ -2021,7 +2078,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "news.sky.com"
+    ],
+    "independence_group": "sky"
   },
   {
     "id": "cbc-canada",
@@ -2036,7 +2098,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.cbc.ca"
+    ],
+    "independence_group": "cbc"
   },
   {
     "id": "ctv-news",
@@ -2051,7 +2118,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.ctvnews.ca"
+    ],
+    "independence_group": "ctv"
   },
   {
     "id": "eldiario-es",
@@ -2081,7 +2153,12 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "poll_minutes": 30
+    "poll_minutes": 30,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.voanews.com"
+    ],
+    "independence_group": "voa"
   },
   {
     "id": "horizon-magazine",
@@ -2110,7 +2187,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.nytimes.com"
+    ]
   },
   {
     "id": "nyt-politics",
@@ -2124,7 +2205,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.nytimes.com"
+    ]
   },
   {
     "id": "nyt-business",
@@ -2138,7 +2223,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.nytimes.com"
+    ]
   },
   {
     "id": "nyt-tech",
@@ -2152,7 +2241,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.nytimes.com"
+    ]
   },
   {
     "id": "nyt-sports",
@@ -2166,7 +2259,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.nytimes.com"
+    ]
   },
   {
     "id": "nyt-culture",
@@ -2180,7 +2277,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.nytimes.com"
+    ]
   },
   {
     "id": "washpost-world",
@@ -2193,8 +2294,33 @@
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
-    "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.washingtonpost.com"
+    ],
+    "image_storage_requires_item_grant": true,
+    "image_publication_requires_item_grant": true,
+    "image_hosts": [
+      "upload.wikimedia.org"
+    ],
+    "reference_images": {
+      "https://www.washingtonpost.com/world/2026/12/28/putin-tells-finlands-president-malfunction-sent-missile-into-finnish-territory/": [
+        "https://upload.wikimedia.org/wikipedia/commons/9/93/Finnish_President_Alexander_Stubb_arrives_to_the_South_Portico_of_the_White_House_for_a_meeting_with_President_Donald_Trump_%2854732037329%29.jpg"
+      ]
+    },
+    "image_item_overrides": {
+      "https://upload.wikimedia.org/wikipedia/commons/9/93/Finnish_President_Alexander_Stubb_arrives_to_the_South_Portico_of_the_White_House_for_a_meeting_with_President_Donald_Trump_%2854732037329%29.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "caption": "Finnish President Alexander Stubb at the White House on August 18, 2025 (archive photograph).",
+        "alt": "Alexander Stubb arriving at the White House in August 2025",
+        "credit": "Official White House photo by Daniel Torok, via Wikimedia Commons (public domain).",
+        "license": "Public domain (US government work)",
+        "source_page": "https://commons.wikimedia.org/wiki/File:Finnish_President_Alexander_Stubb_arrives_to_the_South_Portico_of_the_White_House_for_a_meeting_with_President_Donald_Trump_(54732037329).jpg"
+      }
+    }
   },
   {
     "id": "washpost-politics",
@@ -2208,7 +2334,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.washingtonpost.com"
+    ]
   },
   {
     "id": "washpost-business",
@@ -2222,7 +2352,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.washingtonpost.com"
+    ]
   },
   {
     "id": "washpost-tech",
@@ -2236,7 +2370,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.washingtonpost.com"
+    ]
   },
   {
     "id": "guardian-world",
@@ -2249,8 +2387,33 @@
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
-    "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theguardian.com"
+    ],
+    "image_storage_requires_item_grant": true,
+    "image_publication_requires_item_grant": true,
+    "image_hosts": [
+      "upload.wikimedia.org"
+    ],
+    "reference_images": {
+      "https://www.theguardian.com/world/2026/dec/29/us-isolated-un-security-council-condemn-attack-cuba-trump": [
+        "https://upload.wikimedia.org/wikipedia/commons/7/7f/1_Malecon_Havana.jpg"
+      ]
+    },
+    "image_item_overrides": {
+      "https://upload.wikimedia.org/wikipedia/commons/7/7f/1_Malecon_Havana.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "caption": "Havana's Malecón waterfront in December 2012 (archive photograph).",
+        "alt": "The Malecón waterfront in Havana, Cuba",
+        "credit": "PLBechly / Wikimedia Commons, CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/), resized.",
+        "license": "https://creativecommons.org/licenses/by-sa/4.0/",
+        "source_page": "https://commons.wikimedia.org/wiki/File:1_Malecon_Havana.jpg"
+      }
+    }
   },
   {
     "id": "guardian-india",
@@ -2264,7 +2427,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theguardian.com"
+    ]
   },
   {
     "id": "guardian-business",
@@ -2278,7 +2445,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theguardian.com"
+    ]
   },
   {
     "id": "guardian-sports",
@@ -2292,7 +2463,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theguardian.com"
+    ]
   },
   {
     "id": "guardian-tech",
@@ -2306,7 +2481,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theguardian.com"
+    ]
   },
   {
     "id": "guardian-culture",
@@ -2320,7 +2499,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theguardian.com"
+    ]
   },
   {
     "id": "guardian-politics",
@@ -2334,7 +2517,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theguardian.com"
+    ]
   },
   {
     "id": "bbc-world",
@@ -2348,7 +2535,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ]
   },
   {
     "id": "bbc-india",
@@ -2362,7 +2553,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ]
   },
   {
     "id": "bbc-politics",
@@ -2376,7 +2571,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ]
   },
   {
     "id": "bbc-business",
@@ -2390,7 +2589,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ]
   },
   {
     "id": "bbc-tech",
@@ -2404,7 +2607,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ]
   },
   {
     "id": "bbc-culture",
@@ -2418,7 +2625,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ]
   },
   {
     "id": "bbc-sports",
@@ -2432,7 +2643,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.bbc.co.uk"
+    ]
   },
   {
     "id": "aljazeera-world",
@@ -2446,7 +2661,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.aljazeera.com"
+    ]
   },
   {
     "id": "dw-world",
@@ -2460,7 +2679,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.dw.com"
+    ]
   },
   {
     "id": "france24-world",
@@ -2474,7 +2697,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.france24.com"
+    ]
   },
   {
     "id": "hindu-india",
@@ -2487,8 +2714,33 @@
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
-    "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.thehindu.com"
+    ],
+    "image_storage_requires_item_grant": true,
+    "image_publication_requires_item_grant": true,
+    "image_hosts": [
+      "upload.wikimedia.org"
+    ],
+    "reference_images": {
+      "https://www.thehindu.com/news/cities/Delhi/jnu-student-found-dead-with-head-injury-at-barak-hostel-police-probe-under-way/article71872087.ece": [
+        "https://upload.wikimedia.org/wikipedia/commons/f/fa/JNU_CAMPUS.jpg"
+      ]
+    },
+    "image_item_overrides": {
+      "https://upload.wikimedia.org/wikipedia/commons/f/fa/JNU_CAMPUS.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "caption": "A road on the Jawaharlal Nehru University campus, photographed November 4, 2026 (archive photograph).",
+        "alt": "Road through the Jawaharlal Nehru University campus in New Delhi",
+        "credit": "The social view / Wikimedia Commons, CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/), resized.",
+        "license": "https://creativecommons.org/licenses/by-sa/4.0/",
+        "source_page": "https://commons.wikimedia.org/wiki/File:JNU_CAMPUS.jpg"
+      }
+    }
   },
   {
     "id": "toi-india",
@@ -2502,7 +2754,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "timesofindia.indiatimes.com"
+    ]
   },
   {
     "id": "espn-sports",
@@ -2516,7 +2772,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.espn.com"
+    ]
   },
   {
     "id": "verge-tech",
@@ -2530,7 +2790,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.theverge.com"
+    ]
   },
   {
     "id": "ars-tech",
@@ -2544,7 +2808,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "arstechnica.com"
+    ]
   },
   {
     "id": "wired-tech",
@@ -2558,7 +2826,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.wired.com"
+    ]
   },
   {
     "id": "techcrunch-tech",
@@ -2572,7 +2844,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "techcrunch.com"
+    ]
   },
   {
     "id": "ft-business",
@@ -2586,7 +2862,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.ft.com"
+    ]
   },
   {
     "id": "variety-culture",
@@ -2600,7 +2880,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "variety.com"
+    ]
   },
   {
     "id": "abc-au-world",
@@ -2609,12 +2893,16 @@
     "url": "https://www.abc.net.au/news/feed/51120/rss.xml",
     "public_reuse": false,
     "synthesis_allowed": false,
-    "independence_group": "abc-au",
+    "independence_group": "abc",
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.abc.net.au"
+    ]
   },
   {
     "id": "scmp-world",
@@ -2628,7 +2916,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.scmp.com"
+    ]
   },
   {
     "id": "propublica-politics",
@@ -2642,7 +2934,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.propublica.org"
+    ]
   },
   {
     "id": "thehackernews-tech",
@@ -2656,7 +2952,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "thehackernews.com"
+    ]
   },
   {
     "id": "espncricinfo-sports",
@@ -2670,7 +2970,11 @@
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
-    "image_publication_allowed": false
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.cricinfo.com"
+    ]
   },
   {
     "id": "science-tech",
@@ -2680,6 +2984,1165 @@
     "public_reuse": false,
     "synthesis_allowed": false,
     "independence_group": "science",
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true,
+    "article_hosts": [
+      "www.science.org"
+    ]
+  },
+  {
+    "id": "google-news-in",
+    "publisher": "Google News",
+    "section": "india",
+    "url": "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-in-world",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx1YlY4U0JXVnVMVWxPR2dKSlRpZ0FQAQ?hl=en-IN&gl=IN&ceid=IN:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-in-business",
+    "publisher": "Google News",
+    "section": "business",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx6TVdZU0JXVnVMVWxPR2dKSlRpZ0FQAQ?hl=en-IN&gl=IN&ceid=IN:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-in-tech",
+    "publisher": "Google News",
+    "section": "tech",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGRqTVhZU0JXVnVMVWxPR2dKSlRpZ0FQAQ?hl=en-IN&gl=IN&ceid=IN:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-in-sports",
+    "publisher": "Google News",
+    "section": "sports",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRFp1ZEdvU0JXVnVMVWxPR2dKSlRpZ0FQAQ?hl=en-IN&gl=IN&ceid=IN:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-in-culture",
+    "publisher": "Google News",
+    "section": "culture",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNREpxYW5RU0JXVnVMVWxPR2dKSlRpZ0FQAQ?hl=en-IN&gl=IN&ceid=IN:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-in-india",
+    "publisher": "Google News",
+    "section": "india",
+    "url": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSkwyMHZNRGxqTjNjd0VnVmxiaTFWVXlnQVAB?hl=en-IN&gl=IN&ceid=IN:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-us",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-us-world",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx1YlY4U0JXVnVMVlZUR2dKVlV5Z0FQAQ?hl=en-US&gl=US&ceid=US:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-us-business",
+    "publisher": "Google News",
+    "section": "business",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx6TVdZU0JXVnVMVlZUR2dKVlV5Z0FQAQ?hl=en-US&gl=US&ceid=US:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-us-tech",
+    "publisher": "Google News",
+    "section": "tech",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGRqTVhZU0JXVnVMVlZUR2dKVlV5Z0FQAQ?hl=en-US&gl=US&ceid=US:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-us-sports",
+    "publisher": "Google News",
+    "section": "sports",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRFp1ZEdvU0JXVnVMVlZUR2dKVlV5Z0FQAQ?hl=en-US&gl=US&ceid=US:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-us-culture",
+    "publisher": "Google News",
+    "section": "culture",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNREpxYW5RU0JXVnVMVlZUR2dKVlV5Z0FQAQ?hl=en-US&gl=US&ceid=US:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-us-politics",
+    "publisher": "Google News",
+    "section": "politics",
+    "url": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSkwyMHZNRGxqTjNjd0VnVmxiaTFWVXlnQVAB?hl=en-US&gl=US&ceid=US:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-gb",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss?hl=en-GB&gl=GB&ceid=GB:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-gb-world",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx1YlY4U0JXVnVMVWRDR2dKSFFpZ0FQAQ?hl=en-GB&gl=GB&ceid=GB:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-gb-business",
+    "publisher": "Google News",
+    "section": "business",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx6TVdZU0JXVnVMVWRDR2dKSFFpZ0FQAQ?hl=en-GB&gl=GB&ceid=GB:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-gb-tech",
+    "publisher": "Google News",
+    "section": "tech",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGRqTVhZU0JXVnVMVWRDR2dKSFFpZ0FQAQ?hl=en-GB&gl=GB&ceid=GB:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-gb-sports",
+    "publisher": "Google News",
+    "section": "sports",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRFp1ZEdvU0JXVnVMVWxPR2dKSlRpZ0FQAQ?hl=en-GB&gl=GB&ceid=GB:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-gb-culture",
+    "publisher": "Google News",
+    "section": "culture",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNREpxYW5RU0JXVnVMVWRDR2dKSFFpZ0FQAQ?hl=en-GB&gl=GB&ceid=GB:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-gb-politics",
+    "publisher": "Google News",
+    "section": "politics",
+    "url": "https://news.google.com/rss/topics/CAAqJQgKIh9DQkFTRVFvSUwyMHZNRGR6YzJNU0JXVnVMVWRDS0FBUAE?hl=en-GB&gl=GB&ceid=GB:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-au",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss?hl=en-AU&gl=AU&ceid=AU:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-au-world",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx1YlY4U0JXVnVMVUZWR2dKQlZTZ0FQAQ?hl=en-AU&gl=AU&ceid=AU:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-au-business",
+    "publisher": "Google News",
+    "section": "business",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx6TVdZU0JXVnVMVUZWR2dKQlZTZ0FQAQ?hl=en-AU&gl=AU&ceid=AU:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-au-sports",
+    "publisher": "Google News",
+    "section": "sports",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRFp1ZEdvU0JXVnVMVUZWR2dKQlZTZ0FQAQ?hl=en-AU&gl=AU&ceid=AU:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-ca",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss?hl=en-CA&gl=CA&ceid=CA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-ca-world",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx1YlY4U0JXVnVMVU5CR2dKRFFTZ0FQAQ?hl=en-CA&gl=CA&ceid=CA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-ca-business",
+    "publisher": "Google News",
+    "section": "business",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx6TVdZU0JXVnVMVU5CR2dKRFFTZ0FQAQ?hl=en-CA&gl=CA&ceid=CA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-ca-sports",
+    "publisher": "Google News",
+    "section": "sports",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRFp1ZEdvU0JXVnVMVU5CR2dKRFFTZ0FQAQ?hl=en-CA&gl=CA&ceid=CA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-za",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss?hl=en-ZA&gl=ZA&ceid=ZA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-za-world",
+    "publisher": "Google News",
+    "section": "world",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx1YlY4U0JXVnVMVnBCR2dKYVFTZ0FQAQ?hl=en-ZA&gl=ZA&ceid=ZA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-za-business",
+    "publisher": "Google News",
+    "section": "business",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRGx6TVdZU0JXVnVMVnBCR2dKYVFTZ0FQAQ?hl=en-ZA&gl=ZA&ceid=ZA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "google-news-za-sports",
+    "publisher": "Google News",
+    "section": "sports",
+    "url": "https://news.google.com/rss/topics/CAAqKggKIiRDQkFTRlFvSUwyMHZNRFp1ZEdvU0JXVnVMVnBCR2dKYVFTZ0FQAQ?hl=en-ZA&gl=ZA&ceid=ZA:en",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "bing-news-world",
+    "publisher": "Bing News",
+    "section": "world",
+    "url": "https://www.bing.com/news/search?q=international+news&format=rss",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "bing-news-india",
+    "publisher": "Bing News",
+    "section": "india",
+    "url": "https://www.bing.com/news/search?q=India&format=rss",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "bing-news-tech",
+    "publisher": "Bing News",
+    "section": "tech",
+    "url": "https://www.bing.com/news/search?q=technology+news&format=rss",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "bing-news-sports",
+    "publisher": "Bing News",
+    "section": "sports",
+    "url": "https://www.bing.com/news/search?q=sports+news&format=rss",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "bing-news-culture",
+    "publisher": "Bing News",
+    "section": "culture",
+    "url": "https://www.bing.com/news/search?q=entertainment+news&format=rss",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "bing-news-business",
+    "publisher": "Bing News",
+    "section": "business",
+    "url": "https://www.bing.com/news/search?q=business+news&format=rss",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "bing-news-politics",
+    "publisher": "Bing News",
+    "section": "politics",
+    "url": "https://www.bing.com/news/search?q=politics+news&format=rss",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "independence_group": "aggregator"
+  },
+  {
+    "id": "yahoo-news",
+    "publisher": "Yahoo News",
+    "section": "world",
+    "url": "https://news.yahoo.com/rss/",
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 120,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "cbs-world",
+    "publisher": "CBS News",
+    "section": "world",
+    "url": "https://www.cbsnews.com/latest/rss/world",
+    "source_page": "https://www.cbsnews.com/rss/",
+    "independence_group": "cbs",
+    "article_hosts": [
+      "www.cbsnews.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "cbs-us",
+    "publisher": "CBS News",
+    "section": "world",
+    "url": "https://www.cbsnews.com/latest/rss/us",
+    "source_page": "https://www.cbsnews.com/rss/",
+    "independence_group": "cbs",
+    "article_hosts": [
+      "www.cbsnews.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "cbs-politics",
+    "publisher": "CBS News",
+    "section": "politics",
+    "url": "https://www.cbsnews.com/latest/rss/politics",
+    "source_page": "https://www.cbsnews.com/rss/",
+    "independence_group": "cbs",
+    "article_hosts": [
+      "www.cbsnews.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "cbs-moneywatch",
+    "publisher": "CBS News",
+    "section": "business",
+    "url": "https://www.cbsnews.com/latest/rss/moneywatch",
+    "source_page": "https://www.cbsnews.com/rss/",
+    "independence_group": "cbs",
+    "article_hosts": [
+      "www.cbsnews.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "cbs-technology",
+    "publisher": "CBS News",
+    "section": "tech",
+    "url": "https://www.cbsnews.com/latest/rss/technology",
+    "source_page": "https://www.cbsnews.com/rss/",
+    "independence_group": "cbs",
+    "article_hosts": [
+      "www.cbsnews.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "cbs-science",
+    "publisher": "CBS News",
+    "section": "tech",
+    "url": "https://www.cbsnews.com/latest/rss/science",
+    "source_page": "https://www.cbsnews.com/rss/",
+    "independence_group": "cbs",
+    "article_hosts": [
+      "www.cbsnews.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "cbs-entertainment",
+    "publisher": "CBS News",
+    "section": "culture",
+    "url": "https://www.cbsnews.com/latest/rss/entertainment",
+    "source_page": "https://www.cbsnews.com/rss/",
+    "independence_group": "cbs",
+    "article_hosts": [
+      "www.cbsnews.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "sky-world",
+    "publisher": "Sky News",
+    "section": "world",
+    "url": "https://feeds.skynews.com/feeds/rss/world.xml",
+    "source_page": "https://news.sky.com",
+    "independence_group": "sky",
+    "article_hosts": [
+      "news.sky.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "sky-uk",
+    "publisher": "Sky News",
+    "section": "world",
+    "url": "https://feeds.skynews.com/feeds/rss/uk.xml",
+    "source_page": "https://news.sky.com",
+    "independence_group": "sky",
+    "article_hosts": [
+      "news.sky.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "sky-politics",
+    "publisher": "Sky News",
+    "section": "politics",
+    "url": "https://feeds.skynews.com/feeds/rss/politics.xml",
+    "source_page": "https://news.sky.com",
+    "independence_group": "sky",
+    "article_hosts": [
+      "news.sky.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "sky-business",
+    "publisher": "Sky News",
+    "section": "business",
+    "url": "https://feeds.skynews.com/feeds/rss/business.xml",
+    "source_page": "https://news.sky.com",
+    "independence_group": "sky",
+    "article_hosts": [
+      "news.sky.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "sky-technology",
+    "publisher": "Sky News",
+    "section": "tech",
+    "url": "https://feeds.skynews.com/feeds/rss/technology.xml",
+    "source_page": "https://news.sky.com",
+    "independence_group": "sky",
+    "article_hosts": [
+      "news.sky.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "sky-entertainment",
+    "publisher": "Sky News",
+    "section": "culture",
+    "url": "https://feeds.skynews.com/feeds/rss/entertainment.xml",
+    "source_page": "https://news.sky.com",
+    "independence_group": "sky",
+    "article_hosts": [
+      "news.sky.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "npr-1004",
+    "publisher": "NPR",
+    "section": "world",
+    "url": "https://feeds.npr.org/1004/rss.xml",
+    "source_page": "https://www.npr.org",
+    "independence_group": "npr",
+    "article_hosts": [
+      "www.npr.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "npr-1006",
+    "publisher": "NPR",
+    "section": "business",
+    "url": "https://feeds.npr.org/1006/rss.xml",
+    "source_page": "https://www.npr.org",
+    "independence_group": "npr",
+    "article_hosts": [
+      "www.npr.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "npr-1019",
+    "publisher": "NPR",
+    "section": "tech",
+    "url": "https://feeds.npr.org/1019/rss.xml",
+    "source_page": "https://www.npr.org",
+    "independence_group": "npr",
+    "article_hosts": [
+      "www.npr.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "npr-1008",
+    "publisher": "NPR",
+    "section": "culture",
+    "url": "https://feeds.npr.org/1008/rss.xml",
+    "source_page": "https://www.npr.org",
+    "independence_group": "npr",
+    "article_hosts": [
+      "www.npr.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "npr-1014",
+    "publisher": "NPR",
+    "section": "politics",
+    "url": "https://feeds.npr.org/1014/rss.xml",
+    "source_page": "https://www.npr.org",
+    "independence_group": "npr",
+    "article_hosts": [
+      "www.npr.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "rnz-world",
+    "publisher": "Radio New Zealand",
+    "section": "world",
+    "url": "https://www.rnz.co.nz/rss/world.xml",
+    "source_page": "https://www.rnz.co.nz/rss/world.xml",
+    "independence_group": "rnz",
+    "article_hosts": [
+      "www.rnz.co.nz"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "rnz-business",
+    "publisher": "Radio New Zealand",
+    "section": "business",
+    "url": "https://www.rnz.co.nz/rss/business.xml",
+    "source_page": "https://www.rnz.co.nz/rss/business.xml",
+    "independence_group": "rnz",
+    "article_hosts": [
+      "www.rnz.co.nz"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "rnz-sport",
+    "publisher": "Radio New Zealand",
+    "section": "sports",
+    "url": "https://www.rnz.co.nz/rss/sport.xml",
+    "source_page": "https://www.rnz.co.nz/rss/sport.xml",
+    "independence_group": "rnz",
+    "article_hosts": [
+      "www.rnz.co.nz"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "rnz-political",
+    "publisher": "Radio New Zealand",
+    "section": "politics",
+    "url": "https://www.rnz.co.nz/rss/political.xml",
+    "source_page": "https://www.rnz.co.nz/rss/political.xml",
+    "independence_group": "rnz",
+    "article_hosts": [
+      "www.rnz.co.nz"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "rnz-national",
+    "publisher": "Radio New Zealand",
+    "section": "world",
+    "url": "https://www.rnz.co.nz/rss/national.xml",
+    "source_page": "https://www.rnz.co.nz/rss/national.xml",
+    "independence_group": "rnz",
+    "article_hosts": [
+      "www.rnz.co.nz"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "rnz-pacific",
+    "publisher": "Radio New Zealand",
+    "section": "world",
+    "url": "https://www.rnz.co.nz/rss/pacific.xml",
+    "source_page": "https://www.rnz.co.nz/rss/pacific.xml",
+    "independence_group": "rnz",
+    "article_hosts": [
+      "www.rnz.co.nz"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "globalvoices-world-south-asia",
+    "publisher": "Global Voices",
+    "section": "india",
+    "url": "https://globalvoices.org/-/world/south-asia/feed/",
+    "source_page": "https://globalvoices.org/-/world/south-asia/feed/",
+    "independence_group": "globalvoices",
+    "article_hosts": [
+      "globalvoices.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "body_model_allowed": true,
+    "terms_url": "https://globalvoices.org/about/global-voices-attribution-policy/",
+    "policy_version": "globalvoices-cc-by"
+  },
+  {
+    "id": "globalvoices-topics-digital-activism",
+    "publisher": "Global Voices",
+    "section": "tech",
+    "url": "https://globalvoices.org/-/topics/digital-activism/feed/",
+    "source_page": "https://globalvoices.org/-/topics/digital-activism/feed/",
+    "independence_group": "globalvoices",
+    "article_hosts": [
+      "globalvoices.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "body_model_allowed": true,
+    "terms_url": "https://globalvoices.org/about/global-voices-attribution-policy/",
+    "policy_version": "globalvoices-cc-by"
+  },
+  {
+    "id": "globalvoices-topics-arts-culture",
+    "publisher": "Global Voices",
+    "section": "culture",
+    "url": "https://globalvoices.org/-/topics/arts-culture/feed/",
+    "source_page": "https://globalvoices.org/-/topics/arts-culture/feed/",
+    "independence_group": "globalvoices",
+    "article_hosts": [
+      "globalvoices.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "body_model_allowed": true,
+    "terms_url": "https://globalvoices.org/about/global-voices-attribution-policy/",
+    "policy_version": "globalvoices-cc-by"
+  },
+  {
+    "id": "globalvoices-latest",
+    "publisher": "Global Voices",
+    "section": "world",
+    "url": "https://globalvoices.org/feed/",
+    "source_page": "https://globalvoices.org/feed/",
+    "independence_group": "globalvoices",
+    "article_hosts": [
+      "globalvoices.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "body_model_allowed": true,
+    "terms_url": "https://globalvoices.org/about/global-voices-attribution-policy/",
+    "policy_version": "globalvoices-cc-by"
+  },
+  {
+    "id": "conversation",
+    "publisher": "The Conversation",
+    "section": "world",
+    "url": "https://theconversation.com/global/articles.atom",
+    "source_page": "https://theconversation.com/global/articles.atom",
+    "independence_group": "conversation",
+    "article_hosts": [
+      "theconversation.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "sdnewswatch",
+    "publisher": "South Dakota News Watch",
+    "section": "world",
+    "url": "https://www.sdnewswatch.org/rss/",
+    "source_page": "https://www.sdnewswatch.org/rss/",
+    "independence_group": "sdnewswatch",
+    "article_hosts": [
+      "www.sdnewswatch.org"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "feed_brief_allowed": true,
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,

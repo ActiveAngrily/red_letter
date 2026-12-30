@@ -55,6 +55,7 @@ struct Policy {
     id: String,
     article_hosts: Vec<String>,
     image_hosts: Vec<String>,
+    brief: bool,
     body_retrieval: bool,
     body_model: bool,
     article_evidence: bool,
@@ -178,7 +179,41 @@ fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
     if let Some(value) = entry.get("image_storage_requires_item_grant") {
         policy_fields["image_storage_requires_item_grant"] = value.clone();
     }
+    let brief = flag("feed_brief_allowed")?;
+    if brief {
+        ensure!(!flag("body_retrieval_allowed")? && !flag("primary_source")?,
+            "Feed briefs must be corroborated and isolated from page retrieval");
+        if flag("image_storage_allowed")? || flag("image_publication_allowed")? {
+            ensure!(flag("image_storage_requires_item_grant")? && flag("image_publication_requires_item_grant")?
+                && entry["reference_images"].is_object(),
+                "Feed brief photographs require explicit per-article and per-item grants");
+        }
+        policy_fields["feed_brief_allowed"] = json!(true);
+    }
+    if let Some(references) = entry.get("reference_images") {
+        let articles = references.as_object().context("Invalid reference image mapping")?;
+        let article_hosts = hosts("article_hosts")?;
+        let image_hosts = hosts("image_hosts")?;
+        for (article, urls) in articles {
+            validate_url(&Url::parse(article)?, &article_hosts)?;
+            let urls = urls.as_array().context("Invalid reference image list")?;
+            ensure!(urls.len() <= MAX_IMAGES, "Too many reference images");
+            for url in urls {
+                let url = url.as_str().context("Invalid reference image URL")?;
+                validate_url(&Url::parse(url)?, &image_hosts)?;
+                let item = &entry["image_item_overrides"][url];
+                ensure!(item["storage_allowed"] == true && item["publication_allowed"] == true
+                    && optional(item["alt"].as_str(), 500).is_some()
+                    && optional(item["caption"].as_str(), 1000).is_some()
+                    && optional(item["credit"].as_str(), 2000).is_some()
+                    && optional(item["license"].as_str(), 2000).is_some(),
+                    "Reference image lacks an explicit, contextual grant");
+            }
+        }
+        policy_fields["reference_images"] = references.clone();
+    }
     Ok(Policy {
+        brief,
         id: source_id.to_owned(),
         article_hosts: hosts("article_hosts")?,
         image_hosts: hosts("image_hosts")?,
@@ -1741,6 +1776,23 @@ fn apply_item_alt(registry: &Value, policy: &Policy, picture: &mut Picture) {
         picture.alt = Some(alt);
     }
 }
+fn reference_pictures(registry: &Value, policy: &Policy, article: &Url) -> Vec<Picture> {
+    let Some(entry) = registry.as_array().and_then(|entries| entries.iter().find(|e| e["id"] == policy.id)) else {
+        return Vec::new();
+    };
+    entry["reference_images"][article.as_str()].as_array().into_iter().flatten()
+        .filter_map(|value| {
+            let url = Url::parse(value.as_str()?).ok()?;
+            let item = &entry["image_item_overrides"][url.as_str()];
+            Some(Picture {
+                url, caption: optional(item["caption"].as_str(), 1000),
+                alt: optional(item["alt"].as_str(), 500),
+                credit: optional(item["credit"].as_str(), 2000),
+                rights: json!({"license":item["license"],"origin":item["source_page"]}),
+                provenance: "licensed_reference".into(), width: None, height: None,
+            })
+        }).collect()
+}
 fn media_root() -> PathBuf {
     std::env::var_os("RED_LETTER_MEDIA_DIR")
         .map(PathBuf::from)
@@ -2024,7 +2076,7 @@ fn usable_alt(alt: Option<String>, caption: Option<String>) -> Option<String> {
 async fn snapshot_pack(pool: &PgPool, id: &str, policy: &Policy) -> Result<Value> {
     let row = sqlx::query(
         "SELECT id,report_id,source_id,publisher,canonical_url,title,published_at,modified_at,fetched_at,
-                blocks,body_model_allowed,article_evidence_allowed FROM source_snapshots WHERE id=$1"
+                blocks,body_model_allowed,article_evidence_allowed,retrieval_method FROM source_snapshots WHERE id=$1"
     ).bind(id).fetch_one(pool).await?;
     let rows = sqlx::query(
         "SELECT i.id,i.asset_id,i.caption,i.alt,i.credit,i.original_url,i.storage_allowed,i.publication_allowed,
@@ -2046,8 +2098,7 @@ async fn snapshot_pack(pool: &PgPool, id: &str, policy: &Policy) -> Result<Value
             && publication
             && row.try_get::<bool, _>("body_model_allowed")?
             && row.try_get::<bool, _>("article_evidence_allowed")?
-            && policy.body_model
-            && policy.article_evidence
+            && (policy.brief || (policy.body_model && policy.article_evidence))
             && policy.image_storage
             && policy.image_publication
             && revoked.is_none()
@@ -2079,8 +2130,7 @@ async fn snapshot_pack(pool: &PgPool, id: &str, policy: &Policy) -> Result<Value
     }
     let allowed: bool = row.try_get::<bool, _>("body_model_allowed")?
         && row.try_get::<bool, _>("article_evidence_allowed")?
-        && policy.body_model
-        && policy.article_evidence;
+        && (policy.brief || (policy.body_model && policy.article_evidence));
     Ok(
         json!({"snapshotId":row.try_get::<String,_>("id")?,"reportId":row.try_get::<String,_>("report_id")?,
         "sourceId":row.try_get::<String,_>("source_id")?,"publisher":row.try_get::<String,_>("publisher")?,
@@ -2088,7 +2138,7 @@ async fn snapshot_pack(pool: &PgPool, id: &str, policy: &Policy) -> Result<Value
         "publishedAt":row.try_get::<Option<DateTime<Utc>>,_>("published_at")?,
         "modifiedAt":row.try_get::<Option<DateTime<Utc>>,_>("modified_at")?,
         "fetchedAt":row.try_get::<DateTime<Utc>,_>("fetched_at")?,"blocks":row.try_get::<Value,_>("blocks")?,
-        "images":images,"eligibleForArticle":allowed}),
+        "images":images,"evidenceMode":row.try_get::<String,_>("retrieval_method")?,"eligibleForArticle":allowed}),
     )
 }
 async fn observe(
@@ -2118,7 +2168,7 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
     };
     let registry = registry()?;
     let policy = policy_from(&registry, &report.source)?;
-    if !policy.body_retrieval || !policy.body_model {
+    if !policy.brief && (!policy.body_retrieval || !policy.body_model) {
         return Err(failure("policy_denied"));
     }
     let original = Url::parse(&report.url).map_err(|_| failure("unsafe_url"))?;
@@ -2148,12 +2198,29 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
             return snapshot_pack(pool, &id, &policy).await;
         }
     }
-    let (extracted, fetched_url, method, http) = tokio::time::timeout(
+    // Freeze the complete RSS item as its own evidence type. Never request an
+    // article body, follow a redirect or treat a publisher teaser as a full page.
+    let (extracted, fetched_url, method, http) = if policy.brief {
+        let summary = report.summary.as_deref().unwrap_or("").trim();
+        ensure!(sufficient_dispatch(&report.title, Some(summary)),
+                "Insufficient publisher dispatch");
+        let extracted = Extracted {
+            title: report.title.clone(), author: None, language: None, canonical: None,
+            published: report.published, modified: None, pictures: reference_pictures(&registry, &policy, &original),
+            blocks: vec![
+                Block {kind: "feed_headline".into(), text: report.title.clone()},
+                Block {kind: "feed_summary".into(), text: summary.to_owned()},
+            ],
+        };
+        (extracted, original.clone(), "publisher_feed".to_owned(), json!({"scope":"publisher_feed"}))
+    } else {
+        tokio::time::timeout(
         Duration::from_secs(120),
         fetch_extract(pool, &policy, &original, &report.title),
     )
     .await
-    .map_err(|_| failure("timeout"))??;
+    .map_err(|_| failure("timeout"))??
+    };
     let canonical = extracted.canonical.clone().unwrap_or_else(|| {
         if method == "publisher_api" {
             original.clone()
@@ -2203,8 +2270,8 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
         .bind(canonical.as_str()).bind(fetched_url.as_str()).bind(&extracted.title).bind(&extracted.author)
         .bind(&extracted.language).bind(extracted.published.or(report.published)).bind(extracted.modified)
         .bind(&method).bind(EXTRACT_VERSION).bind(http).bind(json!(blocks)).bind(&body_hash)
-        .bind(&version_hash).bind(&report_hash).bind(&policy.version).bind(policy.body_model)
-        .bind(policy.article_evidence).execute(pool).await?;
+        .bind(&version_hash).bind(&report_hash).bind(&policy.version).bind(policy.body_model || policy.brief)
+        .bind(policy.article_evidence || policy.brief).execute(pool).await?;
     save_pictures(pool, &id, &canonical, &prepared).await?;
     sqlx::query("UPDATE source_snapshots SET images_discovered=true WHERE id=$1")
         .bind(&id)
@@ -2235,8 +2302,7 @@ pub async fn load_snapshot(pool: &PgPool, snapshot_id: &str) -> Result<Value> {
     let policy = policy_from(&registry()?, &row.try_get::<String, _>("source_id")?)?;
     let canonical: String = row.try_get("canonical_url")?;
     let version: String = row.try_get("policy_version")?;
-    if !policy.body_retrieval
-        || !policy.body_model
+    if (!policy.brief && (!policy.body_retrieval || !policy.body_model))
         || !row.try_get::<bool, _>("body_model_allowed")?
         || !row.try_get::<bool, _>("images_discovered")?
         || version != policy.version
@@ -2257,7 +2323,7 @@ pub fn evidence_sources() -> Result<Vec<String>> {
     for source in entries.as_array().context("Expected a source list")? {
         let id = source["id"].as_str().context("Missing source ID")?;
         let policy = policy_from(&entries, id)?;
-        if policy.body_retrieval && policy.body_model && policy.article_evidence
+        if (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
             && !policy.article_hosts.is_empty()
         {
             ids.push(id.to_owned());
@@ -2283,6 +2349,27 @@ pub fn primary_source(source_id: &str) -> bool {
         })
 }
 
+pub fn has_reference_image(source: &str, article: &str) -> bool {
+    registry().ok().is_some_and(|registry| registry.as_array().is_some_and(|entries| {
+        entries.iter().find(|entry| entry["id"] == source)
+            .is_some_and(|entry| entry["reference_images"][article].as_array().is_some_and(|images| !images.is_empty()))
+    }))
+}
+
+fn sufficient_dispatch(headline: &str, summary: Option<&str>) -> bool {
+    summary.is_some_and(|s| {
+        s.split_whitespace().count() >= 9 && !s.trim().eq_ignore_ascii_case(headline.trim())
+    })
+}
+
+pub fn report_evidence_allowed(source_id: &str, url: &str, headline: &str, summary: Option<&str>) -> bool {
+    let Ok(entries) = registry() else { return false; };
+    let Ok(policy) = policy_from(&entries, source_id) else { return false; };
+    (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
+        && Url::parse(url).is_ok_and(|u| validate_url(&u, &policy.article_hosts).is_ok())
+        && (!policy.brief || sufficient_dispatch(headline, summary))
+}
+
 /// Check whether a discovered report can supply publishable evidence, without fetching its body.
 pub fn source_eligible(source_id: &str, url: &str) -> bool {
     let Ok(registry) = registry() else {
@@ -2291,9 +2378,7 @@ pub fn source_eligible(source_id: &str, url: &str) -> bool {
     let Ok(policy) = policy_from(&registry, source_id) else {
         return false;
     };
-    policy.body_retrieval
-        && policy.body_model
-        && policy.article_evidence
+    (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
         && Url::parse(url)
             .ok()
             .is_some_and(|u| validate_url(&u, &policy.article_hosts).is_ok())
@@ -2364,9 +2449,7 @@ async fn snapshot_allowed(
     let version: String = row.try_get("policy_version")?;
     Ok(row.try_get::<bool, _>("body_model_allowed")?
         && row.try_get::<bool, _>("article_evidence_allowed")?
-        && policy.body_retrieval
-        && policy.body_model
-        && policy.article_evidence
+        && (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
         && version == policy.version
         && Url::parse(&canonical)
             .ok()
@@ -2421,9 +2504,7 @@ async fn candidate_image(
         && row
             .try_get::<Option<DateTime<Utc>>, _>("revoked_at")?
             .is_none()
-        && policy.body_retrieval
-        && policy.body_model
-        && policy.article_evidence
+        && (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
         && policy.image_storage
         && policy.image_publication
         && version == policy.version
@@ -2588,9 +2669,7 @@ async fn media(
         let canonical: String = row.try_get("canonical_url")?;
         let original: String = row.try_get("original_url")?;
         ensure!(
-            policy.body_retrieval
-                && policy.body_model
-                && policy.article_evidence
+            (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
                 && policy.image_storage
                 && policy.image_publication
                 && version == policy.version
@@ -2638,6 +2717,28 @@ fn valid_media_id(id: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_registry_policies_and_reference_images_are_scoped() {
+        let registry: Value = serde_json::from_str(include_str!("../feeds.staging.json")).unwrap();
+        for entry in registry.as_array().unwrap() {
+            let policy = policy_from(&registry, entry["id"].as_str().unwrap()).unwrap();
+            if policy.brief {
+                assert!(!policy.body_retrieval);
+                assert!(!entry["primary_source"].as_bool().unwrap_or(false));
+            }
+        }
+        let policy = policy_from(&registry, "hindu-india").unwrap();
+        assert!(policy.brief);
+        let entry = registry.as_array().unwrap().iter().find(|e| e["id"] == "hindu-india").unwrap();
+        let article = entry["reference_images"].as_object().unwrap().keys().next().unwrap();
+        let pictures = reference_pictures(&registry, &policy, &Url::parse(article).unwrap());
+        assert_eq!(pictures.len(), 1);
+        assert!(item_rights(&registry, &policy, &pictures[0]).1);
+        assert!(reference_pictures(&registry, &policy, &Url::parse("https://www.thehindu.com/unrelated").unwrap()).is_empty());
+        assert!(!sufficient_dispatch("Breaking news", Some("Breaking news")));
+        assert!(sufficient_dispatch("Train service opens", Some("A new service carrying passengers will begin running on Monday.")));
+    }
 
     #[test]
     fn robots_redirect_allows_only_allowlisted_https_canonical_host() {

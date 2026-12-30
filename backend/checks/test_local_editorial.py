@@ -5,6 +5,66 @@ import local_editorial as desk
 
 
 class StagingTests(unittest.TestCase):
+    def test_editor_bundles_independent_outlets_and_skips_wire_reprints(self):
+        reports = [dict(id=str(i), publisher=pub, headline="Council approves new rail line",
+                        primarySource=False, eligibleForArticle=True, syndicationGroup=wire)
+                   for i, (pub, wire) in enumerate([("City News", "agency"), ("Daily", "agency"),
+                                                   ("Post", None), ("Post", None)])]
+        data = dict(candidates=[dict(id="c", snapshotId="s", section="world", reports=reports)],
+                    priorCoverage=[], remaining=1, sections=["world"], sectionCounts={})
+        def choose(task, cards):
+            return {"picks": [dict(index=0, angle="Rail approval", scope="event")]}
+        result = desk.edit(choose, data)["decisions"][0]
+        self.assertEqual(result["selectedReportIds"], ["0", "2"])
+        self.assertIsNone(result["primaryReportId"])
+        self.assertIsNone(result["primaryClaimType"])
+
+    def test_unreviewed_cards_remain_available(self):
+        reports = []
+        for i in range(2):
+            r = dict(id=str(i), publisher="Agency", headline="Agency announcement",
+                     primarySource=True, eligibleForArticle=True)
+            reports.append(dict(id=str(i), snapshotId=str(i), section="world", reports=[r]))
+        data = dict(candidates=reports, priorCoverage=[], remaining=100, sections=["world"], sectionCounts={})
+        output = desk.edit(lambda *_: {"picks":[[0,"Agency decision","announcement"]]}, data)
+        self.assertEqual([d["clusterId"] for d in output["decisions"]], ["0"])
+
+    def test_writer_preserves_distinct_block_ownership(self):
+        sources = [dict(publisher=title, title=title, snapshotId=title, images=[],
+                        blocks=[dict(id="b", text="Rail service begins.")]) for title in ("Post", "Daily")]
+        def write(task, context):
+            self.assertIn("two distinct publishers", task)
+            return dict(headline="Rail opens", summary="Trains begin service.",
+                        paragraphs=[dict(text="The Post reports new trains.", blocks=[0]),
+                                    dict(text="Daily reports a launch.", blocks=[1])])
+        draft = desk.reporting(write, dict(role="writer", assignment=dict(angle="Rail", sections=["world"]),
+                                          sources=sources))
+        self.assertEqual([p["evidence"][0]["snapshotId"] for p in draft["paragraphs"]], ["Post", "Daily"])
+
+    def test_brief_uses_numbered_facts_and_keeps_original_block_ids(self):
+        sources = [
+            dict(publisher="Post", title="Rail line approved", snapshotId="post", images=[],
+                 evidenceMode="publisher_feed", blocks=[dict(id="headline", text="Rail line approved")]),
+            dict(publisher="Daily", title="Council vote", snapshotId="daily", images=[],
+                 evidenceMode="publisher_feed", blocks=[dict(id="dispatch", text="The city council voted on Monday.")]),
+        ]
+        calls = []
+
+        def model(task, context):
+            calls.append(context)
+            if len(calls) == 1:
+                return {"facts": [[1, "Monday vote"], [0, "Approval of rail plans"]]}
+            self.assertEqual(context["evidence"], [[1, "Daily", "Monday vote"],
+                                                   [0, "Post", "Approval of rail plans"]])
+            return dict(headline="Council backs rail plans", summary="Two outlets reported a council decision.",
+                        paragraphs=[dict(text="Daily placed the decision on Monday.", blocks=[1]),
+                                    dict(text="The Post reported approval for the rail project.", blocks=[0])])
+
+        draft = desk.reporting(model, dict(role="writer", assignment=dict(angle="Rail", sections=["world"]),
+                                           sources=sources))
+        self.assertEqual([p["evidence"][0]["blockIds"] for p in draft["paragraphs"]],
+                         [["dispatch"], ["headline"]])
+
     def test_copied_paragraph_gets_one_rewrite_with_original_evidence(self):
         passage = "The new rail service will open to passengers across the whole city next week"
         source = dict(title="New route", publisher="Agency", images=[], snapshotId="s",
@@ -57,7 +117,7 @@ class StagingTests(unittest.TestCase):
 
         def select(task, cards):
             self.assertEqual([card[1] for card in cards["reports"][:2]], ["culture", "india"])
-            return {"picks": [{"index": 0, "angle": "New announcement", "scope": "announcement"}]}
+            return {"picks": [{"index": 0, "angle": "New announcement", "scope": "announcement"}], "defer": [1, 2, 3]}
 
         response = desk.edit(select, dict(candidates=candidates, sectionCounts={"world": 9},
                                         priorCoverage=[], remaining=1, sections=["culture","india","world"]))

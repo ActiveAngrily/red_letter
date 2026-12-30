@@ -12,7 +12,7 @@ use std::{
 };
 use url::{Host, Url};
 
-const MAX_SOURCES: usize = 200;
+const MAX_SOURCES: usize = 300;
 const MAX_ITEMS: usize = 100;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARALLEL: usize = 6;
@@ -535,6 +535,7 @@ async fn fetch_source(client: &Client, source: &Source) -> Result<Vec<Report>> {
 
 #[derive(Default)]
 struct Entry {
+    outlet: String,
     title: String,
     link: String,
     description: String,
@@ -544,6 +545,7 @@ struct Entry {
 
 #[derive(Clone, Copy)]
 enum Field {
+    Outlet,
     Title,
     Link,
     Description,
@@ -554,6 +556,7 @@ enum Field {
 impl Entry {
     fn field(&mut self, field: Field) -> &mut String {
         match field {
+            Field::Outlet => &mut self.outlet,
             Field::Title => &mut self.title,
             Field::Link => &mut self.link,
             Field::Description => &mut self.description,
@@ -563,7 +566,16 @@ impl Entry {
     }
 
     fn report(self, source: &Source) -> Option<Report> {
-        let headline = clean_headline(&self.title, &source.publisher);
+        let google = source.url.host_str() == Some("news.google.com");
+        let bing = source.url.host_str() == Some("www.bing.com");
+        let publisher = if google || bing {
+            let outlet = clean_text(&self.outlet, 120);
+            if outlet.is_empty() { return None; }
+            outlet
+        } else {
+            source.publisher.clone()
+        };
+        let headline = clean_headline(&self.title, &publisher);
         if !source.headline_terms.is_empty() {
             let lowercase = headline.to_lowercase();
             if !source
@@ -574,8 +586,14 @@ impl Entry {
                 return None;
             }
         }
-        let summary = clean_description(&self.description);
-        let link = source.url.join(self.link.trim()).ok()?;
+        // Google descriptions concatenate unrelated links, including the headline itself.
+        let summary = if google { String::new() } else { clean_description(&self.description) };
+        let mut link = source.url.join(self.link.trim()).ok()?;
+        if bing && link.host_str() == Some("www.bing.com") && link.path() == "/news/apiclick.aspx" {
+            let target = link.query_pairs().find(|(k, _)| k == "url")?.1;
+            link = Url::parse(&target).ok()?;
+            if !is_http_domain(&link) || link.scheme() != "https" { return None; }
+        }
         if headline.is_empty()
             || self.link.trim().is_empty()
             || !is_http_domain(&link)
@@ -591,7 +609,7 @@ impl Entry {
         let published_at = parse_date(&self.published, source.default_offset.as_deref())
             .or_else(|| parse_date(&self.updated, source.default_offset.as_deref()));
         Some(Report {
-            publisher: source.publisher.clone(),
+            publisher,
             url,
             headline,
             summary: (!summary.is_empty()).then_some(summary),
@@ -814,6 +832,7 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
                     if depth == *entry_depth + 1 {
                         let target = match name.as_ref() {
                             b"title" => Some(Field::Title),
+                            b"source" | b"Source" => Some(Field::Outlet),
                             b"link" => {
                                 if let Some(link) = link_from_attributes(&tag)? {
                                     current.link = link;
@@ -933,6 +952,28 @@ mod tests {
     }
 
     #[test]
+    fn aggregates_keep_the_original_outlet_and_only_public_links() {
+        let mut feed = source();
+        feed.url = Url::parse("https://news.google.com/rss").unwrap();
+        let google = br#"<rss><channel><item><title>New rail link - The Herald</title>
+          <source url="https://herald.example.org">The Herald</source>
+          <link>https://news.google.com/rss/articles/ABC</link><description>Related headlines</description>
+          </item></channel></rss>"#;
+        let items = parse_feed(google, &feed).unwrap();
+        assert_eq!(items[0].publisher, "The Herald");
+        assert_eq!(items[0].headline, "New rail link");
+        assert!(items[0].summary.is_none());
+        feed.url = Url::parse("https://www.bing.com/news/search").unwrap();
+        let bing = br#"<rss xmlns:News="urn:news"><channel><item><title>New rail link</title>
+          <News:Source>The Herald</News:Source>
+          <link>https://www.bing.com/news/apiclick.aspx?url=https%3A%2F%2Fherald.example.org%2Frail</link>
+          </item></channel></rss>"#;
+        let items = parse_feed(bing, &feed).unwrap();
+        assert_eq!(items[0].url, "https://herald.example.org/rail");
+        assert_eq!(items[0].publisher, "The Herald");
+    }
+
+    #[test]
     fn reads_discovery_controls_and_feed_language() {
         let registry = r#"[{"id":"test","publisher":"Test Press","url":"https://example.org/feed.xml",
             "section":"world","poll_minutes":10,"embedding_allowed":false,"independence_group":"desk"}]"#;
@@ -1044,6 +1085,7 @@ mod tests {
 
     #[test]
     fn checked_in_feed_registry_obeys_parser_constraints() {
+        parse_sources(include_str!("../feeds.staging.json")).expect("staging registry parses");
         let sources = parse_sources(include_str!("../feeds.json")).expect("feed registry parses");
 
         assert!(sources.len() >= 50);
