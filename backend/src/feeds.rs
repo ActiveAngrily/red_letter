@@ -5,6 +5,7 @@ use quick_xml::{
     events::{BytesStart, Event},
 };
 use reqwest::Client;
+use scraper::{Html, Selector};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -16,6 +17,13 @@ const MAX_SOURCES: usize = 300;
 const MAX_ITEMS: usize = 100;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARALLEL: usize = 6;
+
+#[derive(Debug)]
+pub struct RelatedLink {
+    pub publisher: String,
+    pub headline: String,
+    pub url: String,
+}
 
 #[derive(Debug)]
 pub struct Report {
@@ -34,6 +42,7 @@ pub struct Report {
     pub embedding_allowed: bool,
     pub independence_group: Option<String>,
     pub syndication_group: Option<String>,
+    pub related_links: Vec<RelatedLink>,
 }
 
 pub struct FeedResult {
@@ -624,8 +633,37 @@ impl Entry {
             embedding_allowed: source.embedding_allowed,
             independence_group: source.independence_group.clone(),
             syndication_group: source.syndication_group.clone(),
+            related_links: if google { google_related_links(&self.description) } else { Vec::new() },
         })
     }
+}
+
+/// Google News includes other publishers' article links in the RSS description.
+/// Retain these as discovery observations. They carry no article-body permission.
+fn google_related_links(description: &str) -> Vec<RelatedLink> {
+    let doc = Html::parse_fragment(description);
+    let item = Selector::parse("li").expect("constant selector");
+    let link = Selector::parse("a[href]").expect("constant selector");
+    let publisher = Selector::parse("font").expect("constant selector");
+    let mut seen = HashSet::new();
+    doc.select(&item).take(12).flat_map(|entry| {
+        let anchor = entry.select(&link).next()?;
+        let outlet = entry.select(&publisher).next()?;
+        let raw_url = anchor.value().attr("href")?;
+        let url = Url::parse(raw_url).ok()?;
+        if url.scheme() != "https" || url.host_str() != Some("news.google.com")
+            || !url.path().starts_with("/rss/articles/") || !url.username().is_empty()
+            || url.password().is_some() || url.port().is_some() || url.as_str().len() > 2083 {
+            return None;
+        }
+        let publisher = clean_text(&outlet.text().collect::<Vec<_>>().join(" "), 120);
+        let headline = clean_headline(&anchor.text().collect::<Vec<_>>().join(" "), &publisher);
+        let url = canonicalize(url);
+        if publisher.is_empty() || headline.is_empty() || !seen.insert(url.clone()) {
+            return None;
+        }
+        Some(RelatedLink {publisher, headline, url})
+    }).take(8).collect()
 }
 
 fn canonicalize(mut url: Url) -> String {
@@ -971,6 +1009,25 @@ mod tests {
         let items = parse_feed(bing, &feed).unwrap();
         assert_eq!(items[0].url, "https://herald.example.org/rail");
         assert_eq!(items[0].publisher, "The Herald");
+    }
+
+    #[test]
+    fn google_related_articles_are_discovery_links_and_not_summary_text() {
+        let mut feed = source();
+        feed.url = Url::parse("https://news.google.com/rss").unwrap();
+        let xml = br#"<rss><channel><item><title>City opens rail line - The Herald</title>
+          <source>The Herald</source><link>https://news.google.com/rss/articles/first</link>
+          <description><![CDATA[<ol>
+          <li><a href="https://news.google.com/rss/articles/first">City opens rail line</a> <font>The Herald</font></li>
+          <li><a href="https://news.google.com/rss/articles/second">Trains begin serving city</a> <font>The Daily</font></li>
+          <li><a href="http://127.0.0.1/private">Unsafe link</a> <font>Invalid</font></li></ol>]]></description>
+          </item></channel></rss>"#;
+        let items = parse_feed(xml, &feed).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].summary.is_none());
+        assert_eq!(items[0].related_links.len(), 2);
+        assert_eq!(items[0].related_links[1].publisher, "The Daily");
+        assert_eq!(items[0].related_links[1].url, "https://news.google.com/rss/articles/second");
     }
 
     #[test]

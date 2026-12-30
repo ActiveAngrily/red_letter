@@ -1963,7 +1963,7 @@
     "article_hosts": [
       "www.livemint.com"
     ],
-    "independence_group": "livemint"
+    "independence_group": "ht-media"
   },
   {
     "id": "ndtv-top-stories",
@@ -2462,12 +2462,33 @@
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
-    "image_storage_allowed": false,
-    "image_publication_allowed": false,
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
     "feed_brief_allowed": true,
     "article_hosts": [
       "www.theguardian.com"
-    ]
+    ],
+    "image_storage_requires_item_grant": true,
+    "image_publication_requires_item_grant": true,
+    "image_hosts": [
+      "upload.wikimedia.org"
+    ],
+    "reference_images": {
+      "https://www.theguardian.com/sport/2026/dec/29/warriors-reportedly-agree-to-trade-draymond-green-to-wizards-for-anthony-davis-in-blockbuster-deal": [
+        "https://upload.wikimedia.org/wikipedia/commons/f/f7/Warriors_vs_Blazers.jpg"
+      ]
+    },
+    "image_item_overrides": {
+      "https://upload.wikimedia.org/wikipedia/commons/f/f7/Warriors_vs_Blazers.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "caption": "Damian Lillard shoots over Draymond Green during a game on January 11, 2013 (archive photograph).",
+        "alt": "Draymond Green defending Damian Lillard on the basketball court",
+        "credit": "nikk_la, CC BY 2.0, Wikimedia Commons (https://creativecommons.org/licenses/by/2.0/), resized.",
+        "license": "https://creativecommons.org/licenses/by/2.0/",
+        "source_page": "https://commons.wikimedia.org/wiki/File:Warriors_vs_Blazers.jpg"
+      }
+    }
   },
   {
     "id": "guardian-tech",
@@ -2534,12 +2555,33 @@
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
-    "image_storage_allowed": false,
-    "image_publication_allowed": false,
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
     "feed_brief_allowed": true,
     "article_hosts": [
       "www.bbc.co.uk"
-    ]
+    ],
+    "image_storage_requires_item_grant": true,
+    "image_publication_requires_item_grant": true,
+    "image_hosts": [
+      "upload.wikimedia.org"
+    ],
+    "reference_images": {
+      "https://www.bbc.co.uk/news/articles/ckg55yr1yv29o?at_medium=RSS&at_campaign=rss": [
+        "https://upload.wikimedia.org/wikipedia/commons/8/83/Puerto_de_la_habana._-_panoramio.jpg"
+      ]
+    },
+    "image_item_overrides": {
+      "https://upload.wikimedia.org/wikipedia/commons/8/83/Puerto_de_la_habana._-_panoramio.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "caption": "The harbor at Havana in December 2012 (archive photograph of the location, before the reported strikes).",
+        "alt": "Havana harbor in Cuba",
+        "credit": "carlos adan, CC BY-SA 3.0, Wikimedia Commons (https://creativecommons.org/licenses/by-sa/3.0/), resized.",
+        "license": "https://creativecommons.org/licenses/by-sa/3.0/",
+        "source_page": "https://commons.wikimedia.org/wiki/File:Puerto_de_la_habana._-_panoramio.jpg"
+      }
+    }
   },
   {
     "id": "bbc-india",
@@ -2803,7 +2845,7 @@
     "url": "https://feeds.arstechnica.com/arstechnica/index",
     "public_reuse": false,
     "synthesis_allowed": false,
-    "independence_group": "ars",
+    "independence_group": "conde-nast",
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
@@ -2821,7 +2863,7 @@
     "url": "https://www.wired.com/feed/rss",
     "public_reuse": false,
     "synthesis_allowed": false,
-    "independence_group": "wired",
+    "independence_group": "conde-nast",
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
@@ -2875,7 +2917,7 @@
     "url": "https://variety.com/feed/",
     "public_reuse": false,
     "synthesis_allowed": false,
-    "independence_group": "variety",
+    "independence_group": "penske-media",
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
@@ -2915,12 +2957,33 @@
     "poll_minutes": 30,
     "body_retrieval_allowed": false,
     "article_evidence_allowed": false,
-    "image_storage_allowed": false,
-    "image_publication_allowed": false,
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
     "feed_brief_allowed": true,
     "article_hosts": [
       "www.scmp.com"
-    ]
+    ],
+    "image_storage_requires_item_grant": true,
+    "image_publication_requires_item_grant": true,
+    "image_hosts": [
+      "upload.wikimedia.org"
+    ],
+    "reference_images": {
+      "https://www.scmp.com/news/world/europe/article/3379831/turkeys-russian-s-400-defence-systems-have-left-country-removing-hurdle-f-35s": [
+        "https://upload.wikimedia.org/wikipedia/commons/2/2c/Russian_S-400_Triumf_missile_launcher.jpg"
+      ]
+    },
+    "image_item_overrides": {
+      "https://upload.wikimedia.org/wikipedia/commons/2/2c/Russian_S-400_Triumf_missile_launcher.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "caption": "A Russian S-400 surface-to-air missile launcher photographed April 27, 2010 (archive photograph).",
+        "alt": "Russian S-400 Triumf air defence missile launcher",
+        "credit": "Vitaliy Ragulin, CC BY-SA 3.0, Wikimedia Commons (https://creativecommons.org/licenses/by-sa/3.0/), resized.",
+        "license": "https://creativecommons.org/licenses/by-sa/3.0/",
+        "source_page": "https://commons.wikimedia.org/wiki/File:Russian_S-400_Triumf_missile_launcher.jpg"
+      }
+    }
   },
   {
     "id": "propublica-politics",
@@ -4148,5 +4211,707 @@
     "article_evidence_allowed": false,
     "image_storage_allowed": false,
     "image_publication_allowed": false
+  },
+  {
+    "id": "hindu-entertainment",
+    "publisher": "The Hindu",
+    "section": "culture",
+    "url": "https://www.thehindu.com/entertainment/feeder/default.rss",
+    "source_page": "https://www.thehindu.com/entertainment/feeder/default.rss",
+    "independence_group": "hindu",
+    "article_hosts": [
+      "www.thehindu.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindu-sport",
+    "publisher": "The Hindu",
+    "section": "sports",
+    "url": "https://www.thehindu.com/sport/feeder/default.rss",
+    "source_page": "https://www.thehindu.com/sport/feeder/default.rss",
+    "independence_group": "hindu",
+    "article_hosts": [
+      "www.thehindu.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindu-business",
+    "publisher": "The Hindu",
+    "section": "business",
+    "url": "https://www.thehindu.com/business/feeder/default.rss",
+    "source_page": "https://www.thehindu.com/business/feeder/default.rss",
+    "independence_group": "hindu",
+    "article_hosts": [
+      "www.thehindu.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindu-sci-tech",
+    "publisher": "The Hindu",
+    "section": "tech",
+    "url": "https://www.thehindu.com/sci-tech/feeder/default.rss",
+    "source_page": "https://www.thehindu.com/sci-tech/feeder/default.rss",
+    "independence_group": "hindu",
+    "article_hosts": [
+      "www.thehindu.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindu-news-international",
+    "publisher": "The Hindu",
+    "section": "world",
+    "url": "https://www.thehindu.com/news/international/feeder/default.rss",
+    "source_page": "https://www.thehindu.com/news/international/feeder/default.rss",
+    "independence_group": "hindu",
+    "article_hosts": [
+      "www.thehindu.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "ndtv-ndtvnews-world-news",
+    "publisher": "NDTV",
+    "section": "world",
+    "url": "https://feeds.feedburner.com/ndtvnews-world-news",
+    "source_page": "https://feeds.feedburner.com/ndtvnews-world-news",
+    "independence_group": "ndtv",
+    "article_hosts": [
+      "www.ndtv.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "ndtv-ndtvnews-india-news",
+    "publisher": "NDTV",
+    "section": "india",
+    "url": "https://feeds.feedburner.com/ndtvnews-india-news",
+    "source_page": "https://feeds.feedburner.com/ndtvnews-india-news",
+    "independence_group": "ndtv",
+    "article_hosts": [
+      "www.ndtv.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "ndtv-ndtvmovies-latest",
+    "publisher": "NDTV",
+    "section": "culture",
+    "url": "https://feeds.feedburner.com/ndtvmovies-latest",
+    "source_page": "https://feeds.feedburner.com/ndtvmovies-latest",
+    "independence_group": "ndtv",
+    "article_hosts": [
+      "www.ndtv.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "ndtv-ndtvsports-latest",
+    "publisher": "NDTV",
+    "section": "sports",
+    "url": "https://feeds.feedburner.com/ndtvsports-latest",
+    "source_page": "https://feeds.feedburner.com/ndtvsports-latest",
+    "independence_group": "ndtv",
+    "article_hosts": [
+      "sports.ndtv.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "ndtv-ndtvprofit-latest",
+    "publisher": "NDTV",
+    "section": "business",
+    "url": "https://feeds.feedburner.com/ndtvprofit-latest",
+    "source_page": "https://feeds.feedburner.com/ndtvprofit-latest",
+    "independence_group": "ndtv",
+    "article_hosts": [
+      "www.ndtvprofit.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-culture",
+    "publisher": "France 24",
+    "section": "culture",
+    "url": "https://www.france24.com/en/culture/rss",
+    "source_page": "https://www.france24.com/en/culture/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-business",
+    "publisher": "France 24",
+    "section": "business",
+    "url": "https://www.france24.com/en/business-tech/rss",
+    "source_page": "https://www.france24.com/en/business/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-sport",
+    "publisher": "France 24",
+    "section": "sports",
+    "url": "https://www.france24.com/en/sport/rss",
+    "source_page": "https://www.france24.com/en/sport/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-africa",
+    "publisher": "France 24",
+    "section": "world",
+    "url": "https://www.france24.com/en/africa/rss",
+    "source_page": "https://www.france24.com/en/africa/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-asia-pacific",
+    "publisher": "France 24",
+    "section": "world",
+    "url": "https://www.france24.com/en/asia-pacific/rss",
+    "source_page": "https://www.france24.com/en/asia-pacific/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-americas",
+    "publisher": "France 24",
+    "section": "world",
+    "url": "https://www.france24.com/en/americas/rss",
+    "source_page": "https://www.france24.com/en/americas/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-europe",
+    "publisher": "France 24",
+    "section": "world",
+    "url": "https://www.france24.com/en/europe/rss",
+    "source_page": "https://www.france24.com/en/europe/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "france24-middle-east",
+    "publisher": "France 24",
+    "section": "world",
+    "url": "https://www.france24.com/en/middle-east/rss",
+    "source_page": "https://www.france24.com/en/middle-east/rss",
+    "independence_group": "france24",
+    "article_hosts": [
+      "www.france24.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "deadline-culture",
+    "publisher": "Deadline",
+    "section": "culture",
+    "url": "https://deadline.com/feed/",
+    "source_page": "https://deadline.com/feed/",
+    "independence_group": "penske-media",
+    "article_hosts": [
+      "deadline.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "thr-culture",
+    "publisher": "The Hollywood Reporter",
+    "section": "culture",
+    "url": "https://www.hollywoodreporter.com/feed/",
+    "source_page": "https://www.hollywoodreporter.com/feed/",
+    "independence_group": "penske-media",
+    "article_hosts": [
+      "www.hollywoodreporter.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "indiewire-culture",
+    "publisher": "IndieWire",
+    "section": "culture",
+    "url": "https://www.indiewire.com/feed/",
+    "source_page": "https://www.indiewire.com/feed/",
+    "independence_group": "penske-media",
+    "article_hosts": [
+      "www.indiewire.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "billboard-culture",
+    "publisher": "Billboard",
+    "section": "culture",
+    "url": "https://www.billboard.com/feed/",
+    "source_page": "https://www.billboard.com/feed/",
+    "independence_group": "penske-media",
+    "article_hosts": [
+      "www.billboard.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "pitchfork-culture",
+    "publisher": "Pitchfork",
+    "section": "culture",
+    "url": "https://pitchfork.com/feed/feed-news/rss",
+    "source_page": "https://pitchfork.com/feed/feed-news/rss",
+    "independence_group": "conde-nast",
+    "article_hosts": [
+      "pitchfork.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "rollingstone-culture",
+    "publisher": "Rolling Stone",
+    "section": "culture",
+    "url": "https://www.rollingstone.com/music/music-news/feed/",
+    "source_page": "https://www.rollingstone.com/music/music-news/feed/",
+    "independence_group": "penske-media",
+    "article_hosts": [
+      "www.rollingstone.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "engadget-tech",
+    "publisher": "Engadget",
+    "section": "tech",
+    "url": "https://www.engadget.com/rss.xml",
+    "source_page": "https://www.engadget.com/rss.xml",
+    "independence_group": "yahoo",
+    "article_hosts": [
+      "www.engadget.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "techradar-tech",
+    "publisher": "TechRadar",
+    "section": "tech",
+    "url": "https://www.techradar.com/feeds.xml",
+    "source_page": "https://www.techradar.com/rss",
+    "independence_group": "techradar",
+    "article_hosts": [
+      "www.techradar.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "yahoo-sports",
+    "publisher": "Yahoo Sports",
+    "section": "sports",
+    "url": "https://sports.yahoo.com/rss/",
+    "source_page": "https://sports.yahoo.com/rss/",
+    "independence_group": "yahoo",
+    "article_hosts": [
+      "sports.yahoo.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false
+  },
+  {
+    "id": "theathletic-sports",
+    "publisher": "The Athletic",
+    "section": "sports",
+    "url": "https://www.nytimes.com/athletic/rss/news/",
+    "source_page": "https://www.nytimes.com/athletic/rss/news/",
+    "independence_group": "nyt",
+    "article_hosts": [
+      "www.nytimes.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "japantimes-world",
+    "publisher": "The Japan Times",
+    "section": "world",
+    "url": "https://www.japantimes.co.jp/feed/",
+    "source_page": "https://www.japantimes.co.jp/feed/",
+    "independence_group": "japantimes",
+    "article_hosts": [
+      "www.japantimes.co.jp"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "bangkokpost-world",
+    "publisher": "Bangkok Post",
+    "section": "world",
+    "url": "https://www.bangkokpost.com/rss/data/topstories.xml",
+    "source_page": "https://www.bangkokpost.com/rss/data/topstories.xml",
+    "independence_group": "bangkokpost",
+    "article_hosts": [
+      "www.bangkokpost.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "straitstimes-world",
+    "publisher": "The Straits Times",
+    "section": "world",
+    "url": "https://www.straitstimes.com/news/world/rss.xml",
+    "source_page": "https://www.straitstimes.com/news/world/rss.xml",
+    "independence_group": "straitstimes",
+    "article_hosts": [
+      "www.straitstimes.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "moneycontrol-business",
+    "publisher": "Moneycontrol",
+    "section": "business",
+    "url": "https://www.moneycontrol.com/rss/latestnews.xml",
+    "source_page": "https://www.moneycontrol.com/rss/latestnews.xml",
+    "independence_group": "moneycontrol",
+    "article_hosts": [
+      "www.moneycontrol.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindustantimes-india",
+    "publisher": "Hindustan Times",
+    "section": "india",
+    "url": "https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml",
+    "source_page": "https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml",
+    "independence_group": "ht-media",
+    "article_hosts": [
+      "www.hindustantimes.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindustantimes-culture",
+    "publisher": "Hindustan Times",
+    "section": "culture",
+    "url": "https://www.hindustantimes.com/feeds/rss/entertainment/rssfeed.xml",
+    "source_page": "https://www.hindustantimes.com/feeds/rss/entertainment/rssfeed.xml",
+    "independence_group": "ht-media",
+    "article_hosts": [
+      "www.hindustantimes.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindustantimes-sports",
+    "publisher": "Hindustan Times",
+    "section": "sports",
+    "url": "https://www.hindustantimes.com/feeds/rss/sports/rssfeed.xml",
+    "source_page": "https://www.hindustantimes.com/feeds/rss/sports/rssfeed.xml",
+    "independence_group": "ht-media",
+    "article_hosts": [
+      "www.hindustantimes.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindustantimes-tech",
+    "publisher": "Hindustan Times",
+    "section": "tech",
+    "url": "https://www.hindustantimes.com/feeds/rss/technology/rssfeed.xml",
+    "source_page": "https://www.hindustantimes.com/feeds/rss/technology/rssfeed.xml",
+    "independence_group": "ht-media",
+    "article_hosts": [
+      "www.hindustantimes.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
+  },
+  {
+    "id": "hindustantimes-world",
+    "publisher": "Hindustan Times",
+    "section": "world",
+    "url": "https://www.hindustantimes.com/feeds/rss/world-news/rssfeed.xml",
+    "source_page": "https://www.hindustantimes.com/feeds/rss/world-news/rssfeed.xml",
+    "independence_group": "ht-media",
+    "article_hosts": [
+      "www.hindustantimes.com"
+    ],
+    "public_reuse": false,
+    "synthesis_allowed": false,
+    "poll_minutes": 30,
+    "body_retrieval_allowed": false,
+    "article_evidence_allowed": false,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": true
   }
 ]

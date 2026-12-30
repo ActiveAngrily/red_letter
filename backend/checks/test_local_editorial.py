@@ -94,6 +94,24 @@ class StagingTests(unittest.TestCase):
         self.assertTrue(result["paragraphs"][0]["text"].startswith("According to Post"))
         self.assertEqual(result["heroImageId"], "image")
 
+    def test_dispatch_brief_rephrases_long_copy_and_uses_two_remaining_sources(self):
+        passage = "The rail service will open to passengers across the entire city for the first time next week"
+        sources = [
+            dict(publisher="Post", snapshotId="post", blocks=[dict(id="a", text=passage)]),
+            dict(publisher="Daily", snapshotId="daily", blocks=[dict(id="b", text="The council confirmed the route will open next week.")]),
+            dict(publisher="Third", snapshotId="third", blocks=[dict(id="c", text="Rail news")]),
+        ]
+        blocks = [(s, s["blocks"][0]) for s in sources]
+        context = {"evidence": [[i, s["publisher"], b["text"]] for i, (s, b) in enumerate(blocks)], "photos": []}
+        picks = iter([{"text": passage}, {"text": "City trains begin service next week."},
+                      {"text": "The council confirmed next week's launch."},
+                      {"holdReason": "no detail"},
+                      {"headline": "New rail link opens", "summary": "Two accounts describe the launch.", "photo": None}])
+        result = desk.dispatch_brief(lambda *_: next(picks), context, sources, blocks)
+        self.assertEqual(len(result["paragraphs"]), 2)
+        self.assertEqual([p["blocks"] for p in result["paragraphs"]], [[0], [1]])
+        self.assertIn("City trains", result["paragraphs"][0]["text"])
+
     def test_validator_receives_only_the_selected_image_and_reporting_date(self):
         photo = dict(id="photo", assetId="asset", caption="Archive photograph of the station.",
                      eligible=True)

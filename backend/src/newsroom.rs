@@ -459,6 +459,23 @@ fn validate_decision(d: &Value, candidate: &Value, cutoff: DateTime<Utc>) -> Res
         "primaryReportId":primary.as_ref().map(|p|&p.0),"primaryClaimType":primary.as_ref().map(|p|&p.1)}),
     ))
 }
+fn balanced_editor_candidates(mut available: Vec<(bool, Value)>, counts: &HashMap<String, i64>, limit: usize) -> Vec<Value> {
+    let mut offered = counts.clone();
+    let mut selected = Vec::new();
+    while !available.is_empty() && selected.len() < limit {
+        let position = available.iter().enumerate().min_by_key(|(index,(multiple,candidate))| {
+            let section = candidate["section"].as_str().unwrap_or("");
+            (!*multiple, offered.get(section).copied().unwrap_or(0), *index)
+        }).unwrap().0;
+        let (_, candidate) = available.remove(position);
+        if let Some(section) = candidate["section"].as_str() {
+            *offered.entry(section.to_owned()).or_default() += 1;
+        }
+        selected.push(candidate);
+    }
+    selected
+}
+
 async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     let now = Utc::now();
     let edition_slot = if current || launch { slot(now) } else { next_slot(now) };
@@ -509,11 +526,17 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     .bind(&review_revision)
     .fetch_all(pool)
     .await?;
+    let counts: Vec<(String,i64)> = sqlx::query_as(
+        "SELECT s,count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
+         ON a.id=v.assignment_id AND a.current_version=v.version CROSS JOIN LATERAL unnest(v.sections) s
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') GROUP BY s"
+    ).bind(edition_slot).fetch_all(pool).await?;
+    let counts: HashMap<_, _> = counts.into_iter().collect();
     let sources = retrieval::evidence_sources()?;
     let raw = discovery::clusters_for_editor(pool, 500, &sources, &considered).await?;
     let limit = number("RED_LETTER_EDITOR_BATCH", 40, 1, 100)
         .min((remaining + urgent_remaining).saturating_mul(3).max(1));
-    let mut candidates = Vec::new();
+    let mut available = Vec::new();
     for c in raw {
         let cluster = c["id"].as_str().unwrap_or("");
         let snapshot = c["snapshotId"].as_str().unwrap_or("");
@@ -528,24 +551,20 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
             .filter(|r| r["eligibleForArticle"] == true)
             .cloned()
             .collect::<Vec<_>>();
-        if independent_count(&eligible) < 2 && !eligible.iter().any(|r| r["primarySource"] == true)
+        let multiple = independent_count(&eligible) >= 2;
+        if !multiple && !eligible.iter().any(|r| r["primarySource"] == true)
         {
             continue;
         }
-        candidates.push(c);
-        if candidates.len() == limit {
+        available.push((multiple,c));
+        if available.len() >= limit.saturating_mul(8) {
             break;
         }
     }
+    let candidates = balanced_editor_candidates(available,&counts,limit);
     if candidates.is_empty() {
         return Ok(json!({"state":"no_candidates","editionSlot":timestamp(edition_slot)}));
     }
-    let counts: Vec<(String,i64)> = sqlx::query_as(
-        "SELECT s,count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
-         ON a.id=v.assignment_id AND a.current_version=v.version CROSS JOIN LATERAL unnest(v.sections) s
-         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') GROUP BY s"
-    ).bind(edition_slot).fetch_all(pool).await?;
-    let counts: HashMap<_, _> = counts.into_iter().collect();
     let recent_coverage: Vec<String> = sqlx::query_scalar(
         "SELECT v.commission->>'headline' FROM newsroom_assignment_versions v
          JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
@@ -2401,9 +2420,14 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
             );
         }
     }
-    // Select a lead from each section where possible, then fill by priority.
+    // Lead with the highest-priority story, then represent the desks.
     let mut lead = Vec::new();
     let mut seen = HashSet::new();
+    if let Some(item) = ordered.first() {
+        let key = item.article["id"].as_str().unwrap_or("").to_owned();
+        seen.insert(key);
+        lead.push(item.article["id"].clone());
+    }
     for section in SECS {
         if let Some(item) = ordered.iter().find(|item| {
             item.article["sectionSlugs"]
@@ -2424,6 +2448,25 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
         if seen.insert(key) {
             lead.push(item.article["id"].clone());
         }
+    }
+    // Spread verified photographs through the first rows and later story groups.
+    // Keep the editorial lead even when its companion is the illustrated story.
+    if lead.len() > 1 {
+        let illustrated: HashSet<&str> = inventory.iter()
+            .filter(|item| !item.article["image"].is_null())
+            .filter_map(|item| item.article["id"].as_str())
+            .collect();
+        let first = lead.remove(0);
+        let (pictures, plain): (Vec<_>, Vec<_>) = lead.into_iter()
+            .partition(|article| article.as_str().is_some_and(|id| illustrated.contains(id)));
+        let mut reordered = plain;
+        let first_slot = if first.as_str().is_some_and(|id| illustrated.contains(id)) { 4 } else { 0 };
+        for (index, picture) in pictures.into_iter().enumerate() {
+            let position = (first_slot + index * 4).min(reordered.len());
+            reordered.insert(position, picture);
+        }
+        lead = vec![first];
+        lead.extend(reordered);
     }
     if !lead.is_empty() {
         result.insert(
@@ -2503,18 +2546,24 @@ async fn stage_at(pool: &PgPool, edition_slot: DateTime<Utc>, launch_cutoff: Opt
             .bind(edition_slot)
             .fetch_optional(pool)
             .await?;
+    let priority_layout = setting("RED_LETTER_LAYOUT_STRATEGY").as_deref() == Some("priority");
     if prior
         .as_ref()
-        .is_some_and(|(state, detail)| state == "staged" && detail["inventoryHash"] == fingerprint)
+        .is_some_and(|(state, detail)| state == "staged" && detail["inventoryHash"] == fingerprint
+            && (!priority_layout || detail["layoutSource"] == "priority"))
     {
         return Ok(json!({"state":"staged","editionSlot":timestamp(edition_slot),"replayed":true}));
     }
     let input = json!({"role":"edition","editionSlot":timestamp(edition_slot),"cutoff":timestamp(cutoff),
         "inventory":cards,"sections":SECTIONS});
-    let response = model_call(pool, "edition", None, &input).await?;
-    let (groups, source) = match check_layout(&response["groupsBySection"], &inventory) {
-        Ok(_) => (response["groupsBySection"].clone(), "model"),
-        Err(_) => (fallback_layout(&inventory), "fallback"),
+    let (groups, source) = if priority_layout {
+        (fallback_layout(&inventory), "priority")
+    } else {
+        match model_call(pool, "edition", None, &input).await {
+            Ok(response) if check_layout(&response["groupsBySection"], &inventory).is_ok() =>
+                (response["groupsBySection"].clone(), "model"),
+            _ => (fallback_layout(&inventory), "fallback"),
+        }
     };
     let references = check_layout(&groups, &inventory)?;
     let edition = json!({"id":edition_id,"scheduledAt":timestamp(edition_slot),"groupsBySection":groups});
@@ -2693,7 +2742,8 @@ async fn editor_loop(pool: PgPool) -> Result<()> {
         if let Err(e) = queue_revalidations(&pool).await {
             eprintln!("Revalidation scan failed: {e:#}");
         }
-        tokio::time::sleep(StdDuration::from_secs(60)).await;
+        tokio::time::sleep(StdDuration::from_secs(
+            number("RED_LETTER_EDITOR_INTERVAL_SECONDS", 60, 15, 900) as u64)).await;
     }
 }
 async fn writer_loop(pool: PgPool) -> Result<()> {
@@ -2788,6 +2838,21 @@ mod tests {
         json!({"id":id,"sourceId":source,"independenceGroup":group,"syndicationGroup":syndication})
     }
     #[test]
+    fn editor_batch_prioritizes_independent_underrepresented_desks() {
+        let candidates = vec![
+            (true,json!({"id":"world1","section":"world"})),
+            (true,json!({"id":"world2","section":"world"})),
+            (false,json!({"id":"primary","section":"culture"})),
+            (true,json!({"id":"culture1","section":"culture"})),
+            (true,json!({"id":"sports1","section":"sports"})),
+        ];
+        let counts = HashMap::from([("world".into(),10),("culture".into(),0),("sports".into(),1)]);
+        let selected = balanced_editor_candidates(candidates,&counts,3);
+        assert_eq!(selected.iter().map(|c| c["id"].as_str().unwrap()).collect::<Vec<_>>(),
+                   vec!["culture1","sports1","world1"]);
+    }
+
+    #[test]
     fn front_page_preserves_one_hundred_stories_in_order() {
         let ids: Vec<_> = (0..100).map(|n| json!(format!("story-{n}"))).collect();
         let groups = edition_groups("lead", &ids);
@@ -2799,6 +2864,28 @@ mod tests {
             articles.iter().cloned()
         }).collect();
         assert_eq!(restored, ids);
+    }
+
+    #[test]
+    fn priority_layout_keeps_the_lead_and_distributes_illustrated_stories() {
+        let now = Utc::now();
+        let items: Vec<_> = (0..100).map(|i| InventoryItem {
+            article: json!({"id":format!("story-{i}"),"sectionSlugs":[SECS[i%SECS.len()]],
+                "image":if i == 20 || i == 50 {json!({"url":"https://media.example.org/image.jpg"})} else {Value::Null}}),
+            entry: None,
+            assignment: None,
+            evidence_at: now,
+            priority: 100-i as i32,
+        }).collect();
+        let layout = fallback_layout(&items);
+        check_layout(&layout, &items).unwrap();
+        let front: Vec<_> = layout["frontpage"].as_array().unwrap().iter()
+            .flat_map(|g| g["articleIds"].as_array().unwrap().iter()).collect();
+        assert_eq!(front.len(), 100);
+        assert_eq!(*front[0], json!("story-0"));
+        assert_eq!(*front[1], json!("story-20"));
+        assert_eq!(*front[5], json!("story-50"));
+        assert_eq!(front.iter().filter_map(|id| id.as_str()).collect::<HashSet<_>>().len(), 100);
     }
 
     #[test]

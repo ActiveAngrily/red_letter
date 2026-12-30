@@ -47,12 +47,17 @@ fn embedding_input(headline: &str, summary: Option<&str>) -> String {
     }
 }
 fn metadata(report: &Report) -> Value {
-    json!({
+    let mut value = json!({
         "url": report.url, "sourceId": report.source_id, "publisher": report.publisher,
         "headline": report.headline, "summary": report.summary, "publishedAt": report.published_at.map(stamp),
         "section": report.section, "language": report.language, "feedUrl": report.feed_url,
         "originalUrl": report.original_url
-    })
+    });
+    if !report.related_links.is_empty() {
+        value["relatedLinks"] = json!(report.related_links.iter().map(|link|
+            json!({"publisher":link.publisher,"headline":link.headline,"url":link.url})).collect::<Vec<_>>());
+    }
+    value
 }
 fn report_record(report: &Report, seen: DateTime<Utc>) -> Value {
     let meta = metadata(report);
@@ -220,17 +225,33 @@ async fn save_reports(
 }
 async fn link_google_sightings(db: &mut PgConnection) -> Result<()> {
     sqlx::query(
-        "WITH matches AS (
-          SELECT DISTINCT ON (g.source_id,d.id) g.source_id,d.id,a.first_seen_at,a.last_seen_at,
-                 g.source_published_at,a.feed_url,a.original_url
-          FROM feed_reports g JOIN feed_sightings a ON a.report_id=g.id AND a.source_id=g.source_id
-          JOIN feed_reports d ON lower(d.publisher)=lower(g.publisher) AND lower(d.headline)=lower(g.headline)
-          WHERE g.source_id LIKE 'google-news-%' AND d.source_id NOT LIKE 'google-news-%'
-            AND d.source_id NOT LIKE 'bing-news-%' AND d.source_id<>'yahoo-news'
-            AND g.id<>d.id AND g.discovered_at > now()-interval '7 days'
-            AND abs(extract(epoch from coalesce(g.source_published_at,g.discovered_at)
-                 - coalesce(d.source_published_at,d.discovered_at))) < 172800
-          ORDER BY g.source_id,d.id,a.last_seen_at DESC)
+        "WITH latest AS MATERIALIZED (
+            SELECT DISTINCT ON (report_id,source_id) report_id,source_id,metadata,observed_at
+            FROM feed_report_revisions
+            WHERE source_id LIKE 'google-news-%' AND observed_at>now()-interval '3 days'
+              AND metadata ? 'relatedLinks'
+            ORDER BY report_id,source_id,observed_at DESC,metadata_hash
+         ), hints AS (
+            SELECT g.source_id,g.publisher,g.headline,a.original_url,a.first_seen_at,a.last_seen_at,
+                   g.source_published_at,a.feed_url
+            FROM feed_reports g JOIN feed_sightings a ON a.report_id=g.id AND a.source_id=g.source_id
+            WHERE g.source_id LIKE 'google-news-%' AND g.discovered_at>now()-interval '7 days'
+            UNION ALL
+            SELECT v.source_id,l->>'publisher',l->>'headline',l->>'url',v.observed_at,v.observed_at,
+                   NULL::timestamptz,v.metadata->>'feedUrl'
+            FROM latest v CROSS JOIN LATERAL jsonb_array_elements(COALESCE(v.metadata->'relatedLinks','[]'::jsonb)) l
+         ), matches AS (
+            SELECT DISTINCT ON (h.source_id,d.id) h.source_id,d.id,h.first_seen_at,h.last_seen_at,
+                   h.source_published_at,h.feed_url,h.original_url
+            FROM hints h JOIN feed_reports d
+              ON regexp_replace(lower(d.publisher),'^the +','')=regexp_replace(lower(h.publisher),'^the +','')
+             AND lower(d.headline)=lower(h.headline)
+            WHERE d.source_id NOT LIKE 'google-news-%' AND d.source_id NOT LIKE 'bing-news-%'
+              AND d.source_id<>'yahoo-news' AND h.original_url IS NOT NULL
+              AND abs(extract(epoch from coalesce(h.source_published_at,h.last_seen_at)
+                   - coalesce(d.source_published_at,d.discovered_at))) < 172800
+            ORDER BY h.source_id,d.id,h.last_seen_at DESC
+         )
          INSERT INTO feed_sightings(source_id,report_id,first_seen_at,last_seen_at,source_published_at,feed_url,original_url)
          SELECT source_id,id,first_seen_at,last_seen_at,source_published_at,feed_url,original_url FROM matches
          ON CONFLICT (source_id,report_id) DO UPDATE SET last_seen_at=GREATEST(feed_sightings.last_seen_at,EXCLUDED.last_seen_at)"
@@ -339,6 +360,7 @@ pub async fn poll(pool: &PgPool, force: bool) -> Result<Value> {
             "nextPollAt":stamp(next),"errorCode":outcome.error_code}),
         );
     }
+    sqlx::query("SET LOCAL statement_timeout = '30s'").execute(&mut *tx).await?;
     link_google_sightings(&mut tx).await?;
     tx.commit().await?;
     Ok(json!({"state":"complete","feeds":outcomes}))
@@ -376,6 +398,7 @@ async fn backfill_metadata(
             embedding_allowed: policy.is_some_and(|p| p.embedding_allowed),
             independence_group: policy.and_then(|p| p.independence_group.clone()),
             syndication_group: policy.and_then(|p| p.syndication_group.clone()),
+            related_links: Vec::new(),
         };
         let seen: DateTime<Utc> = row.try_get("discovered_at")?;
         let mut record = report_record(&report, seen);
@@ -925,7 +948,13 @@ fn same_event(a: &Story, b: &Story, similarity: f64, threshold: f64) -> bool {
     }
     // Metadata must share concrete context as well as semantic similarity.
     let overlap = left.intersection(&right).count();
-    overlap >= 2 || (similarity >= 0.95 && overlap >= 1 && (!l1.is_empty() && !l1.is_disjoint(&l2)))
+    let shared_summary = match (&a.summary, &b.summary) {
+        (Some(left), Some(right)) => tokens(left).intersection(&tokens(right)).count(),
+        _ => 0,
+    };
+    overlap >= 2
+        || (overlap >= 1 && similarity >= threshold.max(0.76) && shared_summary >= 3)
+        || (similarity >= 0.95 && overlap >= 1 && (!l1.is_empty() && !l1.is_disjoint(&l2)))
 }
 
 fn syndicated(a: &Story, b: &Story) -> bool {
@@ -1112,44 +1141,72 @@ async fn cluster_incoming(db: &mut PgConnection, model: &str) -> Result<(usize, 
     Ok((count, touched))
 }
 
-// Reconcile recent, unassigned singleton events after an embedding or threshold
-// change. Never move a commissioned report or use a newly joined report as an anchor.
+// Reconcile clusters with one usable publisher report, even if several
+// aggregator hints are already attached. Commissioned clusters stay frozen.
 async fn reconcile_singles(db: &mut PgConnection, model: &str, threshold: f64, touched: &mut HashSet<String>) -> Result<()> {
+    let sources = crate::retrieval::evidence_sources()?;
     let rows = sqlx::query(
-        "SELECT f.*, c.id AS cluster_id FROM discovery_clusters c
-         JOIN discovery_cluster_snapshots s ON s.id=c.current_snapshot_id
-         JOIN feed_reports f ON f.id=c.anchor_report_id
-         JOIN discovery_cluster_reports r ON r.cluster_id=c.id AND r.report_id=f.id
-         WHERE c.last_activity_at > now()-interval '7 days' AND f.embedding_allowed
-           AND NOT EXISTS (SELECT 1 FROM discovery_cluster_reports x WHERE x.cluster_id=c.id AND x.report_id<>f.id)
+        "WITH eligible AS MATERIALIZED (
+            SELECT r.cluster_id,r.report_id FROM discovery_cluster_reports r
+            JOIN feed_reports f ON f.id=r.report_id
+            WHERE f.embedding_allowed AND f.source_id=ANY($1::text[])
+         )
+         SELECT f.*,c.id AS cluster_id FROM discovery_clusters c
+         JOIN eligible r ON r.cluster_id=c.id JOIN feed_reports f ON f.id=r.report_id
+         WHERE c.current_snapshot_id IS NOT NULL AND c.last_activity_at>now()-interval '7 days'
+           AND NOT EXISTS (SELECT 1 FROM eligible x WHERE x.cluster_id=c.id AND x.report_id<>f.id)
            AND NOT EXISTS (SELECT 1 FROM newsroom_assignments a WHERE a.cluster_id=c.id)
-         ORDER BY c.last_activity_at DESC LIMIT 2500"
-    ).fetch_all(&mut *db).await?;
+         ORDER BY c.last_activity_at DESC,c.id LIMIT 2200"
+    ).bind(sources).fetch_all(&mut *db).await?;
     let mut stories = HashMap::new();
     for row in rows {
         let story = Story::from_row(&row)?;
         stories.insert(story.id.clone(), (row.try_get::<String,_>("cluster_id")?, story));
     }
     let ids: Vec<_> = stories.keys().cloned().collect();
-    let pairs: Vec<(String,String,f64)> = sqlx::query_as(
+    let pairs: Vec<(String,String,f64,bool)> = sqlx::query_as(
         "WITH recent AS MATERIALIZED (
-            SELECT f.id, f.publisher, e.embedding, coalesce(f.source_published_at,f.discovered_at) AS stamp
+            SELECT f.id,f.publisher,f.headline,e.embedding,coalesce(f.source_published_at,f.discovered_at) AS stamp
             FROM feed_reports f JOIN report_embeddings e ON e.input_hash=f.embedding_input_hash AND e.model=$1
-            WHERE f.id=ANY($2::text[]))
-         SELECT a.id,b.id,1-(a.embedding <=> b.embedding) AS similarity FROM recent a JOIN recent b
-         ON a.id<b.id AND a.publisher<>b.publisher AND vector_dims(a.embedding)=vector_dims(b.embedding)
-         AND abs(extract(epoch from a.stamp-b.stamp))<86400
-         WHERE 1-(a.embedding <=> b.embedding)>=$3 ORDER BY similarity DESC,a.id,b.id"
+            WHERE f.id=ANY($2::text[])
+         ), latest AS MATERIALIZED (
+            SELECT DISTINCT ON (report_id,source_id) report_id,source_id,metadata,observed_at
+            FROM feed_report_revisions
+            WHERE source_id LIKE 'google-news-%' AND observed_at>now()-interval '3 days'
+              AND metadata ? 'relatedLinks'
+            ORDER BY report_id,source_id,observed_at DESC,metadata_hash
+         ), linked AS MATERIALIZED (
+            SELECT DISTINCT v.report_id AS group_id,r.id
+            FROM latest v CROSS JOIN LATERAL jsonb_array_elements(COALESCE(v.metadata->'relatedLinks','[]'::jsonb)) l
+            JOIN recent r ON regexp_replace(lower(r.publisher),'^the +','')=regexp_replace(lower(l->>'publisher'),'^the +','')
+                         AND lower(r.headline)=lower(l->>'headline')
+            WHERE abs(extract(epoch from v.observed_at-r.stamp))<172800
+         ), hinted AS MATERIALIZED (
+            SELECT DISTINCT a.id AS left_id,b.id AS right_id FROM linked a JOIN linked b
+              ON a.group_id=b.group_id AND a.id<b.id
+         )
+         SELECT a.id,b.id,1-(a.embedding <=> b.embedding) AS similarity,(h.left_id IS NOT NULL) AS hinted
+         FROM recent a JOIN recent b
+          ON a.id<b.id AND lower(a.publisher)<>lower(b.publisher)
+         AND vector_dims(a.embedding)=vector_dims(b.embedding)
+         AND abs(extract(epoch from a.stamp-b.stamp))<129600
+         LEFT JOIN hinted h ON h.left_id=a.id AND h.right_id=b.id
+         WHERE 1-(a.embedding <=> b.embedding)>=CASE WHEN h.left_id IS NOT NULL THEN LEAST($3,0.68) ELSE $3 END
+         ORDER BY similarity DESC,a.id,b.id"
     ).bind(model).bind(ids).bind(threshold).fetch_all(&mut *db).await?;
     let mut used = HashSet::new();
-    for (left,right,similarity) in pairs {
+    for (left,right,similarity,hinted) in pairs {
         if used.contains(&left) || used.contains(&right) { continue; }
         let (target,a) = &stories[&left];
         let (old,b) = &stories[&right];
-        let needed = if a.section == b.section {threshold} else {threshold+0.04};
+        let base = if hinted {threshold.min(0.68)} else {threshold};
+        let needed = if a.section == b.section || hinted {base} else {base+0.02};
         if !same_event(a,b,similarity,needed) || syndicated(a,b) || independence(&[a.clone(),b.clone()]).1 < 2 { continue; }
-        sqlx::query("UPDATE discovery_cluster_reports SET cluster_id=$1 WHERE report_id=$2 AND cluster_id=$3")
-            .bind(target).bind(&right).bind(old).execute(&mut *db).await?;
+        sqlx::query("UPDATE discovery_cluster_reports SET cluster_id=$1 WHERE cluster_id=$2")
+            .bind(target).bind(old).execute(&mut *db).await?;
+        // Anchor the combined cluster to its original publisher account.
+        sqlx::query("UPDATE discovery_clusters SET anchor_report_id=$2 WHERE id=$1")
+            .bind(target).bind(&left).execute(&mut *db).await?;
         touched.extend([target.clone(),old.clone()]);
         used.extend([left,right]);
     }
@@ -1241,6 +1298,9 @@ pub async fn cluster(pool: &PgPool) -> Result<Value> {
     if !locked {
         return Ok(json!({"state":"cluster_running"}));
     }
+    // A bounded background reconciliation compares recent publisher vectors.
+    // Its timeout must not change the short timeout on reader API connections.
+    sqlx::query("SET LOCAL statement_timeout = '45s'").execute(&mut *lock).await?;
     // Commit policy changes and legacy backfill before calling the embedding service.
     let mut prep = pool.begin().await?;
     sync_policies(&mut prep, &policies).await?;

@@ -80,6 +80,10 @@ def edit(call, data):
             wires.add(wire)
             independent.append(report)
         if len(independent) >= 2:
+            specific_desks = {r.get("section") for r in independent
+                              if r.get("section") in data.get("sections", []) and r.get("section") != "world"}
+            if candidate["section"] == "world" and len(specific_desks) == 1:
+                candidate = dict(candidate, section=specific_desks.pop())
             reports.append((candidate, independent[:3]))
         else:
             primary = next((r for r in eligible if r["primarySource"]), None)
@@ -139,9 +143,14 @@ def edit(call, data):
             continue
         cluster, bundle = item(reports, index)
         report = bundle[0]
+        reason = angle
         if angle.strip().casefold() in {"angle", "brief reporting angle", "reporting angle"}:
             angle = report["headline"]
         multiple = len(bundle) > 1
+        if multiple:
+            # Keep the reporting focus tied to the selected source card even
+            # when the model's free-form angle belongs to another card.
+            angle = report["headline"]
         if cluster["id"] in seen:
             continue
         if not multiple and scope not in ("announcement", "decision", "result"):
@@ -152,7 +161,7 @@ def edit(call, data):
                               selectedReportIds=[r["id"] for r in bundle], alternateReportIds=[],
                               primaryReportId=None if multiple else report["id"], primaryClaimType=None if multiple else scope, kind="news",
                               sections=[cluster["section"]], priority=max(1, (100 if multiple else 80)-len(seen)),
-                              reason=angle, expectedEvidence="Independent reporting on the same event" if multiple else "Direct published " + scope + " by " + report["publisher"]))
+                              reason=reason, expectedEvidence="Independent reporting on the same event" if multiple else "Direct published " + scope + " by " + report["publisher"]))
         if len(decisions) >= data["remaining"]:
             break
     rejected = output.get("defer", [])
@@ -160,7 +169,8 @@ def edit(call, data):
         raise ValueError("Editor deferrals must be a list")
     reviewed = {reports[i][0]["id"] for i in rejected if type(i) is int and 0 <= i < len(reports)}
     if not decisions and not reviewed:
-        raise ValueError("Editor returned no valid decisions")
+        # An empty or unusable selection must not block the next candidate batch.
+        return {"decisions": deferred(data["candidates"], [])}
     # Missing cards are not decisions. They can be considered on the next tick.
     # Candidates excluded before the call can be deferred immediately.
     qualified = {candidate["id"] for candidate, _ in reports}
@@ -209,33 +219,42 @@ def copied_paragraphs(paragraphs, evidence):
 
 def dispatch_brief(call, context, sources, blocks):
     paragraphs = []
+    rejected_publishers = []
     for source in sources:
         evidence = [[i, b["text"]] for i, (s, b) in enumerate(blocks)
                     if s["snapshotId"] == source["snapshotId"]]
         material = {"publisher": source["publisher"], "evidence": evidence}
         task = (
-            'Paraphrase the supplied publisher dispatch in ONE factual sentence of at most 20 words. '
+            'Paraphrase the supplied publisher dispatch in one or two short factual sentences. '
             'Return {"text":"..."} or {"holdReason":"insufficient evidence"}. '
             'Use only these numbered blocks. Keep qualifications such as suspected, alleged or '
             'proposed. If a headline states a stronger claim than the description, use the '
             'description’s qualified facts. Do not add places, causes, dates, numbers or context. '
-            'Do not repeat the publisher’s phrasing. Do not name other publishers.'
+            'Do not repeat the publisher’s phrasing. Do not name other publishers. Use at most 28 words.'
         )
-        account = call(task, material)
-        if account.get("holdReason"):
-            return account
-        paragraph = primary_attribution(clean_prose(account["text"]), source["publisher"])
-        originals = [[i, source["publisher"], text] for i, text in evidence]
-        if len(paragraph.split()) > 24 or copied_paragraphs([{"text": paragraph}], originals):
-            account = call(task + ' Shorten and rephrase the sentence without adding any detail.',
-                           dict(material, rejected=paragraph))
+        paragraph = None
+        for instruction in (
+                task,
+                task + ' Express only the main fact in twelve words or fewer using a different sentence structure.',
+                'State the main fact in one grammatically complete sentence of six to twelve words. '
+                'Use only this publisher’s evidence and your own words. Preserve uncertainty. Return {"text":"..."}.'):
+            account = call(instruction, material)
             if account.get("holdReason"):
-                return account
-            paragraph = primary_attribution(clean_prose(account["text"]), source["publisher"])
-            if len(paragraph.split()) > 24 or copied_paragraphs([{"text": paragraph}], originals):
-                return {"holdReason": "Could not paraphrase the publisher dispatch within its scope."}
+                break
+            if not isinstance(account.get("text"), str) or not account["text"].strip():
+                continue
+            candidate = primary_attribution(clean_prose(account["text"]), source["publisher"])
+            if len(candidate.split()) <= 36 and not copied_paragraphs([{"text": candidate}], context["evidence"]):
+                paragraph = candidate
+                break
+        if paragraph is None:
+            rejected_publishers.append(source["publisher"])
+            continue
         # Each publisher feed snapshot contains its exact headline and summary.
         paragraphs.append({"text": paragraph, "blocks": [i for i, _ in evidence]})
+    if len(paragraphs) < 2:
+        return {"holdReason": "Could not paraphrase two publisher dispatches within their evidence scope. "
+                + ", ".join(rejected_publishers)}
     framing = call(
         'The attributed sentences are independent accounts. If they do not describe the same '
         'specific event, return {"holdReason":"accounts concern different events"}. Otherwise return '
@@ -425,7 +444,7 @@ def reporting(call, data):
                 replaced.add(index)
         if replaced != set(copied) or copied_paragraphs(draft["paragraphs"], context["evidence"]):
             raise ValueError("Writer could not paraphrase the evidence")
-    if brief and any(len(p["text"].split()) > 24 for p in draft["paragraphs"]):
+    if brief and any(len(p["text"].split()) > (36 if dispatch_only else 24) for p in draft["paragraphs"]):
         raise ValueError("Rewritten brief exceeds its evidence scope")
     paragraphs = []
     for para in draft["paragraphs"]:
