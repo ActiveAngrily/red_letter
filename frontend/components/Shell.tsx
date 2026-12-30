@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Navigation from './Navigation';
 import Icon from './Icons';
 
@@ -14,11 +14,39 @@ export default function Shell({
   sample: boolean;
 }) {
   const menu = useRef<HTMLDialogElement>(null);
-  const { pathname } = useRouter();
+  const { pathname, events } = useRouter();
+  const [navigating, setNavigating] = useState(false);
+  useEffect(() => {
+    let delay: number | undefined;
+    let destination = '';
+    function start(url: string) {
+      destination = url;
+      window.clearTimeout(delay);
+      delay = window.setTimeout(() => setNavigating(true), 160);
+    }
+    function finish(url: string) {
+      if (url !== destination) return;
+      window.clearTimeout(delay);
+      setNavigating(false);
+    }
+    function fail(_error: unknown, url: string) {
+      finish(url);
+    }
+    events.on('routeChangeStart', start);
+    events.on('routeChangeComplete', finish);
+    events.on('routeChangeError', fail);
+    return () => {
+      window.clearTimeout(delay);
+      events.off('routeChangeStart', start);
+      events.off('routeChangeComplete', finish);
+      events.off('routeChangeError', fail);
+    };
+  }, [events]);
   const date = scheduledAt ? new Date(scheduledAt) : null;
   const compact = pathname.startsWith('/article/') || pathname.startsWith('/live/');
   return (
     <>
+      <div className={'navigation-progress' + (navigating ? ' active' : '')} aria-hidden="true" />
       <a className="skip-link" href="#main-content">
         Skip to content
       </a>

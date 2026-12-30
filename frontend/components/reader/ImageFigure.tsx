@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { safeMediaPath } from '@/lib/media';
 import type { Image } from '@/lib/types';
+import { ImageCredit } from './ImageCredit';
 
 export function ImageFigure({ image, priority = false }: { image?: Image | null; priority?: boolean }) {
   const [failed, setFailed] = useState('');
@@ -15,9 +16,9 @@ export function ImageFigure({ image, priority = false }: { image?: Image | null;
         fetchPriority={priority ? 'high' : 'auto'}
         onError={() => setFailed(url)}
       />
-      {(image.caption || image.credit) && (
+      {(image.caption || image.alt || image.credit) && (
         <figcaption>
-          {image.caption} {image.credit && <span>{image.credit}</span>}
+          {image.caption || image.alt} {image.credit && <span><ImageCredit credit={image.credit} /></span>}
         </figcaption>
       )}
     </figure>

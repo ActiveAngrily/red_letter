@@ -3,7 +3,7 @@ import type { GetServerSideProps } from 'next';
 import type { CatchUpResult, Edition, ReadResult } from '@/lib/types';
 import { getEdition, getCatchUp } from '@/lib/api';
 import CatchUp from '@/components/CatchUp';
-import { Story, StoryList, uniqueStories } from '@/components/Story';
+import FrontPage from '@/components/FrontPage';
 
 export const getServerSideProps: GetServerSideProps = async ({ res }) => {
   const [edition, briefing] = await Promise.all([getEdition(), getCatchUp()]);
@@ -34,29 +34,18 @@ export default function Home({
       </main>
     );
   const groups = edition.data.groupsBySection.frontpage;
-  const [lead] = uniqueStories(groups);
+  const hasStories = groups.some((group) => group.articles.length);
   const initial = briefing.status === 'ok' ? briefing.data : null;
-  const rest = groups.map((group, i) => ({
-    ...group,
-    heading: i ? group.heading : null,
-    articles: group.articles.filter((item) => item.id !== lead?.id),
-  }));
   return (
-    <main id="main-content">
+    <main id="main-content" className="front-main">
       <Head>
         <title>Red Letter | Front page</title>
       </Head>
       {edition.data.isDelayed && (
         <p className="status">Edition delayed. You’re reading the last complete edition.</p>
       )}
-      {lead ? (
-        <>
-          <div className="top-stories">
-            <Story article={lead} lead />
-            <CatchUp key={edition.data.id} initial={initial} />
-          </div>
-          <StoryList groups={rest} />
-        </>
+      {hasStories ? (
+        <FrontPage key={edition.data.id} groups={groups} briefing={initial} />
       ) : (
         <>
           <h1>Front page</h1>

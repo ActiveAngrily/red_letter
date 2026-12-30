@@ -4,6 +4,7 @@ import { safeMediaPath } from '@/lib/media';
 import type { ArticleCard, Group } from '@/lib/types';
 import { sectionName } from './Navigation';
 import { Save } from './Save';
+import { ImageCredit } from './reader/ImageCredit';
 
 export function uniqueStories(groups: Group[]) {
   const seen = new Set<string>();
@@ -20,34 +21,48 @@ export function Story({
   article,
   lead = false,
   section,
+  layout,
 }: {
   article: ArticleCard;
   lead?: boolean;
   section?: string;
+  layout?: 'feature' | 'rail' | 'front' | 'front-feature';
 }) {
   const [failed, setFailed] = useState('');
-  const Heading = lead && !section ? 'h1' : 'h2';
+  const Heading = lead && !section ? 'h1' : layout && layout !== 'feature' ? 'h3' : 'h2';
   const src = safeMediaPath(article.image?.url);
-  const visible = src && failed !== src;
+  const visible = layout !== 'rail' && src && failed !== src;
   const href = '/article/' + encodeURIComponent(article.id);
   const slug = article.sectionSlugs?.[0] || section;
   const label = article.kind === 'opinion' ? 'Opinion' : sectionName(slug || 'news');
   const time = new Date(article.publishedAt);
+  const photo = visible && (
+    <Link href={href} className="photo" tabIndex={-1} aria-hidden="true">
+      <img
+        src={src}
+        alt={article.image?.alt || ''}
+        width="764"
+        height="508"
+        fetchPriority={lead ? 'high' : 'auto'}
+        loading={lead ? 'eager' : 'lazy'}
+        onError={() => setFailed(src)}
+      />
+    </Link>
+  );
   return (
-    <article className={(lead ? 'lead' : 'story-card') + (visible ? ' illustrated' : ' text-only')}>
-      {visible && (
-        <Link href={href} className="photo" tabIndex={-1} aria-hidden="true">
-          <img
-            src={src}
-            alt={article.image?.alt || ''}
-            width="764"
-            height="508"
-            fetchPriority={lead ? 'high' : 'auto'}
-            loading={lead ? 'eager' : 'lazy'}
-            onError={() => setFailed(src)}
-          />
-        </Link>
-      )}
+    <article className={(lead ? 'lead' : 'story-card') + (visible ? ' illustrated' : ' text-only') + (layout ? ' story-' + layout : '')}>
+      {visible && (layout === 'feature' || layout === 'front-feature' ? (
+        <figure className="story-figure">
+          {photo}
+          {(article.image?.caption || article.image?.alt || article.image?.credit) && (
+            <figcaption>
+              {article.image.caption || article.image.alt}
+              {(article.image.caption || article.image.alt) && article.image.credit && ' · '}
+              {article.image.credit && <ImageCredit credit={article.image.credit} />}
+            </figcaption>
+          )}
+        </figure>
+      ) : photo)}
       <div className="story-copy">
         <div className="row">
           <span className="kicker">
@@ -73,6 +88,9 @@ export function Story({
           })}{' '}
           UTC
         </time>
+        {visible && layout !== 'feature' && layout !== 'front-feature' && article.image?.credit && (
+          <div className="card-credit"><ImageCredit credit={article.image.credit} /></div>
+        )}
       </div>
     </article>
   );
