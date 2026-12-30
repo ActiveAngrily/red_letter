@@ -35,12 +35,21 @@ export default function Home({
     );
   const groups = edition.data.groupsBySection.frontpage;
   const hasStories = groups.some((group) => group.articles.length);
+  const storyCount = new Set(groups.flatMap((group) => group.articles.map((article) => article.id))).size;
   const initial = briefing.status === 'ok' ? briefing.data : null;
   return (
     <main id="main-content" className="front-main">
       <Head>
         <title>Red Letter | Front page</title>
       </Head>
+      {edition.data.isPreview && (
+        <p className="edition-preview">
+          Next edition preview · {storyCount} reviewed stories · Scheduled for{' '}
+          {new Date(edition.data.scheduledAt).toLocaleString('en-GB', {
+            day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'UTC',
+          })} UTC
+        </p>
+      )}
       {edition.data.isDelayed && (
         <p className="status">Edition delayed. You’re reading the last complete edition.</p>
       )}

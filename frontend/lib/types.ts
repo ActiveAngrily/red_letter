@@ -17,6 +17,7 @@ export interface Image {
 export interface ArticleCard {
   sectionSlugs?: Section[];
   id: string;
+  isPreview?: boolean;
   headline: string;
   kind: 'news' | 'opinion';
   publishedAt: string;
@@ -56,6 +57,7 @@ export interface Edition {
   scheduledAt: string;
   publishedAt: string;
   isDelayed: boolean;
+  isPreview?: boolean;
   groupsBySection: Record<'frontpage' | Section, Group[]>;
 }
 export interface EditionSection {
@@ -63,6 +65,7 @@ export interface EditionSection {
   scheduledAt: string;
   publishedAt: string;
   isDelayed: boolean;
+  isPreview?: boolean;
   section: Section;
   groups: Group[];
 }

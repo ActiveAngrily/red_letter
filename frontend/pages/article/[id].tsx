@@ -44,6 +44,7 @@ export default function ArticlePage({ result }: { result: ReadResult<Article> })
         <meta property="og:type" content="article" />
         <meta property="og:title" content={article.headline} />
       </Head>
+      {article.isPreview && <p className="edition-preview">Reviewed article · Next edition preview</p>}
       <article className="article">
         <header>
           <div className="kicker">
@@ -60,6 +61,7 @@ export default function ArticlePage({ result }: { result: ReadResult<Article> })
             <div>
               <strong>{article.publicationByline}</strong>
               <br />
+              {article.isPreview && 'Draft prepared '}
               <DateLabel value={article.publishedAt} />
               {article.updatedAt !== article.publishedAt && (
                 <div>

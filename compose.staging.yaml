@@ -30,6 +30,7 @@ services:
       RED_LETTER_WRITER_CONCURRENCY: 1
       RED_LETTER_MODEL_SOURCE_CHARS: 45000
       RED_LETTER_AUTO_LIVE: "false"
+      RED_LETTER_PREVIEW_ENABLED: "true"
     volumes:
       - database:/var/lib/postgresql/data
       - media:/var/lib/red-letter/media

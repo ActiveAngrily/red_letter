@@ -36,8 +36,14 @@ for command in scheduler newsroom-worker; do
   gosu nobody env DATABASE_URL="$publisher" red-letter "$command" &
   children+=($!)
 done
+web_reader=http://127.0.0.1:8080
+if [[ ${RED_LETTER_PREVIEW_ENABLED:-false} == true ]]; then
+  gosu nobody env DATABASE_URL="$publisher" red-letter preview-reader &
+  children+=($!)
+  web_reader=http://127.0.0.1:8082
+fi
 cd /web
-env -i PATH="$PATH" NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 READER_API_URL=http://127.0.0.1:8080 \
+env -i PATH="$PATH" NODE_ENV=production PORT=3000 HOSTNAME=0.0.0.0 READER_API_URL="$web_reader" \
   READER_MEDIA_ORIGIN="$RED_LETTER_MEDIA_BASE_URL" gosu nobody node server.js &
 children+=($!)
 wait -n

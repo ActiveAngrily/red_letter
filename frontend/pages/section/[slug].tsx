@@ -46,8 +46,9 @@ export default function SectionPage({
       </Head>
       <header className="section-heading">
         <h1>{sections[slug]}</h1>
-        <DateLabel value={edition.publishedAt} />
+        <DateLabel value={edition.isPreview ? edition.scheduledAt : edition.publishedAt} />
       </header>
+      {edition.isPreview && <p className="edition-preview">Next edition preview · Reviewed stories</p>}
       {edition.isDelayed && (
         <p className="status">Edition delayed. You’re reading the last complete edition.</p>
       )}

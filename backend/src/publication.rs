@@ -1147,6 +1147,95 @@ fn valid_launch_cutoff(scheduled: DateTime<Utc>, cutoff: DateTime<Utc>, now: Dat
     cutoff <= now && slot(cutoff) == scheduled
 }
 
+pub(crate) enum PreviewSelection<'a> {
+    Edition,
+    Article(&'a str),
+    Image(&'a str),
+}
+
+pub(crate) struct StagedPreview {
+    pub edition: Value,
+    pub entries: Vec<PreviewEntry>,
+}
+
+pub(crate) struct PreviewEntry {
+    pub article: Value,
+    pub snapshots: Vec<String>,
+}
+
+/// Read the latest reviewed bundle for the local preview reader. Use the same
+/// assignment, evidence and image checks as publication, without writing any
+/// articles, changing the editorial cutoff or activating the edition.
+pub(crate) async fn read_staged_preview(
+    pool: &PgPool,
+    selection: PreviewSelection<'_>,
+) -> ApiResult<Option<StagedPreview>> {
+    let mut db = locked(pool).await?;
+    let now = Utc::now();
+    let staged: Option<(Value, Value)> = sqlx::query_as(
+        "SELECT content,bundle FROM staged_editions s
+         WHERE s.scheduled_at >= $1 AND s.bundle IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM editions e WHERE e.scheduled_at >= s.scheduled_at)
+         ORDER BY s.scheduled_at LIMIT 1",
+    )
+    .bind(slot(now))
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((edition, bundle)) = staged else {
+        return Ok(None);
+    };
+    let contract = Contract::new(true).map_err(|_| {
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Publisher contract is unavailable.",
+        )
+    })?;
+    let references: HashSet<_> = edition["groupsBySection"]
+        .as_object()
+        .ok_or_else(Problem::invalid)?
+        .values()
+        .flat_map(|groups| groups.as_array().into_iter().flatten())
+        .flat_map(|group| ids(&group["articleIds"]))
+        .collect();
+    let entries = list(&bundle)?;
+    let cutoff = if is_launch_bundle(&bundle) {
+        utc(&entries.last().ok_or_else(Problem::invalid)?["launchCutoff"])?
+    } else {
+        utc(&edition["scheduledAt"])?
+    };
+    let mut approved = Vec::new();
+    for value in entries {
+        let Some(id) = value["article"]["id"].as_str() else { continue };
+        if !references.contains(id) {
+            continue;
+        }
+        let requested = match selection {
+            PreviewSelection::Edition => true,
+            PreviewSelection::Article(article) => id == article,
+            PreviewSelection::Image(candidate) => ids(&value["imageCandidateIds"]).iter().any(|id| id == candidate),
+        };
+        if !requested {
+            continue;
+        }
+        let entry = bundle_entry(&contract, value)?;
+        if entry.evidence.at > cutoff {
+            continue;
+        }
+        match prepare_entry(&mut db, &entry, now, AssignmentUse::Edition).await {
+            Ok(_) => {
+                let mut article = entry.article;
+                article["isPreview"] = json!(true);
+                approved.push(PreviewEntry { article, snapshots: entry.evidence.snapshots });
+            }
+            Err(error) if error.0 == StatusCode::CONFLICT => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    db.rollback().await?;
+    Ok(Some(StagedPreview { edition, entries: approved }))
+}
+
 /// Stage a complete edition and its private article revisions. Activation is
 /// performed by the scheduler under the same publisher lock as manual writes.
 pub(crate) async fn stage_bundle(

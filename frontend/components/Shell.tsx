@@ -8,10 +8,12 @@ export default function Shell({
   children,
   scheduledAt,
   sample,
+  preview,
 }: {
   children: React.ReactNode;
   scheduledAt?: string;
   sample: boolean;
+  preview?: boolean;
 }) {
   const menu = useRef<HTMLDialogElement>(null);
   const { pathname, events } = useRouter();
@@ -71,7 +73,7 @@ export default function Shell({
                     timeZone: 'UTC',
                   })}
                 </time>
-                <span>{sample ? 'Sample edition' : 'International edition'}</span>
+                <span>{preview ? 'Next edition preview' : sample ? 'Sample edition' : 'International edition'}</span>
               </>
             ) : (
               <Link href="/">Back to front page</Link>
@@ -103,7 +105,7 @@ export default function Shell({
                 timeZone: 'UTC',
               })}
             </time>
-            <span>{sample ? 'Sample edition' : 'International edition'}</span>
+            <span>{preview ? 'Next edition preview' : sample ? 'Sample edition' : 'International edition'}</span>
           </div>
         )}
       </header>

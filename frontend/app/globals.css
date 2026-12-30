@@ -839,6 +839,14 @@ main > .meta {
 .front-main {
   padding-top: 20px;
 }
+.edition-preview {
+  margin: 0 0 18px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hair);
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
 .front-top {
   display: grid;
   grid-template-columns: minmax(0, 2.75fr) minmax(220px, 1fr);

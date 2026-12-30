@@ -2698,11 +2698,59 @@ async fn media(
     let Ok(bytes) = read_verified_media(key, checksum, size, "image/jpeg".into()).await else {
         return missing();
     };
+    jpeg_response(bytes)
+}
+
+fn jpeg_response(bytes: Vec<u8>) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, "image/jpeg".parse().unwrap());
     headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     (headers, Body::from(bytes)).into_response()
+}
+
+pub(crate) async fn preview_media(
+    State(pool): State<PgPool>,
+    AxumPath(asset): AxumPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let missing = || StatusCode::NOT_FOUND.into_response();
+    let Some(candidate) = query.get("candidate") else { return missing() };
+    if !valid_media_id(&asset, "ma") || !valid_media_id(candidate, "im") {
+        return missing();
+    }
+    // Published and carried photographs retain the normal public checks.
+    let public = media(State(pool.clone()), AxumPath(asset.clone()), Query(query.clone())).await;
+    if public.status() != StatusCode::NOT_FOUND {
+        return public;
+    }
+    let preview = match crate::publication::read_staged_preview(
+        &pool, crate::publication::PreviewSelection::Image(candidate),
+    ).await {
+        Ok(Some(preview)) => preview,
+        Ok(None) => return missing(),
+        Err(error) => return error.into_response(),
+    };
+    let Ok(url) = media_url(&asset, candidate) else { return missing() };
+    for entry in preview.entries {
+        let result = image_for_article(&pool, &entry.snapshots, candidate).await;
+        if !matches!(result, Ok(Some(ref image)) if image["url"].as_str() == Some(url.as_str())) {
+            continue;
+        }
+        let row: Option<(String, String, i64, String)> = match sqlx::query_as(
+            "SELECT object_key,content_hash,byte_size,media_type FROM media_assets
+             WHERE id=$1 AND revoked_at IS NULL",
+        ).bind(&asset).fetch_optional(&pool).await {
+            Ok(row) => row,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        if let Some((key, checksum, size, mime)) = row {
+            if let Ok(bytes) = read_verified_media(key, checksum, size, mime).await {
+                return jpeg_response(bytes);
+            }
+        }
+    }
+    missing()
 }
 fn valid_media_id(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix)

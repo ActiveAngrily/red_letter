@@ -33,6 +33,7 @@ const image = z.object({
 });
 const card = z.object({
   id,
+  isPreview: z.boolean().optional(),
   sectionSlugs: z.array(section).optional(),
   headline: text,
   kind: z.enum(['news', 'opinion']),
@@ -41,7 +42,10 @@ const card = z.object({
   image: image.nullish(),
 });
 const group = z.object({ id, heading: text.nullish(), articles: z.array(card) });
-const metadata = { id, scheduledAt: date, publishedAt: date, isDelayed: z.boolean() };
+const metadata = {
+  id, scheduledAt: date, publishedAt: date, isDelayed: z.boolean(),
+  isPreview: z.boolean().optional(),
+};
 const edition = z.object({
   ...metadata,
   groupsBySection: z.object({

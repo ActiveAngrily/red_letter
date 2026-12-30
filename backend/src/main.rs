@@ -319,6 +319,11 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "red_letter_reader",
             "GRANT SELECT ON published_media_assets TO",
         ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT ON published_media_assets TO",
+        ),
     ] {
         let role = env::var(key).unwrap_or_else(|_| default.into());
         let identifier = format!("\"{}\"", role.replace('"', "\"\""));
@@ -393,6 +398,22 @@ async fn shutdown() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn serve_preview() -> Result<()> {
+    let pool = pool()?;
+    let app = reader::preview_router(pool).layer(middleware::map_response(
+        |mut response: Response| async {
+            response.headers_mut().insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+            response.headers_mut().insert(header::HeaderName::from_static("x-robots-tag"), "noindex".parse().unwrap());
+            response
+        },
+    ));
+    // This read-only preview is never exposed on the published Reader API.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8082").await?;
+    eprintln!("Serving staged edition preview on container loopback");
+    axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -411,6 +432,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
+        Some("preview-reader") => serve_preview().await,
         Some("migrate") => {
             bootstrap_local_roles().await?;
             migrate(&pool()?).await
@@ -433,7 +455,7 @@ async fn main() -> Result<()> {
         Some("init-env") => cli::init_env(),
         Some("seed" | "stage" | "probe" | "smoke") => cli::run(&args).await,
         _ => bail!(
-            "Usage: red-letter reader | publisher | migrate | scheduler [--once] | init-env | newsroom-worker | newsroom-run | newsroom-status | newsroom-poll | newsroom-cluster | newsroom-editor | newsroom-writer | newsroom-stage | ingest | draft-news | publish-news | news-status | news-draft <id> | approve-draft <id> | news-worker | import-legacy <export.json> | seed | stage <file> | probe <url>"
+            "Usage: red-letter reader | publisher | preview-reader | migrate | scheduler [--once] | init-env | newsroom-worker | newsroom-run | newsroom-status | newsroom-poll | newsroom-cluster | newsroom-editor | newsroom-writer | newsroom-stage | ingest | draft-news | publish-news | news-status | news-draft <id> | approve-draft <id> | news-worker | import-legacy <export.json> | seed | stage <file> | probe <url>"
         ),
     }
 }
