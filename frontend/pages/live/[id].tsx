@@ -10,11 +10,19 @@ export const getServerSideProps: GetServerSideProps = async ({ params, res }) =>
   if (result.status === 'missing') return { notFound: true };
   if (result.status !== 'ok') {
     res.statusCode = 503;
-    if (result.status === 'unavailable' && result.retryAfterSeconds) res.setHeader('Retry-After', String(result.retryAfterSeconds));
+    if (result.status === 'unavailable' && result.retryAfterSeconds)
+      res.setHeader('Retry-After', String(result.retryAfterSeconds));
   }
   return { props: { result } };
 };
 export default function LivePage({ result }: { result: ReadResult<LiveEvent> }) {
   if (result.status !== 'ok') return <Unavailable />;
-  return <main id="main-content"><Head><title>{result.data.headline} | Red Letter</title></Head><LiveCoverage key={result.data.id} initial={result.data} fetchedAt={result.fetchedAt} /></main>;
+  return (
+    <main id="main-content">
+      <Head>
+        <title>{result.data.headline} | Red Letter</title>
+      </Head>
+      <LiveCoverage key={result.data.id} initial={result.data} fetchedAt={result.fetchedAt} />
+    </main>
+  );
 }

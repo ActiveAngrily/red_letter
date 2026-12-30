@@ -8,9 +8,14 @@ scratch=$(mktemp -d)
 model_pid=
 export READER_PORT=${READER_PORT:-18680}
 export PUBLISHER_PORT=${PUBLISHER_PORT:-18681}
+export FRONTEND_PORT=${FRONTEND_PORT:-18682}
 reader="http://127.0.0.1:$READER_PORT"
 publisher="http://127.0.0.1:$PUBLISHER_PORT"
+frontend="http://127.0.0.1:$FRONTEND_PORT"
 compose=(docker compose -f "$PWD/compose.yaml" -p "$project" --profile news)
+if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then
+  compose+=(-f "$PWD/compose.frontend.yaml")
+fi
 # Docker Desktop resolves host.docker.internal itself. Native Linux needs
 # Docker's host-gateway mapping for the same keyless fixture endpoint.
 if [[ $(uname -s) == Linux ]]; then
@@ -66,11 +71,61 @@ export RED_LETTER_AUTO_LIVE=false
 
 if [[ ${RED_LETTER_SMOKE_BUILD:-1} == 1 ]]; then
   "${compose[@]}" build news
+  if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then
+    "${compose[@]}" build frontend
+  fi
 fi
 # Leave the scheduler stopped until private staging has been checked.
-"${compose[@]}" up -d --wait db migrate reader publisher
+services=(db migrate reader publisher)
+if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then services+=(frontend); fi
+"${compose[@]}" up -d --wait "${services[@]}"
+if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then
+  # Next.js has no Compose health check. Wait for its actual unavailable page.
+  frontend_ready=0
+  for _ in $(seq 1 60); do
+    code=$(curl -sS -o "$scratch/frontend-home.html" -w '%{http_code}' "$frontend/" 2>/dev/null || true)
+    if [[ $code == 503 ]]; then frontend_ready=1; break; fi
+    sleep 1
+  done
+  [[ $frontend_ready == 1 ]]
+fi
 db() { "${compose[@]}" exec -T db psql -U postgres -d red_letter -X -v ON_ERROR_STOP=1 "$@"; }
 worker() { "${compose[@]}" run --rm --no-deps news "$@"; }
+check_html() {
+  python3 - "$@" <<'PY'
+import sys
+from html.parser import HTMLParser
+from pathlib import Path
+
+class VisiblePage(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.hidden = 0
+        self.text = []
+        self.images = []
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.hidden += 1
+        if tag == "img" and not self.hidden:
+            self.images.append(dict(attrs).get("src"))
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self.hidden:
+            self.hidden -= 1
+    def handle_data(self, data):
+        if not self.hidden:
+            self.text.append(data)
+
+page = VisiblePage()
+page.feed(Path(sys.argv[1]).read_text())
+visible = " ".join(" ".join(page.text).split())
+for argument in sys.argv[2:]:
+    if argument.startswith("image:"):
+        if argument[6:] not in page.images:
+            raise SystemExit("Missing managed image in rendered HTML")
+    elif argument not in visible:
+        raise SystemExit(f"Missing visible text: {argument}")
+PY
+}
 db < "$scratch/seed.sql"
 "${compose[@]}" run --rm --no-deps --entrypoint sh \
   -v "$scratch/media:/fixture-media:ro" news \
@@ -103,6 +158,17 @@ asset=$(cat "$scratch/asset.txt")
 [[ $(db -Atc 'SELECT COUNT(*) FROM staged_editions WHERE bundle IS NOT NULL') == 1 ]]
 [[ $(db -Atc 'SELECT COUNT(*) FROM articles') == 0 ]]
 [[ $(curl -sS -o /dev/null -w '%{http_code}' "$reader/v1/editions/current") == 503 ]]
+if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then
+  world_id=$(db -Atc "SELECT a.article_id FROM newsroom_assignments a
+    JOIN newsroom_assignment_versions v ON v.assignment_id=a.id AND v.version=a.current_version
+    WHERE 'world'=ANY(v.sections)")
+  [[ $world_id =~ ^[A-Za-z0-9_-]+$ ]]
+  [[ $(curl -sS -o "$scratch/frontend-private-home.html" -w '%{http_code}' "$frontend/") == 503 ]]
+  check_html "$scratch/frontend-private-home.html" "Front page unavailable"
+  [[ $(curl -sS -o /dev/null -w '%{http_code}' "$frontend/article/$world_id") == 404 ]]
+  [[ $(curl -sS -o /dev/null -w '%{http_code}' \
+    "$frontend/v1/media/$asset?candidate=$world_candidate") == 404 ]]
+fi
 # A shadow scheduler must leave even a previously staged newsroom bundle private.
 if "${compose[@]}" run --rm --no-deps scheduler scheduler --once > "$scratch/shadow-scheduler.log" 2>&1; then
   echo "Shadow scheduler unexpectedly activated a staged newsroom bundle" >&2
@@ -157,6 +223,24 @@ india_image=$(curl -fsS "$reader/v1/articles/$india_id" | jq -r '.image.url')
 curl -fsS "$world_image" > "$scratch/published.jpg"
 cmp "$scratch/published.jpg" backend/checks/newsroom-fixture.jpg
 curl -fsS "$india_image" > /dev/null
+if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then
+  world_title=$(jq -r '.headline' "$scratch/world.json")
+  world_media_path=$(python3 -c 'import sys; from urllib.parse import urlsplit; u=urlsplit(sys.argv[1]); print(u.path + "?" + u.query)' "$world_image")
+  india_media_path=$(python3 -c 'import sys; from urllib.parse import urlsplit; u=urlsplit(sys.argv[1]); print(u.path + "?" + u.query)' "$india_image")
+  [[ $world_media_path == "/v1/media/$asset?candidate=$world_candidate" ]]
+  curl -fsS "$frontend/" > "$scratch/frontend-home.html"
+  curl -fsS "$frontend/section/world" > "$scratch/frontend-world.html"
+  curl -fsS "$frontend/article/$world_id" > "$scratch/frontend-article.html"
+  check_html "$scratch/frontend-home.html" "$world_title" "image:$world_media_path"
+  check_html "$scratch/frontend-world.html" "$world_title" "image:$world_media_path"
+  check_html "$scratch/frontend-article.html" "$world_title" "image:$world_media_path"
+  while IFS= read -r source; do
+    check_html "$scratch/frontend-article.html" "$source"
+  done < <(jq -r '.sources[].publisher' "$scratch/world.json")
+  curl -fsS "$frontend$world_media_path" > "$scratch/frontend-published.jpg"
+  cmp "$scratch/frontend-published.jpg" "$scratch/published.jpg"
+  curl -fsS "$frontend$india_media_path" > /dev/null
+fi
 
 # The authenticated legacy publisher cannot use an unmanaged candidate reference.
 publisher_token=$("${compose[@]}" exec -T publisher sh -c 'printf %s "$PUBLISHER_TOKEN"')
@@ -172,6 +256,13 @@ unset publisher_token
 [[ $(curl -sS -o /dev/null -w '%{http_code}' "$reader/v1/articles/$world_id") == 410 ]]
 [[ $(curl -sS -o /dev/null -w '%{http_code}' "$world_image") == 404 ]]
 curl -fsS "$india_image" > /dev/null
+if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then
+  [[ $(curl -sS -o "$scratch/frontend-withdrawn.html" -w '%{http_code}' "$frontend/article/$world_id") == 410 ]]
+  check_html "$scratch/frontend-withdrawn.html" "Withdrawn" "Synthetic newsroom smoke withdrawal."
+  [[ $(curl -sS -o /dev/null -w '%{http_code}' "$frontend$world_media_path") == 404 ]]
+  curl -fsS "$frontend$india_media_path" > "$scratch/frontend-india.jpg"
+  cmp "$scratch/frontend-india.jpg" "$scratch/published.jpg"
+fi
 "${compose[@]}" run --rm --no-deps -e RED_LETTER_NEWSROOM_MODE=publish scheduler scheduler --once
 [[ $(db -Atc 'SELECT COUNT(*) FROM editions') == 1 ]]
 echo 'Newsroom smoke passed: embeddings, commissioning, private drafting and staging, atomic edition, source and image provenance, and withdrawal.'

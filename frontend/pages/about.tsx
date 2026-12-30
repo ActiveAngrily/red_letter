@@ -1,2 +1,35 @@
 import Head from 'next/head';
-export default function About() { return <main id="main-content"><Head><title>About | Red Letter</title></Head><article className="article"><p className="eyebrow">About</p><h1>About Red Letter</h1><p>Red Letter is an international English-language digital newspaper, with a front page, distinct news sections and complete articles.</p><p>Our pilot collects reporting and public information from attributed sources. Articles link to their sources so readers can follow the evidence. Automated tools may assist in preparing coverage; the sources and correction history are shown with each article.</p><h2>Corrections</h2><p>When an article is corrected, the correction appears on its article page. If an article is withdrawn, its address retains a notice explaining the withdrawal.</p></article></main>; }
+
+export default function About() {
+  return (
+    <main id="main-content">
+      <Head>
+        <title>About | Red Letter</title>
+      </Head>
+      <article className="article">
+        <h1>About Red Letter</h1>
+        <p>
+          Red Letter is an international English-language digital newspaper. New editions are scheduled
+          for midnight and noon UTC. You can follow developing events between editions in our live
+          coverage and catch up on the front page.
+        </p>
+        <h2>How we report</h2>
+        <p>
+          Our automated newsroom groups reports about the same event. AI tools select stories, draft
+          articles from source material and check the drafts against that evidence. Follow the links
+          under Sources to read the original reporting. We label opinion separately.
+        </p>
+        <h2>Corrections and withdrawals</h2>
+        <p>
+          Corrections appear alongside the article. When a story is withdrawn, we keep a notice at its
+          original address explaining why.
+        </p>
+        <h2>Sample editions</h2>
+        <p>
+          Stories in a sample edition are fictional. Their illustrations are AI-generated and their
+          source links are examples.
+        </p>
+      </article>
+    </main>
+  );
+}

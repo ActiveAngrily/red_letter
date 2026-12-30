@@ -9,5 +9,19 @@ const strokes = {
   check: 'M4 12l5 5L20 6',
 };
 export default function Icon({ name, fill = false }: { name: keyof typeof strokes; fill?: boolean }) {
-  return <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill={fill ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d={strokes[name]} /></svg>;
+  return (
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      aria-hidden="true"
+      fill={fill ? 'currentColor' : 'none'}
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={strokes[name]} />
+    </svg>
+  );
 }

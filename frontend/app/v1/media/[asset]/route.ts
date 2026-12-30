@@ -9,10 +9,14 @@ export async function GET(request: Request) {
   if (!path?.startsWith('/v1/media/')) return new Response(null, { status: 404, headers });
   try {
     const upstream = await fetch(new URL(path, process.env.READER_API_URL || 'http://127.0.0.1:8080'), {
-      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10000)
+      redirect: 'error',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(10000),
     });
     if (upstream.status === 200 && upstream.headers.get('content-type') === 'image/jpeg')
       return new Response(upstream.body, { headers: { ...headers, 'Content-Type': 'image/jpeg' } });
     return new Response(null, { status: upstream.status === 404 ? 404 : 502, headers });
-  } catch { return new Response(null, { status: 503, headers }); }
+  } catch {
+    return new Response(null, { status: 503, headers });
+  }
 }

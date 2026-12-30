@@ -24,7 +24,7 @@ STORIES = [
         "headline": "Mumbai braces for heavy rain as the monsoon gathers strength",
         "summary": "Heavy rain is forecast across Mumbai as city teams prepare drainage crews, issue travel guidance and monitor rising water levels.",
         "source": "Fictional Mumbai weather bulletin",
-        "image": ("monsoon.jpg", "Rain falls over a Mumbai street", "Illustration of a rain-soaked Mumbai street during the monsoon."),
+        "image": ("monsoon.jpg", "Pedestrians carry red umbrellas as waves break over the seawall", "People shelter under umbrellas along the Mumbai waterfront."),
         "body": [
             "Mumbai’s weather bulletin forecasts a spell of heavy rain across the city, with the strongest showers expected during the evening commute. Municipal teams have placed drainage crews near low-lying roads and asked residents to check local travel updates before setting out.",
             "The city’s response desk said it would monitor water levels at vulnerable underpasses throughout the day. In the bulletin, officials urged commuters to allow extra time and avoid walking or driving through flooded streets.",
@@ -37,7 +37,7 @@ STORIES = [
         "headline": "Parliament backs a new schedule for publishing committee records",
         "summary": "A transparency vote sets a timetable for releasing committee documents and creates a public register of delayed records.",
         "source": "Fictional parliamentary proceedings",
-        "image": ("parliament.jpg", "A parliamentary chamber with rows of seats", "Illustration of a parliamentary chamber ahead of a transparency vote."),
+        "image": ("parliament.jpg", "India’s flag above the circular Parliament building", "The old Parliament building in New Delhi."),
         "body": [
             "Parliament has approved a proposal to publish committee records on a fixed schedule. The measure gives committees a common timetable for releasing meeting papers and requires a public explanation when a document is delayed.",
             "Supporters said the register would make it easier to follow how proposals move through committee. Members who raised concerns asked how the new timetable would accommodate documents containing personal information.",
@@ -63,7 +63,7 @@ STORIES = [
         "headline": "Clay-court final turns on a late break in the deciding set",
         "summary": "A decisive service break settles the clay-court final after the finalists trade the opening two sets.",
         "source": "Fictional clay tournament match report",
-        "image": ("tennis.jpg", "A tennis court with a red clay surface", "Illustration of a red clay tennis court during a match."),
+        "image": ("tennis.jpg", "A player returns a backhand on a clay court", "Illustration of a red clay tennis court during a match."),
         "body": [
             "Mara Vale won the clay-court final with a late service break after splitting the opening two sets with Anika Sen. Both players held serve through much of the deciding set before Vale found an opening on return.",
             "The match report describes a contest shaped by long rallies and careful movement behind the baseline. The finalists traded points at the net when shorter balls offered a chance to finish the exchange.",
@@ -155,7 +155,7 @@ def image(spec, origin):
         "url": f"{origin}/media/{filename}",
         "alt": alt,
         "caption": caption,
-        "credit": "Red Letter illustration",
+        "credit": "Red Letter · AI illustration",
     }
 
 
@@ -189,7 +189,7 @@ def payloads(reader_origin, now):
         if story["id"] == "mumbai-rain":
             article["inlineMedia"] = [{
                 "afterParagraph": 2,
-                "image": image(story["image"], reader_origin),
+                "image": image(STORIES[2]["image"], reader_origin),
             }]
         articles.append(article)
 

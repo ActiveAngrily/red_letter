@@ -1,48 +1,54 @@
 # Red Letter reader
 
-The reader is a Next.js application backed by the Rust reader API. It reads the API on the server without publishing credentials and requests current data without caching article payloads.
+The reader uses the Rust public API for server-rendered editions, sections, articles and live coverage. Catch-up and timelines refresh while the tab is visible. Search covers the current issue. Bookmarks keep IDs in local storage and request current story cards, so readers can see withdrawals and corrections. The frontend receives no publisher credentials.
 
-## Run the complete local stack
+## Preview a newspaper locally
 
-From the repository root, follow `backend/README.md` to build the backend image and create the `.env` credentials for a fresh setup. Use an existing `.env` with its matching PostgreSQL volume if one is already available. Then run:
+Use Docker Compose, Python 3 and the root credentials described in [backend setup](../backend/README.md). Run these commands from the repository root. Pick a fresh project name beginning with `red-letter-check-` and unused ports. The sample publisher checks the project, local ports and publication state. It refuses to overwrite a published issue.
 
 ```sh
-docker compose -f compose.yaml -f compose.frontend.yaml up --build -d --wait
-docker compose -f compose.yaml -f compose.frontend.yaml exec publisher red-letter seed
+export READER_PORT=18860 PUBLISHER_PORT=18861 FRONTEND_PORT=3000
+export COMPOSE_PROJECT_NAME=red-letter-check-paper
+docker compose up --build -d --wait db migrate reader publisher
+python3 backend/checks/sample-edition.py "$COMPOSE_PROJECT_NAME"
+docker compose -f compose.yaml -f compose.frontend.yaml up -d --build --wait --no-deps frontend
 ```
 
-Open http://127.0.0.1:3000. The seeded edition is fictional. The frontend reaches the reader at `http://reader:8080` inside the Compose network. The browser does not need direct access to the API. Set `FRONTEND_PORT` before starting Compose to use another loopback port. To run the real-feed worker in shadow mode, follow the instructions in `backend/README.md` and include the frontend override and `frontend` service when starting that stack.
-
-To stop the stack while retaining its PostgreSQL data:
+Visit [the front page](http://127.0.0.1:3000). This local edition uses fictional reports, synthetic illustrations, a live timeline, a catch-up column and a corrected story. Its sources are illustrative placeholders. The script sends its fixtures through the private publisher on loopback. It does not contact a model. The sample runs separately from the normal database. Use the same project and port settings when restarting it. Stop the demo with the following command, which retains the named volumes.
 
 ```sh
 docker compose -f compose.yaml -f compose.frontend.yaml down
 ```
 
-## Run the frontend directly
+## Run the newsroom stack
 
-With the backend reader listening on port 8080, run:
+In a separate terminal with the normal project settings, configure providers and a reviewed source registry following [the newsroom guide](../backend/README.md#run-the-newsroom-pipeline). Then run the stack from the repository root.
 
 ```sh
-cd frontend
-npm ci
-npm run dev
+docker compose -f compose.yaml -f compose.frontend.yaml --profile news up --build -d --wait
 ```
 
-The API defaults to `http://127.0.0.1:8080`; set the server-side `READER_API_URL` if the reader is elsewhere. Use `npm run typecheck`, `npm run build`, and `npm run test:integration` for local checks. The integration check starts a local mock API and server on loopback.
+The worker defaults to shadow mode. The reader returns HTTP 503 before the first complete issue is published. The standard edition schedule is 00:00 and 12:00 UTC. An incomplete issue leaves the previous issue visible. The news service and scheduler both need publication mode for automatic activation. Reserve the sample script for a separate disposable project.
 
-## Pilot limits
+## Frontend development
 
-The combined Compose stack passed fixture checks for edition rollover, corrections, withdrawals, catch-up invalidation and live article links. The real-feed worker produced private drafts in the same stack. A real-news edition requires approved public reuse and complete coverage. The reader does not persist article payloads between requests, so a reader API outage can make a requested page unavailable. See [pilot verification](../product-spec/PILOT.md).
+From `frontend/`, use Node 22 or later and run `npm ci` followed by `npm run dev`. By default the reader API is at http://127.0.0.1:8080. For another port or origin, set both server-side values before starting Next.js.
 
-Ended live timelines do not update automatically. While an ended event is visible and has related stories, the reader checks the live record every 60 seconds and when returning to the tab, using only its related article IDs to remove stories that are no longer public. The timeline remains unchanged until reload.
+- `READER_API_URL` is the server-to-server origin. Compose uses the reader service on its internal network.
+- `READER_MEDIA_ORIGIN` matches the absolute origin used by the publisher for images. Compose derives it from `RED_LETTER_MEDIA_BASE_URL`. Set the same origin on all relevant services.
 
-## Remaining pilot work
+Managed images pass through the Next.js route at `/v1/media/{asset}?candidate={candidate}`. The route checks both identifiers and fetches JPEGs from the configured reader, with private, no-store responses. Withdrawing an article removes public access to its image references. A separately approved use of the same photograph can remain available. Local illustrations in `public/media` are for mirrored static assets and fixtures only. The four sample illustrations were generated specifically for the fictional edition.
 
-- Media must be mirrored to project-controlled storage and explicitly configured before images appear.
-- Exercise open-tab refresh and recovery, keyboard navigation, mobile breakpoints, accessibility and performance during the Chrome checkpoint. A durable last-verified edition cache is still pending.
-- Automatic live events are capped at 300 updates. A full event stops accepting updates and requires a future continuation policy; pre-admission candidates are limited to the 300 most recent items, with dropped older candidates logged.
+## Verification
 
-## Local media
+Run `npm run build`, `npm run typecheck` and `npm run test:integration` from `frontend/`. The HTTP checks start their own fixture API and Next.js server on loopback.
 
-Only project-hosted images are displayed. Place approved image files in `public/media` and set `READER_MEDIA_ORIGIN` to the exact origin used by their absolute URLs in the publisher API (for example, `https://media.example.org`). An article image such as `https://media.example.org/media/photo.jpg` then loads from this reader's `/media/photo.jpg`; other origins, query strings and non-media paths are ignored. Keep publisher captions, credits and reuse permissions with the asset. Mount `public/media` read-only in the container when files must be added after building the image.
+From the repository root, run the complete synthetic test with Docker, Python 3 and jq.
+
+```sh
+RED_LETTER_SMOKE_FRONTEND=1 bash backend/checks/newsroom-smoke.sh
+```
+
+This creates a disposable Compose project. It exercises private drafts, held and complete editions, source links, managed image bytes and withdrawal through the public website. The model responses and stored evidence are synthetic. The test needs no model credentials.
+
+The reader revalidates on each server request. During an API outage it shows a retry state. Live coverage can retain the last validated data in an open tab and mark delayed updates. An ended event keeps its timeline until reload and checks related stories for withdrawal.
