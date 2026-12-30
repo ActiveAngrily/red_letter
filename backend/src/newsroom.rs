@@ -494,15 +494,15 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     .bind(launch)
     .fetch_all(pool)
     .await?;
-    let considered: HashSet<_> = considered.into_iter().collect();
-    let raw = discovery::clusters_for_editor(pool, 500).await?;
+    let sources = retrieval::evidence_sources()?;
+    let raw = discovery::clusters_for_editor(pool, 500, &sources, &considered).await?;
     let limit = number("RED_LETTER_EDITOR_BATCH", 40, 1, 100)
         .min((remaining + urgent_remaining).saturating_mul(3).max(1));
     let mut candidates = Vec::new();
     for c in raw {
         let cluster = c["id"].as_str().unwrap_or("");
         let snapshot = c["snapshotId"].as_str().unwrap_or("");
-        if cluster.is_empty() || snapshot.is_empty() || considered.contains(snapshot) {
+        if cluster.is_empty() || snapshot.is_empty() {
             continue;
         }
         let c = compact_candidate(c, cutoff);
@@ -2327,6 +2327,24 @@ fn check_layout(groups: &Value, inventory: &[InventoryItem]) -> Result<HashSet<S
     }
     Ok(references)
 }
+fn edition_groups(name: &str, stories: &[Value]) -> Value {
+    // Keep groups within the reader contract even for large news days.
+    Value::Array(
+        stories
+            .chunks(30)
+            .take(12)
+            .enumerate()
+            .map(|(index, chunk)| {
+                let key = if index == 0 {
+                    name.to_owned()
+                } else {
+                    format!("{name}-{}", index + 1)
+                };
+                json!({"id":key,"heading":null,"articleIds":chunk})
+            })
+            .collect(),
+    )
+}
 fn fallback_layout(inventory: &[InventoryItem]) -> Value {
     let mut ordered: Vec<_> = inventory.iter().collect();
     ordered.sort_by(|a, b| {
@@ -2344,13 +2362,13 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
                     .as_array()
                     .is_some_and(|a| a.iter().any(|s| s == section))
             })
-            .take(30)
+            .take(360)
             .map(|i| i.article["id"].clone())
             .collect();
         if !ids.is_empty() {
             result.insert(
                 section.into(),
-                json!([{"id":section,"heading":null,"articleIds":ids}]),
+                edition_groups(section, &ids),
             );
         }
     }
@@ -2370,7 +2388,7 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
         }
     }
     for item in ordered {
-        if lead.len() >= 12 {
+        if lead.len() >= 100 {
             break;
         }
         let key = item.article["id"].as_str().unwrap_or("").to_owned();
@@ -2381,7 +2399,7 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
     if !lead.is_empty() {
         result.insert(
             "frontpage".into(),
-            json!([{"id":"lead","heading":null,"articleIds":lead}]),
+            edition_groups("lead", &lead),
         );
     }
     Value::Object(result)
@@ -2740,6 +2758,20 @@ mod tests {
     fn report(id: &str, source: &str, group: &str, syndication: Option<&str>) -> Value {
         json!({"id":id,"sourceId":source,"independenceGroup":group,"syndicationGroup":syndication})
     }
+    #[test]
+    fn front_page_preserves_one_hundred_stories_in_order() {
+        let ids: Vec<_> = (0..100).map(|n| json!(format!("story-{n}"))).collect();
+        let groups = edition_groups("lead", &ids);
+        let groups = groups.as_array().unwrap();
+        assert_eq!(groups.len(), 4);
+        let restored: Vec<_> = groups.iter().flat_map(|group| {
+            let articles = group["articleIds"].as_array().unwrap();
+            assert!(articles.len() <= 30);
+            articles.iter().cloned()
+        }).collect();
+        assert_eq!(restored, ids);
+    }
+
     #[test]
     fn independence_collapses_syndication_and_common_ownership() {
         let reports = vec![

@@ -1209,7 +1209,12 @@ pub async fn cluster(pool: &PgPool) -> Result<Value> {
     )
 }
 
-pub async fn clusters_for_editor(pool: &PgPool, limit: i64) -> Result<Vec<Value>> {
+pub async fn clusters_for_editor(
+    pool: &PgPool,
+    limit: i64,
+    sources: &[String],
+    considered: &[String],
+) -> Result<Vec<Value>> {
     let limit = limit.clamp(0, 500);
     let hours = env::var("RED_LETTER_DISCOVERY_HOURS")
         .ok()
@@ -1232,8 +1237,12 @@ pub async fn clusters_for_editor(pool: &PgPool, limit: i64) -> Result<Vec<Value>
                              OR sr.report->>'synthesisAllowed' IS DISTINCT FROM f.synthesis_allowed::text
                              OR sr.report->>'independenceGroup' IS DISTINCT FROM f.independence_group
                              OR sr.report->>'syndicationGroup' IS DISTINCT FROM f.syndication_group))
+           AND s.id <> ALL($4::text[])
+           AND EXISTS (SELECT 1 FROM discovery_snapshot_reports candidate
+                       WHERE candidate.snapshot_id=s.id
+                         AND candidate.report->>'sourceId' = ANY($3::text[]))
          ORDER BY c.last_activity_at DESC,c.id LIMIT $2"
-    ).bind(hours).bind(limit).fetch_all(pool).await?;
+    ).bind(hours).bind(limit).bind(sources).bind(considered).fetch_all(pool).await?;
     Ok(rows)
 }
 

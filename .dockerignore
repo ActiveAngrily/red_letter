@@ -3,3 +3,14 @@
 !backend/**
 backend/**/__pycache__
 backend/target
+
+backend/.venv
+backend/.local-models
+backend/**/.env*
+!frontend
+!frontend/**
+frontend/node_modules
+frontend/.next
+frontend/.env*
+frontend/**/*.tsbuildinfo
+frontend/.git

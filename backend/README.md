@@ -214,6 +214,35 @@ curl http://127.0.0.1:18870/v1/editions/current
 
 If any section lacks eligible material, staging remains held. Inspect `newsroom-status` and address the missing coverage before retrying. The reader is at http://127.0.0.1:18870 and the frontend at http://127.0.0.1:3000. The launch uses the current 00:00 or 12:00 UTC slot and cannot replace an edition already published for that slot. Run continuous polling, clustering, drafting and review with `local_news_compose up -d news` in shadow mode. To activate automatic publication after editorial evaluation, set publish mode consistently for the worker and scheduler.
 
+## Automated staging edition
+
+Run from the repository root. Staging uses the existing local news database and media volumes, the same root `.env`, and the MiniLM service above on port 18624. Stop the previous Compose project before switching so only one database process uses the volume. For a fresh installation create the external volumes named in [compose.staging.yaml](../compose.staging.yaml) first.
+
+Download the staging weights once using the Python environment above. The tokenizer includes its chat template.
+
+```sh
+backend/.venv/bin/python - <<'PY'
+from huggingface_hub import snapshot_download
+snapshot_download("mlx-community/Qwen3-8B-4bit",
+                  revision="545dc4251c05440727734bcd94334791f6ab0192",
+                  local_dir="backend/.local-models/editorial",
+                  allow_patterns=["config.json", "model.safetensors", "model.safetensors.index.json",
+                                  "tokenizer.json", "tokenizer_config.json"])
+PY
+bash backend/checks/start-staging-models.sh
+```
+
+The script starts both local inference services through the Mac session manager. Run it again after logging back in. Start the single container with Docker Desktop running.
+
+```sh
+docker compose -f compose.staging.yaml up -d --build --wait
+docker compose -f compose.staging.yaml logs --tail 30
+```
+
+Open [the reader](http://127.0.0.1:3000). The worker checks for due feeds every 30 seconds, clusters every 20 minutes and commissions up to 100 stories per edition. The scheduler publishes at 00:00 and 12:00 UTC when all seven desks have reviewed coverage. A smaller issue can qualify. Inspect feed errors in `feed_health`, job retries in `newsroom_jobs` and model timings in `newsroom_model_calls`.
+
+The [staging registry](feeds.staging.json) enables headline discovery separately from full-text reporting and image publication. The local editor commissions primary-source announcements, decisions and results. Photo selection uses item grants, captions and a relevance check. The writer and both review passes share the 8B model. Restart both Python processes after reboot and restart the editorial service after changing the adapter.
+
 ## Import a prior export
 
 Use the local `import-legacy <export.json>` command on a saved Appwrite document export. The importer preserves acceptable original article IDs and timestamps, validates source metadata and skips conflicting, withdrawn, or unsupported records. It only reads the file you supply. Run it on a fresh pilot copy before applying it to a database containing reader traffic.

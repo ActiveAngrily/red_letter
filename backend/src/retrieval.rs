@@ -2249,6 +2249,23 @@ pub async fn load_snapshot(pool: &PgPool, snapshot_id: &str) -> Result<Value> {
     snapshot_pack(pool, snapshot_id, &policy).await
 }
 
+/// Avoid spending the editor's whole window on discovery-only feeds. Final
+/// eligibility still checks the exact URL and current policy before commission.
+pub fn evidence_sources() -> Result<Vec<String>> {
+    let entries = registry()?;
+    let mut ids = Vec::new();
+    for source in entries.as_array().context("Expected a source list")? {
+        let id = source["id"].as_str().context("Missing source ID")?;
+        let policy = policy_from(&entries, id)?;
+        if policy.body_retrieval && policy.body_model && policy.article_evidence
+            && !policy.article_hosts.is_empty()
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
 /// The editor may use an explicitly designated, currently eligible primary source.
 pub fn primary_source(source_id: &str) -> bool {
     let Ok(registry) = registry() else {
