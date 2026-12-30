@@ -846,8 +846,8 @@ async fn validate_references(
     db: &mut PgConnection,
     data: &Value,
     overlay: &HashMap<String, (Value, DateTime<Utc>)>,
+    cutoff: DateTime<Utc>,
 ) -> ApiResult<()> {
-    let scheduled = utc(&data["scheduledAt"])?;
     let mut references = Vec::new();
     for (section, groups) in data["groupsBySection"]
         .as_object()
@@ -898,7 +898,7 @@ async fn validate_references(
                 "Article selection does not match the {section} section."
             )));
         }
-        if at > scheduled {
+        if at > cutoff {
             return Err(Problem::conflict(
                 "Edition evidence must be available by the editorial cutoff.",
             ));
@@ -908,6 +908,15 @@ async fn validate_references(
 }
 
 async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+    activate_at(db, id, data, utc(&data["scheduledAt"])?).await
+}
+
+async fn activate_at(
+    db: &mut PgConnection,
+    id: &str,
+    data: &Value,
+    cutoff: DateTime<Utc>,
+) -> ApiResult<bool> {
     validate(Command::Edition, data)?;
     let scheduled = utc(&data["scheduledAt"])?;
     let groups = &data["groupsBySection"];
@@ -942,7 +951,7 @@ async fn activate(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bo
             "This slot or a newer slot already has an edition.",
         ));
     }
-    validate_references(db, data, &HashMap::new()).await?;
+    validate_references(db, data, &HashMap::new(), cutoff).await?;
     sqlx::query("INSERT INTO editions VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(scheduled)
@@ -1095,8 +1104,8 @@ async fn preview_bundle(
     edition: &Value,
     entries: &[BundleEntry],
     now: DateTime<Utc>,
+    cutoff: DateTime<Utc>,
 ) -> ApiResult<Vec<BundleEntry>> {
-    let scheduled = utc(&edition["scheduledAt"])?;
     let referenced: HashSet<_> = edition["groupsBySection"]
         .as_object()
         .ok_or_else(Problem::invalid)?
@@ -1113,7 +1122,7 @@ async fn preview_bundle(
                 "Bundle articles must be unique and referenced by the edition.",
             ));
         }
-        if entry.evidence.at > scheduled {
+        if entry.evidence.at > cutoff {
             return Err(Problem::conflict(
                 "Article evidence was received after the editorial cutoff.",
             ));
@@ -1123,8 +1132,19 @@ async fn preview_bundle(
         overlay.insert(id.to_owned(), (article.clone(), entry.evidence.at));
         prepared.push(entry);
     }
-    validate_references(db, edition, &overlay).await?;
+    validate_references(db, edition, &overlay, cutoff).await?;
     Ok(prepared)
+}
+
+pub(crate) fn is_launch_bundle(bundle: &Value) -> bool {
+    bundle
+        .as_array()
+        .and_then(|entries| entries.last())
+        .is_some_and(|entry| entry.get("launchCutoff").is_some())
+}
+
+fn valid_launch_cutoff(scheduled: DateTime<Utc>, cutoff: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    cutoff <= now && slot(cutoff) == scheduled
 }
 
 /// Stage a complete edition and its private article revisions. Activation is
@@ -1133,6 +1153,7 @@ pub(crate) async fn stage_bundle(
     pool: &PgPool,
     edition: &Value,
     articles: &[Value],
+    launch_cutoff: Option<DateTime<Utc>>,
 ) -> ApiResult<bool> {
     require_publish_mode()?;
     let contract = Contract::new(true).map_err(|error| {
@@ -1149,8 +1170,21 @@ pub(crate) async fn stage_bundle(
         .iter()
         .map(|value| bundle_entry(&contract, value))
         .collect::<ApiResult<Vec<_>>>()?;
-    let bundle = Value::Array(entries.iter().map(BundleEntry::json).collect());
+    let mut entries_json: Vec<_> = entries.iter().map(BundleEntry::json).collect();
     let scheduled = utc(&edition["scheduledAt"])?;
+    let now = Utc::now();
+    if let Some(cutoff) = launch_cutoff {
+        if !valid_launch_cutoff(scheduled, cutoff, now) {
+            return Err(Problem::conflict("Launch cutoff must be in the current slot."));
+        }
+    }
+    let cutoff = launch_cutoff.unwrap_or(scheduled);
+    if let Some(cutoff) = launch_cutoff {
+        // The database stores bundles as arrays. A final metadata entry
+        // distinguishes a launch from a normal scheduled bundle.
+        entries_json.push(json!({"launchCutoff":timestamp(cutoff)}));
+    }
+    let bundle = Value::Array(entries_json);
     let id = edition["id"].as_str().ok_or_else(Problem::invalid)?;
     let mut db = locked(pool).await?;
     let prior: Option<(Value, Option<Value>)> =
@@ -1165,6 +1199,15 @@ pub(crate) async fn stage_bundle(
     .bind(id)
     .fetch_one(&mut *db)
     .await?;
+    // A normal planning pass must never replace a staged launch with the
+    // earlier slot cutoff.
+    if launch_cutoff.is_none()
+        && prior.as_ref().is_some_and(|(_, saved)| {
+            saved.as_ref().is_some_and(is_launch_bundle)
+        })
+    {
+        return Err(Problem::conflict("This slot contains a staged launch edition."));
+    }
     if prior
         .as_ref()
         .is_some_and(|(content, saved)| content == &edition && saved.as_ref() == Some(&bundle))
@@ -1172,7 +1215,7 @@ pub(crate) async fn stage_bundle(
         if scheduled < slot(Utc::now()) && !published {
             return Err(Problem::conflict("This edition slot has expired."));
         }
-        preview_bundle(&mut db, &edition, &entries, Utc::now()).await?;
+        preview_bundle(&mut db, &edition, &entries, Utc::now(), cutoff).await?;
         db.commit().await?;
         return Ok(true);
     }
@@ -1203,7 +1246,7 @@ pub(crate) async fn stage_bundle(
             "This edition identifier or slot is already occupied.",
         ));
     }
-    preview_bundle(&mut db, &edition, &entries, Utc::now()).await?;
+    preview_bundle(&mut db, &edition, &entries, Utc::now(), cutoff).await?;
     sqlx::query(
         "INSERT INTO staged_editions (scheduled_at, content, bundle) VALUES ($1, $2, $3)
          ON CONFLICT (scheduled_at) DO UPDATE SET content = EXCLUDED.content, bundle = EXCLUDED.bundle",
@@ -1301,18 +1344,31 @@ async fn activate_bundle(
             "Publisher contract is unavailable.",
         )
     })?;
-    let entries = list(bundle)?
+    let scheduled = utc(&edition["scheduledAt"])?;
+    // Only internally staged launch bundles carry a separate editorial
+    // cutoff. Validate it again on activation, including the slot boundary.
+    let items = list(bundle)?;
+    let (items, cutoff) = if is_launch_bundle(bundle) {
+        let cutoff = utc(&items[items.len() - 1]["launchCutoff"])?;
+        if !valid_launch_cutoff(scheduled, cutoff, now) {
+            return Err(Problem::conflict("Invalid launch cutoff for this slot."));
+        }
+        (&items[..items.len() - 1], cutoff)
+    } else {
+        (items, scheduled)
+    };
+    let entries = items
         .iter()
         .map(|value| bundle_entry(&contract, value))
         .collect::<ApiResult<Vec<_>>>()?;
-    let prepared = preview_bundle(db, edition, &entries, now).await?;
+    let prepared = preview_bundle(db, edition, &entries, now, cutoff).await?;
     for entry in &prepared {
         let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
         write_article(db, id, &entry.article).await?;
         record_evidence(db, entry).await?;
     }
     let id = edition["id"].as_str().ok_or_else(Problem::invalid)?;
-    activate(db, id, edition).await
+    activate_at(db, id, edition, cutoff).await
 }
 
 async fn require_articles(db: &mut PgConnection, ids: &[String]) -> ApiResult<()> {
@@ -1499,6 +1555,31 @@ pub async fn schedule(pool: &PgPool, once: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_cutoff_is_limited_to_the_current_slot_and_present() {
+        let scheduled = "2026-12-30T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let now = "2026-12-30T15:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert!(valid_launch_cutoff(scheduled, scheduled, now));
+        assert!(valid_launch_cutoff(scheduled, now, now));
+        assert!(!valid_launch_cutoff(scheduled, now + Duration::seconds(1), now));
+        assert!(!valid_launch_cutoff(scheduled, scheduled - Duration::seconds(1), now));
+        assert!(!valid_launch_cutoff(scheduled + Duration::hours(12), now, now));
+    }
+
+    #[test]
+    fn only_a_final_launch_marker_identifies_a_launch_bundle() {
+        assert!(!is_launch_bundle(&json!([])));
+        assert!(!is_launch_bundle(&json!([{"article":{}}])));
+        assert!(is_launch_bundle(&json!([
+            {"article":{}},
+            {"launchCutoff":"2026-12-30T15:30:00Z"}
+        ])));
+        assert!(!is_launch_bundle(&json!([
+            {"launchCutoff":"2026-12-30T15:30:00Z"},
+            {"article":{}}
+        ])));
+    }
 
     fn article_fixture() -> Value {
         json!({

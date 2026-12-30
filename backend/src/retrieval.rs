@@ -60,6 +60,7 @@ struct Policy {
     article_evidence: bool,
     image_storage: bool,
     image_publication: bool,
+    image_storage_requires_item_grant: bool,
     image_requires_item_grant: bool,
     version: String,
     rate_seconds: u64,
@@ -145,6 +146,12 @@ fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
                     .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 2000)),
                 "Invalid image item credit"
             );
+            ensure!(
+                item.get("alt").is_none_or(|v| v
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 500)),
+                "Invalid image item alt"
+            );
         }
     }
     let rate = entry["request_interval_seconds"].as_u64().unwrap_or(2);
@@ -168,6 +175,9 @@ fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
     if let Some(value) = entry.get("image_publication_requires_item_grant") {
         policy_fields["image_publication_requires_item_grant"] = value.clone();
     }
+    if let Some(value) = entry.get("image_storage_requires_item_grant") {
+        policy_fields["image_storage_requires_item_grant"] = value.clone();
+    }
     Ok(Policy {
         id: source_id.to_owned(),
         article_hosts: hosts("article_hosts")?,
@@ -177,6 +187,7 @@ fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
         article_evidence: flag("article_evidence_allowed")?,
         image_storage: flag("image_storage_allowed")?,
         image_publication: flag("image_publication_allowed")?,
+        image_storage_requires_item_grant: flag("image_storage_requires_item_grant")?,
         image_requires_item_grant: flag("image_publication_requires_item_grant")?,
         version: hash(policy_fields.to_string()),
         rate_seconds: rate,
@@ -386,6 +397,40 @@ fn robots_allows(robots: &Robots, url: &Url) -> bool {
         .max()
         .is_none_or(|(_, allow)| allow)
 }
+fn canonical_robots_redirect(current: &Url, location: &str, hosts: &[String]) -> Result<Url> {
+    let source = validate_url(current, hosts)?;
+    let target = current.join(location).map_err(|_| failure("invalid_redirect"))?;
+    let destination = validate_url(&target, hosts)?;
+    if current.path() != "/robots.txt"
+        || current.query().is_some()
+        || current.fragment().is_some()
+        || source.starts_with("www.")
+        || destination != format!("www.{source}")
+        || target.path() != "/robots.txt"
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return Err(failure("invalid_redirect"));
+    }
+    Ok(target)
+}
+async fn fetch_robots(pool: &PgPool, initial: &Url, hosts: &[String], delay: u64) -> Result<Fetched> {
+    let mut url = initial.clone();
+    for _ in 0..=MAX_REDIRECTS {
+        let fetched = safe_get_single(pool, &url, hosts, delay, 256 * 1024).await?;
+        if !fetched.status.is_redirection() {
+            return Ok(fetched);
+        }
+        if !matches!(fetched.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Err(failure("robots_unavailable"));
+        }
+        let location = fetched.headers.get(reqwest::header::LOCATION)
+            .and_then(|h| h.to_str().ok())
+            .ok_or_else(|| failure("invalid_redirect"))?;
+        url = canonical_robots_redirect(&url, location, hosts)?;
+    }
+    Err(failure("redirect_limit"))
+}
 async fn check_robots(pool: &PgPool, url: &Url, hosts: &[String], delay: u64) -> Result<u64> {
     let host = validate_url(url, hosts)?;
     let cached = ROBOTS
@@ -398,7 +443,7 @@ async fn check_robots(pool: &PgPool, url: &Url, hosts: &[String], delay: u64) ->
         robots
     } else {
         let robots_url = Url::parse(&format!("https://{host}/robots.txt"))?;
-        let fetched = safe_get_single(pool, &robots_url, hosts, delay, 256 * 1024).await?;
+        let fetched = fetch_robots(pool, &robots_url, hosts, delay).await?;
         let rules = match fetched.status.as_u16() {
             206 => return Err(failure("robots_unavailable")),
             200..=299 => robots_parse(&String::from_utf8_lossy(&fetched.bytes)),
@@ -407,8 +452,14 @@ async fn check_robots(pool: &PgPool, url: &Url, hosts: &[String], delay: u64) ->
             _ => return Err(failure("robots_unavailable")),
         };
         if rules.delay > 0 && rules.delay <= 30 {
-            sqlx::query("UPDATE retrieval_host_limits SET next_request_at=GREATEST(next_request_at,clock_timestamp()+$2 * interval '1 second') WHERE host=$1")
-                .bind(&host).bind(rules.delay as f64).execute(pool).await?;
+            let mut visited = vec![host.clone()];
+            if let Some(final_host) = fetched.url.host_str() {
+                if final_host != host {
+                    visited.push(final_host.to_owned());
+                }
+            }
+            sqlx::query("UPDATE retrieval_host_limits SET next_request_at=GREATEST(next_request_at,clock_timestamp()+$2 * interval '1 second') WHERE host=ANY($1)")
+                .bind(&visited).bind(rules.delay as f64).execute(pool).await?;
         }
         ROBOTS
             .lock()
@@ -854,6 +905,53 @@ fn best_image_attr(e: ElementRef<'_>) -> Option<String> {
             .map(str::to_owned)
     })
 }
+// GOV.UK lead figures use a 300px src and advertise the same image at 960px
+// in a later og:image tag. Match the complete filename and asset host before
+// using the larger rendition. Other publishers and unrelated metadata are untouched.
+fn gov_uk_rendition_name(url: &Url, size: &str) -> Option<String> {
+    if url.scheme() != "https"
+        || url.host_str() != Some("assets.publishing.service.gov.uk")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let parts: Vec<_> = url.path_segments()?.collect();
+    if parts.len() != 3
+        || parts[0] != "media"
+        || parts[1].len() != 24
+        || !parts[1].bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    parts[2].strip_prefix(size)?.strip_prefix('_').map(str::to_owned)
+}
+fn promote_gov_uk_renditions(doc: &Html, base: &Url, pictures: &mut Vec<Picture>) {
+    if base.scheme() != "https" || base.host_str() != Some("www.gov.uk") {
+        return;
+    }
+    let candidates: Vec<_> = doc
+        .select(&selector("meta[property='og:image']"))
+        .filter_map(|e| attr(e, "content"))
+        .filter_map(|s| picture_url(base, s))
+        .filter_map(|url| gov_uk_rendition_name(&url, "s960").map(|name| (name, url)))
+        .collect();
+    for picture in pictures.iter_mut() {
+        let Some(name) = gov_uk_rendition_name(&picture.url, "s300") else {
+            continue;
+        };
+        let mut matches = candidates.iter().filter(|(candidate, _)| *candidate == name);
+        if let Some((_, url)) = matches.next() {
+            if matches.next().is_none() {
+                picture.url = url.clone();
+                picture.width = None;
+                picture.height = None;
+            }
+        }
+    }
+}
 fn structured_pictures(value: &Value, base: &Url, out: &mut Vec<Picture>) {
     if let Some(array) = value.as_array() {
         for v in array {
@@ -1112,6 +1210,100 @@ fn visible_text(root: ElementRef<'_>) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+fn pib_release_id(base: &Url) -> Option<String> {
+    if base.scheme() != "https"
+        || !matches!(base.host_str(), Some("pib.gov.in" | "www.pib.gov.in"))
+        || base.path() != "/PressReleaseIframePage.aspx"
+        || base.port().is_some()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.fragment().is_some()
+    {
+        return None;
+    }
+    let mut id = None;
+    let mut seen = HashSet::new();
+    for (key, value) in base.query_pairs() {
+        if !seen.insert(key.to_string()) {
+            return None;
+        }
+        match key.as_ref() {
+            "PRID" if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) => {
+                id = Some(value.into_owned());
+            }
+            "reg" if !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit()) => {}
+            "lang" if value == "2" => {}
+            _ => return None,
+        }
+    }
+    id
+}
+fn extract_pib_release(doc: &Html, base: &Url, report_title: &str, title: String) -> Result<Extracted> {
+    let id = pib_release_id(base).ok_or_else(|| failure("article_mismatch"))?;
+    let matching_id = doc.select(&selector("input#hydpermid"))
+        .filter_map(|e| attr(e, "value"))
+        .collect::<Vec<_>>();
+    if matching_id != [id.as_str()] {
+        return Err(failure("article_mismatch"));
+    }
+    let roots = doc.select(&selector(".innner-page-main-about-us-content-right-part"))
+        .collect::<Vec<_>>();
+    if roots.len() != 1 {
+        return Err(failure("incomplete"));
+    }
+    let root = roots[0];
+    let heading = root.select(&selector("h1#Titleh2")).next()
+        .and_then(|e| optional(Some(&e.text().collect::<Vec<_>>().join(" ")), 2000))
+        .ok_or_else(|| failure("missing_title"))?;
+    if !title_matches(report_title, &heading) {
+        return Err(failure("article_mismatch"));
+    }
+    // The release body is between the visible date and release identifier.
+    // Sibling selection excludes sharing controls, the PDF duplicate and modals.
+    let mut in_body = false;
+    let mut ended = false;
+    let mut blocks = Vec::new();
+    for element in root.children().filter_map(ElementRef::wrap) {
+        match attr(element, "id") {
+            Some("PrDateTime") => {
+                in_body = true;
+                continue;
+            }
+            Some("ReleaseId") if in_body => {
+                let release = clean(&element.text().collect::<Vec<_>>().join(" "));
+                if !release.split(|c: char| !c.is_ascii_digit()).any(|n| n == id) {
+                    return Err(failure("article_mismatch"));
+                }
+                ended = true;
+                break;
+            }
+            _ => {}
+        }
+        if in_body && !excluded(element) {
+            blocks.extend(extract_blocks(element));
+        }
+    }
+    if !ended || !quality(&blocks) {
+        return Err(failure("incomplete"));
+    }
+    let ministry = root.select(&selector("#MinistryName")).next()
+        .and_then(|e| optional(Some(&e.text().collect::<Vec<_>>().join(" ")), 500));
+    let author = match ministry {
+        Some(name) if !name.to_ascii_lowercase().starts_with("pib") =>
+            Some(format!("{name}, Press Information Bureau")),
+        _ => Some("Press Information Bureau".into()),
+    };
+    Ok(Extracted {
+        title,
+        author,
+        language: Some("en".into()),
+        canonical: Some(base.clone()),
+        published: None,
+        modified: None,
+        blocks,
+        pictures: Vec::new(),
+    })
+}
 fn extract_html(html: &str, base: &Url, report_title: &str) -> Result<Extracted> {
     let doc = Html::parse_document(html);
     let structured = article_json(&doc).unwrap_or(Value::Null);
@@ -1139,6 +1331,9 @@ fn extract_html(html: &str, base: &Url, report_title: &str) -> Result<Extracted>
     }
     if restriction_text(&visible_text(doc.root_element())) {
         return Err(failure("restricted"));
+    }
+    if pib_release_id(base).is_some() {
+        return extract_pib_release(&doc, base, report_title, title);
     }
     let mut chosen = None;
     for selectors in [
@@ -1176,6 +1371,7 @@ fn extract_html(html: &str, base: &Url, report_title: &str) -> Result<Extracted>
         }
     }
     let mut pictures = dom_pictures(root, base, &structured);
+    promote_gov_uk_renditions(&doc, base, &mut pictures);
     if pictures.len() < MAX_IMAGES {
         if let Some(url) =
             metadata(&doc, &["og:image", "twitter:image"]).and_then(|s| picture_url(base, &s))
@@ -1518,6 +1714,9 @@ fn item_rights(
     }
     let host_ok = validate_url(&picture.url, &policy.image_hosts).is_ok();
     storage &= host_ok;
+    if policy.image_storage_requires_item_grant {
+        storage &= override_item.is_some_and(|v| v["storage_allowed"] == true);
+    }
     publication &= storage;
     if policy.image_requires_item_grant {
         publication &= override_item.is_some_and(|v| v["publication_allowed"] == true);
@@ -1531,6 +1730,16 @@ fn item_rights(
         json!({"source":picture.rights,"override":override_item}),
         credit,
     )
+}
+fn apply_item_alt(registry: &Value, policy: &Policy, picture: &mut Picture) {
+    let alt = registry
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["id"] == policy.id))
+        .and_then(|entry| entry["image_item_overrides"].get(picture.url.as_str()))
+        .and_then(|item| optional(item["alt"].as_str(), 500));
+    if let Some(alt) = alt {
+        picture.alt = Some(alt);
+    }
 }
 fn media_root() -> PathBuf {
     std::env::var_os("RED_LETTER_MEDIA_DIR")
@@ -1737,6 +1946,10 @@ async fn prepare_pictures(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     for picture in pictures.iter().take(MAX_IMAGES) {
         let (storage, publication, rights, credit) = item_rights(registry, policy, picture);
+        let mut picture = picture.clone();
+        if storage && publication {
+            apply_item_alt(registry, policy, &mut picture);
+        }
         let (asset, original_hash, outcome) = if storage {
             if tokio::time::Instant::now() >= deadline {
                 (None, None, "image_timeout".to_owned())
@@ -1763,7 +1976,7 @@ async fn prepare_pictures(
             (None, None, "private".to_owned())
         };
         prepared.push(PreparedPicture {
-            picture: picture.clone(),
+            picture,
             storage,
             publication,
             rights,
@@ -2410,6 +2623,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn robots_redirect_allows_only_allowlisted_https_canonical_host() {
+        let hosts = vec!["pib.gov.in".into(), "www.pib.gov.in".into()];
+        let base = Url::parse("https://pib.gov.in/robots.txt").unwrap();
+        assert_eq!(
+            canonical_robots_redirect(&base, "https://www.pib.gov.in/robots.txt", &hosts)
+                .unwrap().as_str(),
+            "https://www.pib.gov.in/robots.txt"
+        );
+        for location in [
+            "http://www.pib.gov.in/robots.txt",
+            "https://other.gov.in/robots.txt",
+            "https://www.pib.gov.in/robots.txt?x=1",
+            "https://www.pib.gov.in/robots.txt#fragment",
+            "https://user@www.pib.gov.in/robots.txt",
+            "https://www.pib.gov.in/other",
+            "/robots.txt",
+        ] {
+            assert!(canonical_robots_redirect(&base, location, &hosts).is_err(), "{location}");
+        }
+        assert!(canonical_robots_redirect(&base, "https://www.pib.gov.in/robots.txt", &hosts[..1]).is_err());
+        let www = Url::parse("https://www.pib.gov.in/robots.txt").unwrap();
+        assert!(canonical_robots_redirect(&www, base.as_str(), &hosts).is_err());
+    }
+
+    #[test]
+    fn pib_release_extracts_only_identified_english_body() {
+        let base = Url::parse("https://www.pib.gov.in/PressReleaseIframePage.aspx?PRID=2356883&reg=48&lang=2").unwrap();
+        let html = r#"<html><head><meta property="og:title" content="Advancing Poverty Reduction among Tribal Communities">
+            <meta property="og:url" content="www.pib.gov.in/Pressreleaseshare.aspx?PRID=2356883"></head>
+            <body><input id="hydpermid" value="2356883" type="hidden">
+            <div class="innner-page-main-about-us-content-right-part">
+            <div id="MinistryName">Ministry of Tribal Affairs</div>
+            <div><h1 id="Titleh2">Advancing Poverty Reduction among Tribal Communities</h1></div>
+            <div id="PrDateTime">30 DEC 2026</div>
+            <p>Government programmes have improved access to education and health services in communities across the region. The ministry said the latest figures show progress in several measures of living standards over the period covered by its report.</p>
+            <p>The report also describes efforts to improve access to basic infrastructure and employment. Officials said the figures draw on surveys conducted across rural and urban areas and cautioned that the results vary between regions.</p>
+            <p>Further information is available in the published report.</p>
+            <span id="ReleaseId">Release ID: 2356883</span>
+            <div id="second_t">Share this on social media</div></div>
+            <div id="PdfDiv">Duplicate PDF text</div></body></html>"#;
+        let result = extract_html(html, &base, "Advancing Poverty Reduction among Tribal Communities").unwrap();
+        assert_eq!(result.author.as_deref(), Some("Ministry of Tribal Affairs, Press Information Bureau"));
+        assert_eq!(result.blocks.len(), 3);
+        assert!(result.blocks.iter().all(|b| !b.text.contains("Share this") && !b.text.contains("Duplicate PDF")));
+        let wrong = Url::parse("https://www.pib.gov.in/PressReleaseIframePage.aspx?PRID=123&lang=2").unwrap();
+        assert!(extract_html(html, &wrong, "Advancing Poverty Reduction among Tribal Communities").is_err());
+        let hindi = Url::parse("https://www.pib.gov.in/PressReleaseIframePage.aspx?PRID=2356883&lang=1").unwrap();
+        assert!(pib_release_id(&hindi).is_none());
+    }
+
+    #[test]
     fn extracts_ordered_blocks_and_pairs_figures_with_their_own_captions() {
         let html = r#"
         <html lang="en"><head>
@@ -2652,11 +2916,36 @@ mod tests {
         assert!(body.contains("First") && body.contains("Second"));
     }
     #[test]
+    fn promotes_only_matching_gov_uk_lead_renditions() {
+        let doc = Html::parse_document(r#"<head>
+            <meta property="og:image" content="https://www.gov.uk/assets/default.png">
+            <meta property="og:image" content="https://assets.publishing.service.gov.uk/media/123456789012345678901234/s960_tree.jpg">
+            <meta property="og:image" content="https://elsewhere.example/media/123456789012345678901234/s960_other.jpg">
+            </head><main>
+            <figure><img src="https://assets.publishing.service.gov.uk/media/abcdefabcdefabcdefabcdef/s300_tree.jpg"><figcaption>Tree planting</figcaption></figure>
+            <figure><img src="https://assets.publishing.service.gov.uk/media/abcdefabcdefabcdefabcdef/s300_other.jpg"></figure>
+            </main>"#);
+        let root = doc.select(&selector("main")).next().unwrap();
+        let base = Url::parse("https://www.gov.uk/government/news/example").unwrap();
+        let mut pictures = dom_pictures(root, &base, &Value::Null);
+        promote_gov_uk_renditions(&doc, &base, &mut pictures);
+        assert_eq!(
+            pictures[0].url.as_str(),
+            "https://assets.publishing.service.gov.uk/media/123456789012345678901234/s960_tree.jpg"
+        );
+        assert_eq!(pictures[0].caption.as_deref(), Some("Tree planting"));
+        assert!(pictures[1].url.as_str().ends_with("/s300_other.jpg"));
+        let foreign = Url::parse("https://news.example.org/story").unwrap();
+        let mut pictures = dom_pictures(root, &foreign, &Value::Null);
+        promote_gov_uk_renditions(&doc, &foreign, &mut pictures);
+        assert!(pictures[0].url.as_str().ends_with("/s300_tree.jpg"));
+    }
+    #[test]
     fn item_grant_can_be_required_and_credit_override_is_explicit() {
         let registry = json!([{"id":"source","article_hosts":["news.example.org"],"image_hosts":["img.example.org"],
             "image_storage_allowed":true,"image_publication_allowed":true,
             "image_publication_requires_item_grant":true,
-            "image_item_overrides":{"https://img.example.org/a.jpg":{"publication_allowed":true,"credit":"Agency"}}}]);
+            "image_item_overrides":{"https://img.example.org/a.jpg":{"publication_allowed":true,"credit":"Agency","alt":"People planting a tree"}}}]);
         let policy = policy_from(&registry, "source").unwrap();
         let mut picture = Picture {
             url: Url::parse("https://img.example.org/a.jpg").unwrap(),
@@ -2671,14 +2960,60 @@ mod tests {
         let (_, allowed, _, credit) = item_rights(&registry, &policy, &picture);
         assert!(allowed);
         assert_eq!(credit.as_deref(), Some("Agency"));
+        apply_item_alt(&registry, &policy, &mut picture);
+        assert_eq!(picture.alt.as_deref(), Some("People planting a tree"));
         picture.url = Url::parse("https://img.example.org/b.jpg").unwrap();
         assert!(!item_rights(&registry, &policy, &picture).1);
+        picture.alt = None;
+        apply_item_alt(&registry, &policy, &mut picture);
+        assert!(picture.alt.is_none());
+    }
+    #[test]
+    fn storage_item_grants_are_independent_of_publication_grants() {
+        let mut registry = json!([{
+            "id":"source","article_hosts":["news.example.org"],"image_hosts":["img.example.org"],
+            "image_storage_allowed":true,"image_publication_allowed":true,
+            "image_publication_requires_item_grant":true,
+            "image_storage_requires_item_grant":true,
+            "image_item_overrides":{
+                "https://img.example.org/a.jpg":{"storage_allowed":true,"publication_allowed":true},
+                "https://img.example.org/b.jpg":{"storage_allowed":false,"publication_allowed":true},
+                "https://img.example.org/c.jpg":{"publication_allowed":true}
+            }
+        }]);
+        let policy = policy_from(&registry, "source").unwrap();
+        let mut picture = Picture {
+            url: Url::parse("https://img.example.org/a.jpg").unwrap(),
+            caption: None,
+            alt: None,
+            credit: None,
+            rights: json!({}),
+            provenance: "figure".into(),
+            width: None,
+            height: None,
+        };
+        let (storage, publication, _, _) = item_rights(&registry, &policy, &picture);
+        assert!(storage && publication);
+        for name in ["b", "c", "d"] {
+            picture.url = Url::parse(&format!("https://img.example.org/{name}.jpg")).unwrap();
+            let (storage, publication, _, _) = item_rights(&registry, &policy, &picture);
+            assert!(!storage && !publication);
+        }
+        registry[0].as_object_mut().unwrap().remove("image_storage_requires_item_grant");
+        let legacy_policy = policy_from(&registry, "source").unwrap();
+        assert_ne!(policy.version, legacy_policy.version);
+        let (storage, publication, _, _) = item_rights(&registry, &legacy_policy, &picture);
+        assert!(storage && !publication);
+        registry[0]["image_storage_requires_item_grant"] = json!("true");
+        assert!(policy_from(&registry, "source").is_err());
     }
     #[test]
     fn rejects_malformed_item_permissions() {
         for invalid in [
             json!({"publication_allowed":"false"}),
             json!({"storage_allowed":null}),
+            json!({"alt":"x".repeat(501)}),
+            json!({"alt":false}),
             json!(true),
         ] {
             let registry = json!([{"id":"source","image_item_overrides":{"https://img.example.org/a.jpg":invalid}}]);

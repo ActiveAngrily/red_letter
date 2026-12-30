@@ -92,7 +92,7 @@ The bundled registry supports headline and description discovery. Metadata embed
 
 Full-source work requires explicit `body_retrieval_allowed`, `body_model_allowed` and `article_evidence_allowed` grants and an `article_hosts` allowlist. Missing grants default to false. An optional `content_api_url_template` may use `{url}` for the encoded article URL and `{path}` for its path. API hosts must also be allowed. `request_interval_seconds` defaults to 2 and `snapshot_max_age_seconds` defaults to 1,200. Set `primary_source: true` only for vetted sources suitable for a narrowly attributed primary-source story. Discovery rights and legacy `public_reuse` and `synthesis_allowed` flags do not grant full-body evidence permission.
 
-Image storage and publication require `image_storage_allowed`, `image_publication_allowed` and an `image_hosts` allowlist. Set `image_publication_requires_item_grant: true` to require an item-level grant. `image_item_overrides` is an object keyed by the exact image URL, with optional `storage_allowed`, `publication_allowed` and `credit` fields. Overrides can restrict source grants and cannot expand them. Image rights metadata can also prevent publication. Review all grants for the intended use before enabling a source.
+Image storage and publication require `image_storage_allowed`, `image_publication_allowed` and an `image_hosts` allowlist. Set `image_storage_requires_item_grant: true` or `image_publication_requires_item_grant: true` to require explicit item-level grants for storage and publication respectively. `image_item_overrides` is an object keyed by the exact image URL, with optional `storage_allowed`, `publication_allowed`, `credit` and `alt` fields. Overrides can restrict source grants and cannot expand them. Image rights metadata can also prevent publication. Review all grants for the intended use before enabling a source.
 
 PostgreSQL stores extracted text, image provenance and publication references. The media volume holds permitted original files and optimized JPEG copies. The reader serves eligible assets referenced by current published articles. Static extraction can hold inaccessible or incomplete sources for alternate evidence.
 
@@ -107,6 +107,112 @@ bash backend/checks/newsroom-smoke.sh
 It uses fictional source snapshots and a local model fixture to exercise clustering, commissions, writer evidence, image provenance, private staging, publication and withdrawal. Set `RED_LETTER_SMOKE_BUILD=0` to reuse the current image. Set `RED_LETTER_SMOKE_KEEP=1` to retain the disposable project after success.
 
 The earlier RSS preview commands remain available through the `news` service, for example `docker compose --profile news run --rm --no-deps news news-status`. Their settings and output belong to the legacy preview workflow. See the [newsroom architecture](../product-spec/NEWSROOM-ARCHITECTURE.md) for production evaluation criteria.
+
+## Optional local news edition on Apple silicon
+
+The [local configuration](local-news.env) selects a separate Compose project and ports, a [scoped source registry](feeds.local-news.json), and host-based models. Run these commands from the repository root on an Apple silicon Mac with Docker Desktop and Python 3.12. Generate `.env` as described above if it does not exist.
+
+### Prepare the models
+
+Create a virtual environment and install the pinned dependencies.
+
+```sh
+python3.12 -m venv backend/.venv
+backend/.venv/bin/python -m pip install -r backend/local-models.requirements.txt
+```
+
+Download the quantized MiniLM ONNX model and Qwen3 4-bit weights from Hugging Face. The first run resolves each repository to a commit and records it in the ignored model directory. Keep that manifest to reproduce the same downloads on another machine.
+
+```sh
+backend/.venv/bin/python - <<'PY'
+import json
+import shutil
+from pathlib import Path
+from huggingface_hub import HfApi, hf_hub_download
+
+root = Path("backend/.local-models")
+root.mkdir(parents=True, exist_ok=True)
+manifest = root / "revisions.json"
+repos = ["sentence-transformers/all-MiniLM-L6-v2",
+         "mlx-community/Qwen3-4B-Instruct-2507-4bit"]
+if manifest.exists():
+    revisions = json.loads(manifest.read_text())
+else:
+    revisions = {repo: HfApi().model_info(repo).sha for repo in repos}
+    manifest.write_text(json.dumps(revisions, indent=2) + "\n")
+files = {
+    repos[0]: {"onnx/model_quint8_avx2.onnx": "mini/model.onnx",
+               "tokenizer.json": "mini/tokenizer.json"},
+    repos[1]: {name: "qwen/" + name for name in (
+        "config.json", "generation_config.json", "chat_template.jinja",
+        "model.safetensors", "model.safetensors.index.json",
+        "tokenizer.json", "tokenizer_config.json")},
+}
+for repo, mapping in files.items():
+    for remote, local in mapping.items():
+        target = root / local
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source = hf_hub_download(repo, remote, revision=revisions[repo])
+        shutil.copyfile(source, target)
+PY
+```
+
+Start the two loopback services in separate terminals. The first provides embeddings on port 18624 and the second provides editorial inference on port 18625. Keep both running while the newsroom uses them.
+
+```sh
+backend/.venv/bin/python backend/checks/local-models.py backend/.local-models 18624 --embedding-only
+```
+
+```sh
+backend/.venv/bin/python backend/checks/local-models.py backend/.local-models 18625
+```
+
+Compose reaches the host through `host.docker.internal`. The HTTP exceptions in the local environment file are for these keyless local endpoints. Use HTTPS and appropriate credentials for remote deployments.
+
+### Review the source grants
+
+The registry contains official [PIB](https://www.pib.gov.in/ViewRss.aspx?lang=1&reg=3), [NASA](https://www.nasa.gov/rss-feeds/), [UK Government](https://www.gov.uk/search/news-and-communications), and [Federal Reserve](https://www.federalreserve.gov/feeds/feeds.htm) feeds. Review the [PIB copyright policy](https://www.pib.gov.in/content/102_2_Copyright-Policy.aspx?lang=1&reg=48), [NASA media guidance](https://www.nasa.gov/nasa-brand-center/images-and-media/), [Open Government Licence](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/), and [Federal Reserve disclaimer](https://www.federalreserve.gov/disclaimer.htm) for the intended use. The registry marks these sources for narrowly attributed primary-source coverage with explicit text grants.
+
+Two exact UK Government photo URLs have item-level storage and publication grants, credits and alternative text. `image_storage_requires_item_grant` and `image_publication_requires_item_grant` keep other photos ineligible even when their host is allowed. Check each grant and any third-party rights before expanding the registry.
+
+### Run and review a launch
+
+Use both environment files on every Compose command. This shell function also includes the frontend configuration.
+
+```sh
+local_news_compose() {
+  docker compose --env-file .env --env-file backend/local-news.env \
+    -f compose.yaml -f compose.frontend.yaml --profile news "$@"
+}
+local_news_compose up --build -d --wait db migrate reader publisher scheduler frontend
+local_news_compose run --rm --no-deps news newsroom-poll --force
+local_news_compose run --rm --no-deps news newsroom-cluster
+local_news_compose run --rm --no-deps news newsroom-editor --launch
+local_news_compose run --rm --no-deps news newsroom-writer
+local_news_compose run --rm --no-deps news newsroom-status
+```
+
+The configuration starts in shadow mode and targets 12 assignments per issue. The compact local model adapter is intended for attributed primary-source coverage. It has limited editorial accuracy, so review draft evidence and editorial decisions before publishing, and configure stronger role-specific endpoints for unattended publication. Inspect approved drafts and their evidence references with the database command below.
+
+```sh
+local_news_compose exec -T db psql -U postgres -d red_letter -x -c \
+  "SELECT d.id, d.article, d.entry, r.result FROM newsroom_drafts d
+   JOIN newsroom_reviews r ON r.draft_id = d.id WHERE r.decision = 'approve'
+   ORDER BY d.created_at DESC;"
+```
+
+The explicit `--launch` option lets the editor and stage use evidence available during the current UTC slot. Normal worker scheduling keeps its usual cutoff. Launch still requires approved articles and a complete set of seven sections.
+
+After review, enable publication for the scheduler and the staging command, then ask the scheduler to activate the staged edition.
+
+```sh
+RED_LETTER_NEWSROOM_MODE=publish local_news_compose up -d --force-recreate scheduler
+RED_LETTER_NEWSROOM_MODE=publish local_news_compose run --rm --no-deps news newsroom-stage --launch
+RED_LETTER_NEWSROOM_MODE=publish local_news_compose exec scheduler red-letter scheduler --once
+curl http://127.0.0.1:18870/v1/editions/current
+```
+
+If any section lacks eligible material, staging remains held. Inspect `newsroom-status` and address the missing coverage before retrying. The reader is at http://127.0.0.1:18870 and the frontend at http://127.0.0.1:3000. The launch uses the current 00:00 or 12:00 UTC slot and cannot replace an edition already published for that slot. Run continuous polling, clustering, drafting and review with `local_news_compose up -d news` in shadow mode. To activate automatic publication after editorial evaluation, set publish mode consistently for the worker and scheduler.
 
 ## Import a prior export
 

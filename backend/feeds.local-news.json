@@ -1,0 +1,297 @@
+[
+  {
+    "id": "india-pib",
+    "publisher": "PIB",
+    "section": "india",
+    "url": "https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3&reg=48",
+    "source_page": "https://www.pib.gov.in/ViewRss.aspx?lang=1&reg=3",
+    "default_offset": "+0530",
+    "public_reuse": false,
+    "synthesis_allowed": true,
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "article_hosts": [
+      "www.pib.gov.in",
+      "pib.gov.in"
+    ],
+    "headline_terms": [
+      "medical faculty",
+      "poverty reduction",
+      "limestone block",
+      "avalanch",
+      "national highway",
+      "flight-test",
+      "launches",
+      "census",
+      "exports",
+      "railways"
+    ],
+    "terms_url": "https://www.pib.gov.in/content/102_2_Copyright-Policy.aspx?lang=1&reg=48"
+  },
+  {
+    "id": "nasa",
+    "publisher": "NASA",
+    "section": "tech",
+    "url": "https://www.nasa.gov/feed/",
+    "source_page": "https://www.nasa.gov/rss-feeds/",
+    "public_reuse": false,
+    "synthesis_allowed": true,
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "article_hosts": [
+      "www.nasa.gov",
+      "science.nasa.gov"
+    ],
+    "headline_terms": [
+      "accords",
+      "satellite",
+      "counting down",
+      "contract",
+      "mission",
+      "telescope",
+      "orion a"
+    ],
+    "terms_url": "https://www.nasa.gov/nasa-brand-center/images-and-media/"
+  },
+  {
+    "id": "uk-sports-policy",
+    "publisher": "UK Government",
+    "section": "sports",
+    "url": "https://www.gov.uk/search/news-and-communications.atom?keywords=sport",
+    "source_page": "https://www.gov.uk/search/news-and-communications?keywords=sport",
+    "headline_terms": [
+      "sport",
+      "football",
+      "stadium",
+      "olympic",
+      "athletes"
+    ],
+    "synthesis_allowed": true,
+    "public_reuse": false,
+    "terms_url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "independence_group": "uk-government",
+    "article_hosts": [
+      "www.gov.uk"
+    ],
+    "image_hosts": [
+      "assets.publishing.service.gov.uk"
+    ],
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "image_publication_requires_item_grant": true,
+    "image_item_overrides": {},
+    "image_storage_requires_item_grant": true
+  },
+  {
+    "id": "uk-museums",
+    "publisher": "UK Government",
+    "section": "culture",
+    "url": "https://www.gov.uk/search/news-and-communications.atom?keywords=culture",
+    "source_page": "https://www.gov.uk/search/news-and-communications?keywords=culture",
+    "headline_terms": [
+      "museum",
+      "masterpiece",
+      "gallery",
+      "heritage",
+      "treasure",
+      "artwork",
+      "ancient",
+      "art ",
+      "theatre",
+      "cinema",
+      "heathrow",
+      "heritage",
+      "journalism",
+      "film"
+    ],
+    "synthesis_allowed": true,
+    "public_reuse": false,
+    "terms_url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "independence_group": "uk-government",
+    "article_hosts": [
+      "www.gov.uk"
+    ],
+    "image_hosts": [
+      "assets.publishing.service.gov.uk"
+    ],
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "image_publication_requires_item_grant": true,
+    "image_item_overrides": {},
+    "image_storage_requires_item_grant": true
+  },
+  {
+    "id": "uk-news-politics",
+    "publisher": "UK Government",
+    "section": "politics",
+    "url": "https://www.gov.uk/search/news-and-communications.atom",
+    "source_page": "https://www.gov.uk/search/news-and-communications",
+    "headline_terms": [
+      "government confirms",
+      "prison",
+      "forest",
+      "households access",
+      "great british energy",
+      "cold health"
+    ],
+    "synthesis_allowed": true,
+    "public_reuse": false,
+    "terms_url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "independence_group": "uk-government",
+    "article_hosts": [
+      "www.gov.uk"
+    ],
+    "image_hosts": [
+      "assets.publishing.service.gov.uk"
+    ],
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
+    "image_publication_requires_item_grant": true,
+    "image_item_overrides": {
+      "https://assets.publishing.service.gov.uk/media/6b339b03bacb43d6dfd3dc99/s960_Environment_Secretary_Dame_Angela_Eagle_with_Nature_Minister_Jenny_Riddell-Carpenter_planting_the_first_tree_at_the_second_new_national_forest_in_Bedfordshire_in_November_2026.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "credit": "Department for Environment, Food & Rural Affairs. Contains public sector information licensed under the Open Government Licence v3.0 (https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).",
+        "alt": "Dame Angela Eagle and Jenny Riddell-Carpenter at a tree planting in Bedfordshire."
+      },
+      "https://assets.publishing.service.gov.uk/media/6b3394dae3205dbf74fe28b7/s960_Gantry_Prison.jpg": {
+        "storage_allowed": true,
+        "publication_allowed": true,
+        "credit": "Ministry of Justice. Contains public sector information licensed under the Open Government Licence v3.0 (https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).",
+        "alt": "A multi-storey prison accommodation building with an exterior walkway."
+      }
+    },
+    "image_storage_requires_item_grant": true
+  },
+  {
+    "id": "uk-news-world",
+    "publisher": "UK Government",
+    "section": "world",
+    "url": "https://www.gov.uk/search/news-and-communications.atom",
+    "source_page": "https://www.gov.uk/search/news-and-communications",
+    "headline_terms": [
+      "uk government position",
+      "uk statement",
+      "foreign secretary",
+      "humanitarian",
+      "peacekeeping"
+    ],
+    "synthesis_allowed": true,
+    "public_reuse": false,
+    "terms_url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "independence_group": "uk-government",
+    "article_hosts": [
+      "www.gov.uk"
+    ],
+    "image_hosts": [
+      "assets.publishing.service.gov.uk"
+    ],
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "image_publication_requires_item_grant": true,
+    "image_item_overrides": {},
+    "image_storage_requires_item_grant": true
+  },
+  {
+    "id": "uk-news-business",
+    "publisher": "UK Government",
+    "section": "business",
+    "url": "https://www.gov.uk/search/news-and-communications.atom",
+    "source_page": "https://www.gov.uk/search/news-and-communications",
+    "headline_terms": [
+      "employment",
+      "tax returns",
+      "trade deal",
+      "investment",
+      "manufacturing",
+      "economy",
+      "exports"
+    ],
+    "synthesis_allowed": true,
+    "public_reuse": false,
+    "terms_url": "https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/",
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "independence_group": "uk-government",
+    "article_hosts": [
+      "www.gov.uk"
+    ],
+    "image_hosts": [
+      "assets.publishing.service.gov.uk"
+    ],
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "image_publication_requires_item_grant": true,
+    "image_item_overrides": {},
+    "image_storage_requires_item_grant": true
+  },
+  {
+    "id": "fed",
+    "publisher": "Federal Reserve Board",
+    "section": "business",
+    "url": "https://www.federalreserve.gov/feeds/press_all.xml",
+    "source_page": "https://www.federalreserve.gov/feeds/feeds.htm",
+    "public_reuse": false,
+    "synthesis_allowed": true,
+    "primary_source": true,
+    "body_retrieval_allowed": true,
+    "body_model_allowed": true,
+    "article_evidence_allowed": true,
+    "embedding_allowed": true,
+    "policy_version": "2026-12-text1",
+    "snapshot_max_age_seconds": 7200,
+    "article_hosts": [
+      "www.federalreserve.gov"
+    ],
+    "terms_url": "https://www.federalreserve.gov/disclaimer.htm",
+    "headline_terms": [
+      "asset-size thresholds",
+      "capital requirement",
+      "FOMC statement",
+      "banking regulations"
+    ]
+  }
+]

@@ -447,9 +447,13 @@ fn validate_decision(d: &Value, candidate: &Value, cutoff: DateTime<Utc>) -> Res
         "primaryReportId":primary.as_ref().map(|p|&p.0),"primaryClaimType":primary.as_ref().map(|p|&p.1)}),
     ))
 }
-async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
+async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     let now = Utc::now();
-    let cutoff = if current { slot(now) } else { next_slot(now) };
+    let edition_slot = if current || launch { slot(now) } else { next_slot(now) };
+    let cutoff = if launch { now } else { edition_slot };
+    // Launch work may retrieve sources until the end of this slot. Staging
+    // independently checks every evidence timestamp against its own cutoff.
+    let deadline = if launch { next_slot(now) } else { cutoff };
     let target = number(
         "RED_LETTER_EDITOR_TARGET",
         number("RED_LETTER_ARTICLE_TARGET", 100, 1, 1000),
@@ -461,17 +465,17 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
          ON a.id=v.assignment_id AND a.current_version=v.version
          WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') AND v.kind <> 'urgent'",
     )
-    .bind(cutoff)
+    .bind(edition_slot)
     .fetch_one(pool)
     .await?;
     let remaining = target.saturating_sub(occupied as usize);
     let urgent_budget = number("RED_LETTER_URGENT_TARGET", 5, 0, 100);
     let urgent_used: i64 = sqlx::query_scalar("SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
         ON a.id=v.assignment_id AND a.current_version=v.version WHERE v.kind='urgent' AND v.edition_slot=$1
-        AND v.status NOT IN ('held','superseded')").bind(cutoff).fetch_one(pool).await?;
+        AND v.status NOT IN ('held','superseded')").bind(edition_slot).fetch_one(pool).await?;
     let urgent_remaining = urgent_budget.saturating_sub(urgent_used as usize);
     if remaining == 0 && urgent_remaining == 0 {
-        return Ok(json!({"state":"target_reached","editionSlot":timestamp(cutoff)}));
+        return Ok(json!({"state":"target_reached","editionSlot":timestamp(edition_slot)}));
     }
     let prior: Vec<(String, String, String, i32, String)> = sqlx::query_as(
         "SELECT a.cluster_id,a.angle_key,v.cluster_snapshot_id,a.current_version,v.status
@@ -483,9 +487,11 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
     let considered: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT detail->>'snapshotId' FROM newsroom_events
          WHERE event='editor_decision' AND detail->>'editionSlot'=$1
-           AND detail->>'decision' IN ('commission','defer','request_sources','dismiss')",
+           AND detail->>'decision' IN ('commission','defer','request_sources','dismiss')
+           AND COALESCE((detail->>'launch')::boolean,false)=$2",
     )
-    .bind(timestamp(cutoff))
+    .bind(timestamp(edition_slot))
+    .bind(launch)
     .fetch_all(pool)
     .await?;
     let considered: HashSet<_> = considered.into_iter().collect();
@@ -517,15 +523,15 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
         }
     }
     if candidates.is_empty() {
-        return Ok(json!({"state":"no_candidates","editionSlot":timestamp(cutoff)}));
+        return Ok(json!({"state":"no_candidates","editionSlot":timestamp(edition_slot)}));
     }
     let counts: Vec<(String,i64)> = sqlx::query_as(
         "SELECT s,count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
          ON a.id=v.assignment_id AND a.current_version=v.version CROSS JOIN LATERAL unnest(v.sections) s
          WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') GROUP BY s"
-    ).bind(cutoff).fetch_all(pool).await?;
+    ).bind(edition_slot).fetch_all(pool).await?;
     let counts: HashMap<_, _> = counts.into_iter().collect();
-    let input = json!({"role":"editor","editionSlot":timestamp(cutoff),"cutoff":timestamp(cutoff),
+    let input = json!({"role":"editor","editionSlot":timestamp(edition_slot),"cutoff":timestamp(cutoff),
         "mode":mode()?,"target":target,"remaining":remaining,"urgentRemaining":urgent_remaining,"sections":SECS,"sectionCounts":counts,
         "sectionTarget":(target+6)/7,"priorCoverage":prior.iter().filter(|p| candidates.iter().any(|c| c["id"] == p.0))
             .map(|(c,a,s,v,status)| json!({"clusterId":c,"angleKey":a,"snapshotId":s,"version":v,"status":status})).collect::<Vec<_>>(),
@@ -559,13 +565,13 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
          ON a.id=v.assignment_id AND a.current_version=v.version
          WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') AND v.kind <> 'urgent'",
     )
-    .bind(cutoff)
+    .bind(edition_slot)
     .fetch_one(&mut *tx)
     .await?;
     let mut room = target.saturating_sub(occupied as usize);
     let urgent_used: i64 = sqlx::query_scalar("SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
         ON a.id=v.assignment_id AND a.current_version=v.version WHERE v.kind='urgent' AND v.edition_slot=$1
-        AND v.status NOT IN ('held','superseded')").bind(cutoff).fetch_one(&mut *tx).await?;
+        AND v.status NOT IN ('held','superseded')").bind(edition_slot).fetch_one(&mut *tx).await?;
     let mut urgent_room = urgent_budget.saturating_sub(urgent_used as usize);
     prepared.sort_by_key(|(_, v)| {
         std::cmp::Reverse(v.as_ref().and_then(|c| c["priority"].as_i64()).unwrap_or(0))
@@ -580,7 +586,7 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
                 None,
                 "editor_decision",
                 &json!({"clusterId":cluster,"snapshotId":decision["snapshotId"],
-                "editionSlot":timestamp(cutoff),"decision":decision["decision"]}),
+                "editionSlot":timestamp(edition_slot),"launch":launch,"decision":decision["decision"]}),
             )
             .await?;
             continue;
@@ -617,8 +623,8 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
         }
         let section = sections(&c["sections"])?;
         sqlx::query("INSERT INTO newsroom_assignment_versions(assignment_id,version,cluster_snapshot_id,edition_slot,deadline,kind,priority,sections,commission,status)
-            VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,'commissioned')")
-            .bind(&assignment).bind(version).bind(c["snapshotId"].as_str().unwrap()).bind(cutoff)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'commissioned')")
+            .bind(&assignment).bind(version).bind(c["snapshotId"].as_str().unwrap()).bind(edition_slot).bind(deadline)
             .bind(c["kind"].as_str().unwrap()).bind(c["priority"].as_i64().unwrap() as i32).bind(&section).bind(&c)
             .execute(&mut *tx).await?;
         let selected = strings(&c["selectedReportIds"], 6)?;
@@ -639,7 +645,7 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
             Some(&key),
             "editor_decision",
             &json!({"clusterId":cluster,"snapshotId":c["snapshotId"],
-            "editionSlot":timestamp(cutoff),"decision":"commission"}),
+            "editionSlot":timestamp(edition_slot),"launch":launch,"decision":"commission"}),
         )
         .await?;
         if c["kind"] != "urgent" {
@@ -650,7 +656,7 @@ async fn editor(pool: &PgPool, current: bool) -> Result<Value> {
         commissioned += 1;
     }
     tx.commit().await?;
-    Ok(json!({"state":"complete","commissioned":commissioned,"editionSlot":timestamp(cutoff)}))
+    Ok(json!({"state":"complete","commissioned":commissioned,"editionSlot":timestamp(edition_slot)}))
 }
 
 struct Job {
@@ -1410,7 +1416,7 @@ async fn roll_forward_job(pool: &PgPool, job: &Job, reason: &str) -> Result<()> 
 }
 async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
     let row: Option<(String, i32, Value, DateTime<Utc>, Option<Value>, Value)> = sqlx::query_as(
-        "SELECT a.article_id,a.current_version,v.commission,v.edition_slot,v.evidence,v.failures
+        "SELECT a.article_id,a.current_version,v.commission,v.deadline,v.evidence,v.failures
          FROM newsroom_assignments a JOIN newsroom_assignment_versions v ON v.assignment_id=a.id
          WHERE a.id=$1 AND v.version=$2",
     )
@@ -1462,10 +1468,21 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
         .bind(&job.assignment).bind(job.version).bind(json!(packs.iter().map(|p| &p["snapshotId"]).collect::<Vec<_>>())).bind(&failures).execute(&mut *tx).await?;
     tx.commit().await?;
     let sources = model_sources(&packs);
-    let mut previous_review = failures
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .map(|a| json!(a));
+    // Preserve deterministic rejection feedback across a resumed writer job.
+    // Retrieval failures are reported independently in the writer input.
+    let last_rejection: Option<Value> = sqlx::query_scalar(
+        "SELECT detail FROM newsroom_events
+         WHERE job_key=$1 AND event='deterministic_rejection' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&job.key)
+    .fetch_optional(pool)
+    .await?;
+    let mut previous_review = last_rejection.clone().or_else(|| {
+        failures
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(|a| json!(a))
+    });
     let max_drafts = number("RED_LETTER_WRITER_DRAFTS", 3, 1, 10) as i32;
     loop {
         owned(pool, job).await?;
@@ -1483,7 +1500,11 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
                     return Ok(());
                 }
                 Some("rewrite") => {
-                    previous_review = review;
+                    previous_review = if let Some(rejection) = &last_rejection {
+                        Some(json!({"review":review,"previousAttempt":rejection}))
+                    } else {
+                        review
+                    };
                     attempt = n + 1;
                 }
                 None => {
@@ -2193,7 +2214,7 @@ async fn sync_publications(pool: &PgPool) -> Result<()> {
         .bind(current).bind(current).execute(pool).await?;
     Ok(())
 }
-async fn inventory(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Vec<InventoryItem>> {
+async fn inventory(pool: &PgPool, cutoff: DateTime<Utc>, through_slot: DateTime<Utc>) -> Result<Vec<InventoryItem>> {
     let mut out = Vec::new();
     let mut used = HashSet::new();
     let private: Vec<(String,i32,i32,Value)> = sqlx::query_as(
@@ -2204,7 +2225,7 @@ async fn inventory(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Vec<Inventory
          WHERE d.attempt=(SELECT max(x.attempt) FROM newsroom_drafts x WHERE x.assignment_id=d.assignment_id AND x.version=d.version)
            AND v.status IN ('ready','staged') AND v.edition_slot <= $1
          ORDER BY v.priority DESC,v.updated_at DESC,a.id LIMIT 1000"
-    ).bind(cutoff).fetch_all(pool).await?;
+    ).bind(through_slot).fetch_all(pool).await?;
     for (assignment, version, priority, entry) in private {
         if !usable_entry(pool, &entry, cutoff).await? {
             continue;
@@ -2365,16 +2386,32 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
     }
     Value::Object(result)
 }
-async fn stage_at(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Value> {
+async fn stage_at(pool: &PgPool, edition_slot: DateTime<Utc>, launch_cutoff: Option<DateTime<Utc>>) -> Result<Value> {
+    let cutoff = launch_cutoff.unwrap_or(edition_slot);
     let occupied: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editions WHERE scheduled_at=$1)")
-            .bind(cutoff)
+            .bind(edition_slot)
             .fetch_one(pool)
             .await?;
     if occupied {
-        return Ok(json!({"state":"published","editionSlot":timestamp(cutoff)}));
+        return Ok(json!({"state":"published","editionSlot":timestamp(edition_slot)}));
     }
-    let inventory = inventory(pool, cutoff).await?;
+    if launch_cutoff.is_none() {
+        let staged_launch: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM staged_editions
+             WHERE scheduled_at=$1 AND (bundle -> -1) ? 'launchCutoff')",
+        )
+        .bind(edition_slot)
+        .fetch_one(pool)
+        .await?;
+        if staged_launch {
+            return Ok(json!({"state":"staged","editionSlot":timestamp(edition_slot),"replayed":true}));
+        }
+    }
+    // A launch can use already approved work commissioned for the upcoming
+    // slot, provided its evidence is available by the launch cutoff.
+    let through_slot = if launch_cutoff.is_some() { next_slot(edition_slot) } else { edition_slot };
+    let inventory = inventory(pool, cutoff, through_slot).await?;
     let missing: Vec<_> = SECS
         .iter()
         .copied()
@@ -2386,20 +2423,20 @@ async fn stage_at(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Value> {
             })
         })
         .collect();
-    let edition_id = issue_id(cutoff);
+    let edition_id = issue_id(edition_slot);
     if !missing.is_empty() {
         sqlx::query(
             "INSERT INTO newsroom_edition_plans(slot,id,state,detail) VALUES($1,$2,'held',$3)
             ON CONFLICT(slot) DO UPDATE SET state='held',detail=EXCLUDED.detail,updated_at=now()
             WHERE newsroom_edition_plans.state <> 'staged'",
         )
-        .bind(cutoff)
+        .bind(edition_slot)
         .bind(&edition_id)
         .bind(json!({"missingSections":missing}))
         .execute(pool)
         .await?;
         return Ok(
-            json!({"state":"held","editionSlot":timestamp(cutoff),"missingSections":missing}),
+            json!({"state":"held","editionSlot":timestamp(edition_slot),"missingSections":missing}),
         );
     }
     let cards: Vec<_> = inventory.iter().map(inventory_card).collect();
@@ -2416,16 +2453,16 @@ async fn stage_at(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Value> {
     );
     let prior: Option<(String, Value)> =
         sqlx::query_as("SELECT state,detail FROM newsroom_edition_plans WHERE slot=$1")
-            .bind(cutoff)
+            .bind(edition_slot)
             .fetch_optional(pool)
             .await?;
     if prior
         .as_ref()
         .is_some_and(|(state, detail)| state == "staged" && detail["inventoryHash"] == fingerprint)
     {
-        return Ok(json!({"state":"staged","editionSlot":timestamp(cutoff),"replayed":true}));
+        return Ok(json!({"state":"staged","editionSlot":timestamp(edition_slot),"replayed":true}));
     }
-    let input = json!({"role":"edition","editionSlot":timestamp(cutoff),"cutoff":timestamp(cutoff),
+    let input = json!({"role":"edition","editionSlot":timestamp(edition_slot),"cutoff":timestamp(cutoff),
         "inventory":cards,"sections":SECTIONS});
     let response = model_call(pool, "edition", None, &input).await?;
     let (groups, source) = match check_layout(&response["groupsBySection"], &inventory) {
@@ -2433,7 +2470,7 @@ async fn stage_at(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Value> {
         Err(_) => (fallback_layout(&inventory), "fallback"),
     };
     let references = check_layout(&groups, &inventory)?;
-    let edition = json!({"id":edition_id,"scheduledAt":timestamp(cutoff),"groupsBySection":groups});
+    let edition = json!({"id":edition_id,"scheduledAt":timestamp(edition_slot),"groupsBySection":groups});
     let edition = Contract::new(true)?
         .normalize("EditionInput", edition)
         .map_err(|_| anyhow::anyhow!("Edition contract rejected layout"))?;
@@ -2446,19 +2483,19 @@ async fn stage_at(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Value> {
         })
         .filter_map(|item| item.entry.clone())
         .collect();
-    let replayed = publication::stage_bundle(pool, &edition, &entries)
+    let replayed = publication::stage_bundle(pool, &edition, &entries, launch_cutoff)
         .await
         .map_err(|e| anyhow::anyhow!("Edition held: {}", e.1["message"]))?;
     let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO newsroom_edition_plans(slot,id,state,layout,detail) VALUES($1,$2,'staged',$3,$4)
         ON CONFLICT(slot) DO UPDATE SET state='staged',layout=EXCLUDED.layout,detail=EXCLUDED.detail,updated_at=now()")
-        .bind(cutoff).bind(&edition_id).bind(&edition).bind(json!({"inventoryHash":fingerprint,"layoutSource":source}))
+        .bind(edition_slot).bind(&edition_id).bind(&edition).bind(json!({"inventoryHash":fingerprint,"layoutSource":source,"launchCutoff":launch_cutoff.map(timestamp)}))
         .execute(&mut *tx).await?;
     sqlx::query(
         "UPDATE newsroom_assignment_versions SET status='ready',updated_at=now()
         WHERE edition_slot=$1 AND status='staged'",
     )
-    .bind(cutoff)
+    .bind(edition_slot)
     .execute(&mut *tx)
     .await?;
     for item in &inventory {
@@ -2467,9 +2504,9 @@ async fn stage_at(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Value> {
                 .as_str()
                 .is_some_and(|id| references.contains(id))
             {
-                sqlx::query("UPDATE newsroom_assignment_versions SET status='staged',edition_slot=$3,deadline=$3,updated_at=now()
+                sqlx::query("UPDATE newsroom_assignment_versions SET status='staged',edition_slot=$3,deadline=$4,updated_at=now()
                     WHERE assignment_id=$1 AND version=$2 AND status IN ('ready','staged')")
-                    .bind(assignment).bind(version).bind(cutoff).execute(&mut *tx).await?;
+                    .bind(assignment).bind(version).bind(edition_slot).bind(cutoff).execute(&mut *tx).await?;
             }
         }
     }
@@ -2478,29 +2515,32 @@ async fn stage_at(pool: &PgPool, cutoff: DateTime<Utc>) -> Result<Value> {
         None,
         None,
         "edition_staged",
-        &json!({"slot":timestamp(cutoff),"layoutSource":source,
+        &json!({"slot":timestamp(edition_slot),"layoutSource":source,
         "newArticles":entries.len(),"references":references.len()}),
     )
     .await?;
     tx.commit().await?;
     Ok(
-        json!({"state":"staged","editionSlot":timestamp(cutoff),"id":edition_id,"newArticles":entries.len(),"replayed":replayed}),
+        json!({"state":"staged","editionSlot":timestamp(edition_slot),"id":edition_id,"newArticles":entries.len(),"replayed":replayed}),
     )
 }
 
-async fn stage(pool: &PgPool, current: bool) -> Result<Value> {
+async fn stage(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     if mode()? != "publish" {
         return Ok(json!({"state":"shadow","staged":false}));
     }
     sync_publications(pool).await?;
     let now = Utc::now();
     let current_slot = slot(now);
+    if launch {
+        return stage_at(pool, current_slot, Some(now)).await;
+    }
     if current {
-        return stage_at(pool, current_slot).await;
+        return stage_at(pool, current_slot, None).await;
     }
     // Work on the upcoming issue even while the current slot remains held.
-    let current_result = stage_at(pool, current_slot).await;
-    let next_result = stage_at(pool, next_slot(now)).await;
+    let current_result = stage_at(pool, current_slot, None).await;
+    let next_result = stage_at(pool, next_slot(now), None).await;
     match (current_result, next_result) {
         (Ok(current), Ok(next)) => Ok(json!({"current":current,"next":next})),
         (Err(error), Ok(next)) => {
@@ -2547,7 +2587,7 @@ async fn once(pool: &PgPool, skip_poll: bool, current: bool) -> Result<()> {
     if let Err(e) = result {
         errors.push(format!("cluster: {e:#}"));
     }
-    let result = editor(pool, current).await;
+    let result = editor(pool, current, false).await;
     print_result("editor", &result);
     if let Err(e) = result {
         errors.push(format!("editor: {e:#}"));
@@ -2560,7 +2600,7 @@ async fn once(pool: &PgPool, skip_poll: bool, current: bool) -> Result<()> {
     if let Err(e) = result {
         errors.push(format!("writer: {e:#}"));
     }
-    let result = stage(pool, current).await;
+    let result = stage(pool, current, false).await;
     print_result("stage", &result);
     if let Err(e) = result {
         errors.push(format!("stage: {e:#}"));
@@ -2600,7 +2640,7 @@ async fn cluster_loop(pool: PgPool) -> Result<()> {
 }
 async fn editor_loop(pool: PgPool) -> Result<()> {
     loop {
-        if let Err(e) = editor(&pool, false).await {
+        if let Err(e) = editor(&pool, false, false).await {
             eprintln!("Editor deferred: {e:#}");
         }
         if let Err(e) = queue_revalidations(&pool).await {
@@ -2619,7 +2659,7 @@ async fn writer_loop(pool: PgPool) -> Result<()> {
 }
 async fn stage_loop(pool: PgPool) -> Result<()> {
     loop {
-        if let Err(e) = stage(&pool, false).await {
+        if let Err(e) = stage(&pool, false, false).await {
             eprintln!("Edition planning deferred: {e:#}");
         }
         if mode().is_ok_and(|m| m == "publish") {
@@ -2651,6 +2691,15 @@ async fn worker(pool: &PgPool) -> Result<()> {
 }
 pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
     let current = args.iter().any(|a| a == "--current");
+    let launch = args.iter().any(|a| a == "--launch");
+    if launch {
+        ensure!(matches!(args.first().map(String::as_str), Some("newsroom-editor" | "newsroom-stage")),
+            "--launch is only available for newsroom-editor and newsroom-stage");
+    }
+    if matches!(args.first().map(String::as_str), Some("newsroom-editor" | "newsroom-stage")) {
+        ensure!(args.iter().skip(1).all(|a| matches!(a.as_str(), "--current" | "--launch")),
+            "Expected --current or --launch");
+    }
     match args.first().map(String::as_str) {
         Some("newsroom-worker") => worker(pool).await,
         Some("newsroom-run") => once(pool, args.iter().any(|a| a == "--skip-poll"), current).await,
@@ -2670,7 +2719,7 @@ pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("newsroom-editor") => {
-            println!("{}", editor(pool, current).await?);
+            println!("{}", editor(pool, current, launch).await?);
             Ok(())
         }
         Some("newsroom-writer") => {
@@ -2678,7 +2727,7 @@ pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("newsroom-stage") => {
-            println!("{}", stage(pool, current).await?);
+            println!("{}", stage(pool, current, launch).await?);
             Ok(())
         }
         _ => bail!("Unknown newsroom command"),

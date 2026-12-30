@@ -1,0 +1,6 @@
+mlx-lm==0.32.2
+onnxruntime==1.32.0
+numpy==2.6.0
+tokenizers==0.23.3
+huggingface-hub==2.8.0
+transformers==5.27.1
