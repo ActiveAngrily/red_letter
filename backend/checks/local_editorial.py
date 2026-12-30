@@ -207,6 +207,48 @@ def copied_paragraphs(paragraphs, evidence):
             if any(span in originals for span in passages(paragraph["text"]))]
 
 
+def dispatch_brief(call, context, sources, blocks):
+    paragraphs = []
+    for source in sources:
+        evidence = [[i, b["text"]] for i, (s, b) in enumerate(blocks)
+                    if s["snapshotId"] == source["snapshotId"]]
+        material = {"publisher": source["publisher"], "evidence": evidence}
+        task = (
+            'Paraphrase the supplied publisher dispatch in ONE factual sentence of at most 20 words. '
+            'Return {"text":"..."} or {"holdReason":"insufficient evidence"}. '
+            'Use only these numbered blocks. Keep qualifications such as suspected, alleged or '
+            'proposed. If a headline states a stronger claim than the description, use the '
+            'description’s qualified facts. Do not add places, causes, dates, numbers or context. '
+            'Do not repeat the publisher’s phrasing. Do not name other publishers.'
+        )
+        account = call(task, material)
+        if account.get("holdReason"):
+            return account
+        paragraph = primary_attribution(clean_prose(account["text"]), source["publisher"])
+        originals = [[i, source["publisher"], text] for i, text in evidence]
+        if len(paragraph.split()) > 24 or copied_paragraphs([{"text": paragraph}], originals):
+            account = call(task + ' Shorten and rephrase the sentence without adding any detail.',
+                           dict(material, rejected=paragraph))
+            if account.get("holdReason"):
+                return account
+            paragraph = primary_attribution(clean_prose(account["text"]), source["publisher"])
+            if len(paragraph.split()) > 24 or copied_paragraphs([{"text": paragraph}], originals):
+                return {"holdReason": "Could not paraphrase the publisher dispatch within its scope."}
+        # Each publisher feed snapshot contains its exact headline and summary.
+        paragraphs.append({"text": paragraph, "blocks": [i for i, _ in evidence]})
+    framing = call(
+        'The attributed sentences are independent accounts. If they do not describe the same '
+        'specific event, return {"holdReason":"accounts concern different events"}. Otherwise return '
+        '{"headline":"brief factual headline","summary":"one original sentence","photo":null}. '
+        'Use only the shared established facts and preserve disagreements or uncertainty. '
+        'Do not add background, dates, motives or names. Select a photo index only for the same '
+        'event, named subject or place, and respect dated archive captions.',
+        {"accounts": [p["text"] for p in paragraphs], "photos": context["photos"]})
+    if framing.get("holdReason"):
+        return framing
+    return dict(framing, paragraphs=paragraphs)
+
+
 def reporting(call, data):
     assignment = data["assignment"]
     sources = data["sources"]
@@ -215,9 +257,12 @@ def reporting(call, data):
     photos = list({p["assetId"]: p for p in reversed(eligible_photos)}.values())
     context = {"angle": assignment["angle"], "sourceHeadlines": [s["title"] for s in sources],
                "scope": assignment.get("primaryClaimType"), "publishers": [s["publisher"] for s in sources],
+               "evidenceAsOf": max((s.get("fetchedAt") or s.get("publishedAt") or "" for s in sources),
+                                   default=""),
                "evidence": [[i, s["publisher"], b["text"]] for i, (s, b) in enumerate(blocks)],
                "photos": [[i, p["caption"] or p["alt"]] for i, p in enumerate(photos)]}
     multiple = not assignment.get("primaryClaimType") and len(sources) > 1
+    brief = multiple and any(s.get("evidenceMode") == "publisher_feed" for s in sources)
     if multiple:
         context["coverage"] = "Independent reporting. Publisher feed blocks are short dispatches."
         context["sourceModes"] = [s.get("evidenceMode", "static_html") for s in sources]
@@ -230,19 +275,28 @@ def reporting(call, data):
         context["draft"] = json.loads(json.dumps(data["draft"]))
         selected_photo = context["draft"].pop("heroImageId", None)
         selected_asset = next((p["assetId"] for p in eligible_photos if p["id"] == selected_photo), None)
-        context["draft"]["photo"] = next((i for i, p in enumerate(photos) if p["assetId"] == selected_asset), None)
+        selected = next((p for p in photos if p["assetId"] == selected_asset), None)
+        context["photos"] = [[0, selected["caption"] or selected["alt"]]] if selected else []
+        context["draft"]["photo"] = 0 if selected else None
         for p in context["draft"]["paragraphs"]:
             p["evidence"] = [i for i, (s, b) in enumerate(blocks)
                              if any(e["snapshotId"] == s["snapshotId"] and b["id"] in e["blockIds"]
                                     for e in p["evidence"])]
         scope_check = (
-            'Verify these accounts concern the very same event. Require two independent first-hand '
-            'accounts or distinct reporting. Hold syndicated copies, incompatible timelines, different '
+            'Verify these accounts concern the very same event. Require two independent '
+            'reports. Hold syndicated copies, incompatible timelines, different '
             'events or too little detail. Require evidence from two publishers and preserve uncertainty. '
             if multiple else
             'Check explicit attribution and restrict every claim to the publisher’s own statement. '
             'Set primaryScopeVerified accordingly. '
         )
+        if brief:
+            scope_check += (
+                'The numbered headlines and descriptions are evidence. Accept an explicitly attributed '
+                'fact when a cited block states the fact. Reject added context, motives or conclusions '
+                'unless a cited block supports them. Check each claim against its actual block text. '
+                'Use evidenceAsOf as the reporting date. Review only the selected photograph. '
+            )
         verdict = call(
             'Check every paragraph against its numbered blocks. Reject images that conflict with the event. A clearly dated contextual image of a named person or location may be used. Verify attribution, scope and all concrete '
             'claims, including the headline. ' + scope_check +
@@ -281,9 +335,9 @@ def reporting(call, data):
                     verdict["reasons"].append("Reviewer could not substantiate the draft.")
         return verdict
     context["previousReview"] = data.get("previousReview")
-    brief = multiple and any(s.get("evidenceMode") == "publisher_feed" for s in sources)
+    dispatch_only = brief and all(s.get("evidenceMode") == "publisher_feed" for s in sources)
     writing_context = context
-    if brief:
+    if brief and not dispatch_only:
         extracted = call(
             'Extract concise factual notes from the numbered evidence. Return '
             '{"facts":[[blockIndex,"short factual note"],[blockIndex,"another fact"]]}. '
@@ -312,18 +366,40 @@ def reporting(call, data):
         'Use one or two sentences per paragraph. Prefer concrete detail to institutional slogans. Avoid direct quotations and copying lists. Rewrite institutional phrasing. Use sentence case. Do not put block indexes or the word Evidence in prose. Vary the position of attribution. Cite one to three directly supporting integer evidence indexes for each paragraph, never more than twelve. '
         'Select a photo index if the caption or alt directly depicts the reported event, named person or named place. A dated archive image must remain clearly identified as archive material. Return null for unrelated stock, ambiguous images, logos or conflicting locations. If unsupported return holdReason.')
     if multiple:
-        if brief:
-            task = task.replace("Write three to five short, informative paragraphs.",
-                                "Write two short complementary paragraphs as an attributed news brief. "
-                                "Use only concrete details in the dispatches. Keep every sentence under fifteen words. Vary the sentence structure and explain overlapping facts only once.")
-
         task = task.replace("Include the exact publisher name in the summary and in EVERY paragraph.",
                             "Synthesize one event from at least two distinct publishers. Name the "
                             "supporting publisher in each paragraph. Cite each publisher's own blocks. "
                             "Use facts explicitly present in the supplied material only. Preserve "
                             "differences in accounts. If these are different events, wire duplicates "
                             "or lack two substantive facts, return holdReason.")
-    draft = call(task, writing_context)
+    if brief:
+        task = (
+            'Write a very short news brief from these attributed facts. Return '
+            '{"headline":"...","summary":"...","paragraphs":[{"text":"...","blocks":[0]},'
+            '{"text":"...","blocks":[2]}],"photo":null}. '
+            'Write exactly two paragraphs, one sentence each and at most 24 words per paragraph. '
+            'Use original wording. Each sentence must include its supporting publisher by name, '
+            'and the two paragraphs must cite different publishers. The second may corroborate the '
+            'same development or add a detail explicitly supported by that publisher. '
+            'Never add motives, implications, officials, historical practices, background, dates or '
+            'other details unless the cited material explicitly supplies them. In the headline and '
+            'summary use only facts from the evidence. Where one headline makes a stronger claim '
+            'than the descriptions or other sources, use the common established fact and preserve '
+            'the uncertainty. Use the original block '
+            'numbers. Choose an eligible photo only when its caption identifies the same event, '
+            'named person or named place. If the sources describe different events or supply '
+            'insufficient evidence, return {"holdReason":"specific reason"}.'
+        )
+    draft = dispatch_brief(call, context, sources, blocks) if dispatch_only else call(task, writing_context)
+    if brief and not dispatch_only and not draft.get("holdReason") and (
+            len(draft["paragraphs"]) != 2
+            or any(len(p["text"].split()) > 24 for p in draft["paragraphs"])):
+        draft = call(task + ' Return only two short sentences, with the original block numbers.',
+                     dict(writing_context, rejectedDraft=draft))
+        if not draft.get("holdReason") and (
+                len(draft["paragraphs"]) != 2
+                or any(len(p["text"].split()) > 24 for p in draft["paragraphs"])):
+            raise ValueError("News brief exceeds its evidence scope")
     if not draft.get("holdReason"):
         copied = copied_paragraphs(draft["paragraphs"], context["evidence"])
         if copied:
@@ -349,6 +425,8 @@ def reporting(call, data):
                 replaced.add(index)
         if replaced != set(copied) or copied_paragraphs(draft["paragraphs"], context["evidence"]):
             raise ValueError("Writer could not paraphrase the evidence")
+    if brief and any(len(p["text"].split()) > 24 for p in draft["paragraphs"]):
+        raise ValueError("Rewritten brief exceeds its evidence scope")
     paragraphs = []
     for para in draft["paragraphs"]:
         refs = {}
@@ -361,6 +439,17 @@ def reporting(call, data):
             paragraph = primary_attribution(paragraph, sources[0]["publisher"])
         paragraphs.append(dict(text=paragraph, evidence=evidence))
     photo = draft.get("photo")
+    if photo is None and brief and not re.search(
+            r"\b(?:image|photo|caption|photograph)\b", json.dumps(data.get("previousReview")), re.IGNORECASE):
+        # Feed photographs are case-specific reference grants. Offer the one
+        # licensed contextual candidate from a cited dispatch to the reviewer.
+        cited = {e["snapshotId"] for p in paragraphs for e in p["evidence"]}
+        assets = {p["assetId"] for s in sources
+                  if s.get("evidenceMode") == "publisher_feed" and s["snapshotId"] in cited
+                  for p in s["images"] if p["eligible"]}
+        reference = [i for i, p in enumerate(photos) if p["assetId"] in assets]
+        if len(reference) == 1:
+            photo = reference[0]
     summary = clean_prose(draft["summary"])
     if assignment.get("primaryClaimType") and len(sources) == 1:
         summary = primary_attribution(summary, sources[0]["publisher"])

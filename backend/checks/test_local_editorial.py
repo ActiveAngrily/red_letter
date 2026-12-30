@@ -46,7 +46,7 @@ class StagingTests(unittest.TestCase):
             dict(publisher="Post", title="Rail line approved", snapshotId="post", images=[],
                  evidenceMode="publisher_feed", blocks=[dict(id="headline", text="Rail line approved")]),
             dict(publisher="Daily", title="Council vote", snapshotId="daily", images=[],
-                 evidenceMode="publisher_feed", blocks=[dict(id="dispatch", text="The city council voted on Monday.")]),
+                 evidenceMode="static_html", blocks=[dict(id="dispatch", text="The city council voted on Monday.")]),
         ]
         calls = []
 
@@ -64,6 +64,53 @@ class StagingTests(unittest.TestCase):
                                            sources=sources))
         self.assertEqual([p["evidence"][0]["blockIds"] for p in draft["paragraphs"]],
                          [["dispatch"], ["headline"]])
+
+    def test_dispatch_brief_keeps_each_publisher_separate(self):
+        sources = [
+            dict(publisher="Post", title="Rail plans", snapshotId="post", evidenceMode="publisher_feed",
+                 images=[dict(id="image", assetId="asset", eligible=True,
+                              caption="Station in 2025 (archive photograph).")],
+                 blocks=[dict(id="a", text="The council approved the new rail route.")]),
+            dict(publisher="Daily", title="Rail link", snapshotId="daily", evidenceMode="publisher_feed",
+                 images=[], blocks=[dict(id="b", text="The rail line received a council vote on Monday.")]),
+        ]
+        calls = []
+
+        def model(task, context):
+            calls.append(context)
+            if len(calls) == 1:
+                self.assertEqual(context["publisher"], "Post")
+                return {"text": "the council backed plans for a railway."}
+            if len(calls) == 2:
+                self.assertEqual(context["publisher"], "Daily")
+                return {"text": "councillors voted in favour of the link on Monday."}
+            return dict(headline="Council backs railway", summary="The council backed a new rail route.",
+                        photo=None)
+
+        result = desk.reporting(model, dict(role="writer", assignment=dict(angle="Rail", sections=["world"]),
+                                             sources=sources))
+        self.assertEqual([p["evidence"][0]["snapshotId"] for p in result["paragraphs"]],
+                         ["post", "daily"])
+        self.assertTrue(result["paragraphs"][0]["text"].startswith("According to Post"))
+        self.assertEqual(result["heroImageId"], "image")
+
+    def test_validator_receives_only_the_selected_image_and_reporting_date(self):
+        photo = dict(id="photo", assetId="asset", caption="Archive photograph of the station.",
+                     eligible=True)
+        sources = [dict(publisher="Post", title="Rail news", snapshotId="post", images=[photo],
+                        fetchedAt="2026-12-30T12:00:00Z", blocks=[dict(id="b", text="Rail route opens.")]),
+                   dict(publisher="Daily", title="Rail news", snapshotId="daily", images=[],
+                        blocks=[dict(id="b", text="The new station has opened.")])]
+        draft = dict(paragraphs=[], heroImageId=None)
+
+        def review(task, context):
+            self.assertEqual(context["photos"], [])
+            self.assertEqual(context["evidenceAsOf"], "2026-12-30T12:00:00Z")
+            return {"decision": "rewrite", "primaryScopeVerified": False,
+                    "reasons": ["Needs a cited paragraph."]}
+
+        desk.reporting(review, dict(role="validator", assignment=dict(angle="Rail"),
+                                    sources=sources, draft=draft))
 
     def test_copied_paragraph_gets_one_rewrite_with_original_evidence(self):
         passage = "The new rail service will open to passengers across the whole city next week"
