@@ -228,6 +228,17 @@ async fn article(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResul
         error.1["withdrawal"] = notice;
         return Err(error);
     }
+    if content.get("paragraphCitations").is_none() {
+        let refs = sqlx::query_as(
+            "SELECT paragraph,position,source_id FROM published_article_citations
+             WHERE article_id=$1 AND revision=$2 ORDER BY paragraph,position",
+        )
+        .bind(content["id"].as_str())
+        .bind(content["revision"].as_i64().and_then(|revision| i32::try_from(revision).ok()))
+        .fetch_all(&mut *tx)
+        .await?;
+        publication::attach_legacy_citations(&mut content, &refs);
+    }
     let event: Option<String> = sqlx::query_scalar(
         "SELECT id FROM live_events WHERE content->'relatedArticleIds' @> $1
          ORDER BY (content->>'updatedAt')::timestamptz DESC, id LIMIT 1",

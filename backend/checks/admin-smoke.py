@@ -102,7 +102,14 @@ def main():
                 "DB_PUBLISHER_PASSWORD=publisher-test-password",
             ),
         )
-        assert call("overview")["feeds"]["registered"] == 270
+        overview = call("overview")["feeds"]
+        assert overview["registered"] == 270
+        assert overview["fullEvidence"] == 224
+        assert overview["ownerApproved"] == 224
+        assert overview["discoveryOnly"] == 46
+        assert "inverted pyramid" in next(
+            x for x in call("settings") if x["key"] == "RED_LETTER_WRITER_INSTRUCTIONS"
+        )["systemPrompt"]
         assert call("whoami")["role"] == "administrator"
         original = call("feeds")[0]
         entry = {

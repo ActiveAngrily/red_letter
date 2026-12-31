@@ -1,12 +1,12 @@
 # Source review
 
-This is the source-by-source review for the bundled 113-endpoint default discovery registry. The production registry contains 270 independently configured endpoints. Consult the live console or the [production registry](../backend/config/feeds/production.json) for the current polling and evidence permissions.
+This is the historical source-by-source review for the bundled 113-endpoint default discovery registry. The production registry contains 270 independently configured endpoints. The owner's confirmation of publisher permissions is recorded for 224 direct publisher endpoints. Consult the live console or the [production registry](../backend/config/feeds/production.json) for the current polling, retrieval and image permissions.
 
 The historical synthesis and public reuse columns below record the earlier review of feed terms. Current full-body retrieval, feed-brief writing and image publication are controlled by the more specific flags described in [architecture](architecture.md). A listed feed is a discovery candidate until the relevant grants are recorded.
 
 ## Rights gates
 
-`synthesis_allowed` is an explicit, default-off permission to create a private extractive draft from a feed. It is enabled on 43 feeds after source-level review of adaptation terms or licenses; third-party or item-specific restrictions still require manual exclusion. `public_reuse` is separate and remains disabled on all 113 feeds. A draft cannot publish unless every source in its cluster is explicitly cleared for both synthesis and public reuse.
+In the historical default registry, `synthesis_allowed` was enabled on 43 feeds after source-level review of adaptation terms or licenses. `public_reuse` remained disabled on all 113 feeds. The current newsroom validates the selected and cited source evidence and image permissions when it prepares and publishes a draft.
 
 At each ingest and draft/publish run, the backend synchronizes stored rights flags from the current registry. Removed sources and stale policy grants are changed to false; URL collisions cannot transfer permission from one publisher to another. A feed is not sent to a synthesis provider unless `synthesis_allowed` is true.
 

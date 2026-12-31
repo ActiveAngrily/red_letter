@@ -86,9 +86,11 @@ fn normalize(value: &mut Value, schema: &Value, schemas: &Value) -> ApiResult<()
                 let required = schema["required"]
                     .as_array()
                     .is_some_and(|keys| keys.iter().any(|item| item == key));
-                // Keep older article revisions byte-for-byte replayable when
-                // the optional inline placements were never supplied.
-                if !required && !object.contains_key(key) && key != "inlineMedia" {
+                // These optional fields may be absent from stored article revisions.
+                if !required
+                    && !object.contains_key(key)
+                    && !matches!(key.as_str(), "inlineMedia" | "paragraphCitations")
+                {
                     object.insert(
                         key.clone(),
                         if key == "corrections" || key == "relatedArticleIds" {

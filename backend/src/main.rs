@@ -246,6 +246,7 @@ async fn migrate(pool: &PgPool) -> Result<()> {
         ),
         ("012_administration.sql", include_str!("../migrations/012_administration.sql")),
         ("013_model_usage_index.sql", include_str!("../migrations/013_model_usage_index.sql")),
+        ("014_article_citations.sql", include_str!("../migrations/014_article_citations.sql")),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
@@ -319,12 +320,12 @@ async fn migrate(pool: &PgPool) -> Result<()> {
         (
             "READER_ROLE",
             "red_letter_reader",
-            "GRANT SELECT ON published_media_assets TO",
+            "GRANT SELECT ON published_media_assets, published_article_citations TO",
         ),
         (
             "PUBLISHER_ROLE",
             "red_letter_publisher",
-            "GRANT SELECT ON published_media_assets TO",
+            "GRANT SELECT ON published_media_assets, published_article_citations, reviewed_draft_citations TO",
         ),
         ("READER_ROLE", "red_letter_reader", "GRANT SELECT ON admin_settings, admin_feed_overrides TO"),
         ("PUBLISHER_ROLE", "red_letter_publisher", "GRANT SELECT ON admin_settings, admin_feed_overrides, admin_secrets TO"),
