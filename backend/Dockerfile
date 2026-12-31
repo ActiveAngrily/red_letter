@@ -12,8 +12,7 @@ FROM toolchain AS build
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
 COPY backend/contracts ./contracts
-COPY backend/feeds.staging.json ./feeds.staging.json
-COPY backend/feeds.json ./feeds.json
+COPY backend/config/feeds ./config/feeds
 COPY backend/migrations ./migrations
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \

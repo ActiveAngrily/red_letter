@@ -1,8 +1,0 @@
-<svg viewBox="0 0 512 512" role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg">
-  <title id="title">Red Letter — Open Edition symbol</title>
-  <desc id="desc">A larger lower-left curved shoulder and a smaller upper-right coral shoulder hold one broad open center.</desc>
-  <g id="icon">
-    <path fill="#242325" d="M64 232V288C64 382 130 448 240 448H312V352H240C188 352 160 326 160 288V232Z" />
-    <path fill="#FF3962" d="M448 248V200C448 118 390 64 304 64H240V144H304C342 144 368 170 368 200V248Z" />
-  </g>
-</svg>

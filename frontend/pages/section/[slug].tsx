@@ -58,13 +58,13 @@ export default function SectionPage({
       )}
       {highlights.lead ? (
         <>
-          <EditorialHighlights highlights={highlights} section={slug} />
+          <EditorialHighlights highlights={highlights} section={slug} editionDate={edition.scheduledAt} />
           {!!highlights.remaining.length && (
             <section className="desk-band" aria-labelledby="section-more">
               <div className="desk-heading">
                 <h2 id="section-more">More {sections[slug].toLowerCase()} stories</h2>
               </div>
-              <StoryColumns stories={highlights.remaining} section={slug} />
+              <StoryColumns stories={highlights.remaining} section={slug} editionDate={edition.scheduledAt} expanded />
             </section>
           )}
         </>

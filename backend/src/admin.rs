@@ -1,6 +1,6 @@
 //! SSH administration protocol. All requests and responses use JSON on stdin/stdout.
 //! The host launcher supplies the database connection and authenticated SSH identity.
-use crate::{discovery, feeds, newsroom, retrieval, runtime_config};
+use crate::{discovery, feeds, model, newsroom, retrieval, runtime_config};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -54,8 +54,6 @@ const TABLES: &[(&str, &str)] = &[
     ("briefing", "id"),
     ("admin_audit", "id DESC"),
     ("report_embeddings", "created_at DESC,input_hash,model"),
-    ("news_clusters", "created_at DESC,id"),
-    ("news_drafts", "article_id"),
     ("article_aliases", "alias"),
     ("schema_migrations", "name"),
 ];
@@ -284,6 +282,7 @@ fn definitions() -> Vec<Value> {
         items.push(json!({"key":format!("RED_LETTER_{key}"),"group":group,"type":"integer","default":default,"min":min,"max":max,"description":description}));
     }
     for (key, group, default, options, description) in [
+        ("MODEL_PROFILE", "Models", "custom", vec!["custom", model::FREE_PROFILE], "Provider profile for all editorial roles"),
         (
             "NEWSROOM_MODE",
             "Publication",
@@ -304,8 +303,10 @@ fn definitions() -> Vec<Value> {
     items.push(json!({"key":"RED_LETTER_CLUSTER_SIMILARITY","group":"Discovery","type":"number","default":0.84,"min":0.70,"max":0.99,"description":"Minimum semantic similarity for clustering"}));
     items.push(json!({"key":"RED_LETTER_FEED_FIXED_INTERVAL","group":"Discovery","type":"boolean","default":false,"description":"Use the configured interval for successful RSS requests"}));
     items.push(json!({"key":"RED_LETTER_POLL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause automatic RSS polling"}));
-    items.push(json!({"key":"RED_LETTER_MODEL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause automatic embedding and editorial model calls"}));
+    items.push(json!({"key":"RED_LETTER_MODEL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause editorial and remote embedding model calls"}));
     items.push(json!({"key":"RED_LETTER_EDITOR_REVIEW_REVISION","group":"Editor","type":"text","default":"initial","description":"Change to trigger reconsideration under a new editorial revision"}));
+    items.push(json!({"key":model::OPENROUTER_KEY,"group":"Models","type":"secret","default":null,"description":"OpenRouter API key for the free Nemotron profile (masked)"}));
+    items.push(json!({"key":"RED_LETTER_EMBEDDING_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause all embedding and clustering work"}));
     for role in ROLES {
         for (suffix, kind, desc) in [
             ("URL", "url", "HTTPS endpoint"),
@@ -537,6 +538,51 @@ async fn set_setting(pool: &PgPool, who: &Identity, req: &Value, reset: bool) ->
     tx.commit().await?;
     Ok(json!({"saved":true,"key":key}))
 }
+async fn configure_openrouter(pool: &PgPool, who: &Identity, request: &Value) -> Result<Value> {
+    who.allow(Role::Administrator)?;
+    let key = required(request, "key")?;
+    validate_setting(model::OPENROUTER_KEY, &json!(key))?;
+    ensure!(key.starts_with("sk-or-") && key.len() >= 32 && key.trim() == key,
+        "Enter the API key copied from OpenRouter");
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(LOCK).execute(&mut *tx).await?;
+    let existed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_secrets WHERE key=$1)")
+        .bind(model::OPENROUTER_KEY).fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO admin_secrets(key,value) VALUES($1,$2)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
+        .bind(model::OPENROUTER_KEY).bind(key).execute(&mut *tx).await?;
+    audit(&mut tx, who, "credential", model::OPENROUTER_KEY,
+        json!({"configured":existed}), json!({"configured":true})).await?;
+    for (setting, value) in [
+        ("RED_LETTER_MODEL_PROFILE", json!(model::FREE_PROFILE)),
+        ("RED_LETTER_MODEL_PAUSED", json!(false)),
+        ("RED_LETTER_LAYOUT_STRATEGY", json!("priority")),
+    ] {
+        let before: Option<Value> = sqlx::query_scalar("SELECT value FROM admin_settings WHERE key=$1")
+            .bind(setting).fetch_optional(&mut *tx).await?;
+        sqlx::query("INSERT INTO admin_settings(key,value) VALUES($1,$2)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
+            .bind(setting).bind(&value).execute(&mut *tx).await?;
+        audit(&mut tx, who, "setting_set", setting, before.unwrap_or(Value::Null), value).await?;
+    }
+    tx.commit().await?;
+    runtime_config::refresh(pool, true).await?;
+    Ok(json!({"configured":true,"model":model::NEMOTRON,"profile":model::FREE_PROFILE,
+        "dailyCallCeiling":48,"commissionTarget":model::commission_target(100),"mode":runtime_config::setting("RED_LETTER_NEWSROOM_MODE").unwrap_or_else(||"shadow".into())}))
+}
+
+async fn verify_openrouter(pool: &PgPool, who: &Identity) -> Result<Value> {
+    who.allow(Role::Administrator)?;
+    runtime_config::refresh(pool, true).await?;
+    let key = runtime_config::setting(model::OPENROUTER_KEY).context("OpenRouter key is not configured")?;
+    let response = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15)).build()?
+        .get("https://openrouter.ai/api/v1/key").bearer_auth(key).send().await
+        .map_err(|error| error.without_url()).context("OpenRouter key verification failed")?;
+    ensure!(response.status().is_success(), "OpenRouter rejected verification with HTTP {}", response.status());
+    Ok(json!({"verified":true,"model":model::NEMOTRON,"profile":runtime_config::setting("RED_LETTER_MODEL_PROFILE")}))
+}
+
 async fn list_feeds(pool: &PgPool) -> Result<Value> {
     let mut db = pool.acquire().await?;
     let overrides = runtime_config::overrides(&mut db).await?;
@@ -630,7 +676,6 @@ async fn update_feed(pool: &PgPool, who: &Identity, req: &Value, action: &str) -
         .find(|e| e["id"] == id)
         .cloned()
         .unwrap_or(Value::Null);
-    // Schedule an updated source promptly. Retain historical health and sightings.
     sqlx::query("UPDATE feed_health SET next_poll_at=now() WHERE source_id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -773,6 +818,8 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
         "setting_set" | "setting_reset" => {
             set_setting(pool, who, req, action == "setting_reset").await
         }
+        "openrouter_configure" => configure_openrouter(pool, who, req).await,
+        "openrouter_verify" => verify_openrouter(pool, who).await,
         "feeds" => list_feeds(pool).await,
         "feed_save" | "feed_create" | "feed_enable" | "feed_disable" | "feed_reset" => {
             update_feed(pool, who, req, action).await

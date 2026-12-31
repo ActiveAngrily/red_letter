@@ -7,8 +7,6 @@ import { sections, type ArticleCard, type Briefing, type Group } from '@/lib/typ
 
 type EditionPreview = { count: number; scheduledAt: string };
 
-// The editor's first story remains the lead. When it has no photo, a separate
-// illustrated story can occupy the visual column under its own headline.
 export function selectHighlights(stories: ArticleCard[]) {
   const lead = stories[0];
   const companion = lead && !hasPhoto(lead) ? stories.slice(1).find(hasPhoto) : undefined;
@@ -23,10 +21,12 @@ export function EditorialHighlights({
   highlights,
   section,
   preview,
+  editionDate,
 }: {
   highlights: ReturnType<typeof selectHighlights>;
   section?: string;
   preview?: EditionPreview;
+  editionDate?: string;
 }) {
   const { lead, companion, supporting, visualSupport, headlines } = highlights;
   if (!lead) return null;
@@ -41,7 +41,7 @@ export function EditorialHighlights({
             <span>{preview.count} reviewed stories</span>
             <time dateTime={preview.scheduledAt}>
               Scheduled for {new Date(preview.scheduledAt).toLocaleString('en-GB', {
-                day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'UTC',
+                hour: '2-digit', minute: '2-digit', timeZone: 'UTC',
               })} UTC
             </time>
           </div>
@@ -49,20 +49,20 @@ export function EditorialHighlights({
       </div>
       <div className={grid}>
         <div className="highlight-column primary-column">
-          <Story article={lead} variant="lead" section={section} headingLevel={3} priority={hasPhoto(lead)} />
+          <Story article={lead} variant="lead" editionDate={editionDate} section={section} headingLevel={3} priority={hasPhoto(lead)} />
           {!!supporting.length && (
             <div className="supporting-stories">
               {supporting.map((article) => (
-                <Story key={article.id} article={article} variant="brief" section={section} headingLevel={3} eager={hasPhoto(article)} />
+                <Story key={article.id} article={article} variant="brief" editionDate={editionDate} section={section} headingLevel={3} eager={hasPhoto(article)} />
               ))}
             </div>
           )}
         </div>
         {companion && (
           <div className="highlight-column visual-column">
-            <Story article={companion} variant="feature" section={section} headingLevel={3} priority />
+            <Story article={companion} variant="feature" editionDate={editionDate} section={section} headingLevel={3} priority />
             {visualSupport.map((article) => (
-              <Story key={article.id} article={article} variant="brief" section={section} headingLevel={3} eager={hasPhoto(article)} />
+              <Story key={article.id} article={article} variant="brief" editionDate={editionDate} section={section} headingLevel={3} eager={hasPhoto(article)} />
             ))}
           </div>
         )}
@@ -70,7 +70,7 @@ export function EditorialHighlights({
           <aside className="highlight-column headlines-column" aria-label="More headlines">
             <h3 className="rail-title">More headlines</h3>
             {headlines.map((article) => (
-              <Story key={article.id} article={article} variant="brief" section={section} headingLevel={4} eager={hasPhoto(article)} />
+              <Story key={article.id} article={article} variant="brief" editionDate={editionDate} section={section} headingLevel={4} eager={hasPhoto(article)} />
             ))}
           </aside>
         )}
@@ -79,37 +79,57 @@ export function EditorialHighlights({
   );
 }
 
-// Independent columns let small briefs sit directly under their preceding
-// stories instead of inheriting the height of an unrelated image or headline.
-export function StoryColumns({ stories, section }: { stories: ArticleCard[]; section?: string }) {
-  const count = stories.length <= 3 ? stories.length : stories.length <= 5 ? 2 : 3;
-  if (!count) return null;
-  const columns = Array.from({ length: count }, (_, index) => {
-    const start = Math.floor(index * stories.length / count);
-    const end = Math.floor((index + 1) * stories.length / count);
-    return stories.slice(start, end);
-  });
+function HeadlineList({ stories, section, editionDate }: {
+  stories: ArticleCard[]; section?: string; editionDate?: string;
+}) {
   return (
-    <div className="desk-columns" data-columns={count}>
-      {columns.map((column) => (
-        <div className="desk-column" key={column[0].id}>
-          {column.map((article, index) => (
-            <Story
-              key={article.id}
-              article={article}
-              variant={index === 0 || hasPhoto(article) ? 'standard' : 'brief'}
-              section={section}
-              headingLevel={3}
-            />
-          ))}
-        </div>
+    <div className="headline-list">
+      {stories.map((article) => (
+        <Story key={article.id} article={article} variant="brief" section={section} headingLevel={3} editionDate={editionDate} />
       ))}
     </div>
   );
 }
 
-export default function FrontPage({ groups, briefing, preview }: { groups: Group[]; briefing: Briefing | null; preview?: EditionPreview }) {
-  const highlights = selectHighlights(uniqueStories(groups));
+export function StoryColumns({ stories, section, editionDate, expanded = false }: {
+  stories: ArticleCard[]; section?: string; editionDate?: string; expanded?: boolean;
+}) {
+  if (!stories.length) return null;
+  if (stories.length <= 3) {
+    return (
+      <div className="desk-cards" data-count={stories.length}>
+        {stories.map((article) => (
+          <Story key={article.id} article={article} section={section} headingLevel={3} editionDate={editionDate} />
+        ))}
+      </div>
+    );
+  }
+  const lead = stories[0];
+  const companion = !hasPhoto(lead) ? stories.slice(1).find(hasPhoto) : undefined;
+  const queue = stories.slice(1).filter((article) => article.id !== companion?.id);
+  const visible = queue.slice(0, companion ? 3 : 4);
+  const remaining = queue.slice(visible.length);
+  const name = section ? sectionName(section) : 'this edition';
+  return (
+    <>
+      <div className={`desk-feature ${companion ? 'has-companion' : ''}`}>
+        <Story article={lead} variant="feature" section={section} headingLevel={3} editionDate={editionDate} />
+        {companion && <Story article={companion} section={section} headingLevel={3} editionDate={editionDate} />}
+        <HeadlineList stories={visible} section={section} editionDate={editionDate} />
+      </div>
+      {!!remaining.length && (
+        <details className="desk-overflow" open={expanded || undefined}>
+          <summary><span>More from {name}</span><span className="overflow-count">{remaining.length} {remaining.length === 1 ? 'story' : 'stories'}</span></summary>
+          <HeadlineList stories={remaining} section={section} editionDate={editionDate} />
+        </details>
+      )}
+    </>
+  );
+}
+
+export default function FrontPage({ groups, briefing, preview, editionDate }: { groups: Group[]; briefing: Briefing | null; preview?: EditionPreview; editionDate: string }) {
+  const all = uniqueStories(groups);
+  const highlights = selectHighlights(all);
   if (!highlights.lead) return null;
   const desks = new Map<string, ArticleCard[]>(sections.map((slug) => [slug, []]));
   const other: ArticleCard[] = [];
@@ -120,8 +140,8 @@ export default function FrontPage({ groups, briefing, preview }: { groups: Group
   }
   return (
     <div className="front-page">
-      <EditorialHighlights highlights={highlights} preview={preview} />
-      <CatchUp initial={briefing} />
+      <EditorialHighlights highlights={highlights} preview={preview} editionDate={editionDate} />
+      <CatchUp initial={briefing} covered={all} />
       {[...desks, ['more', other] as const].map(([slug, stories]) => {
         if (!stories.length) return null;
         const title = slug === 'more' ? 'More stories' : sectionName(slug);
@@ -135,7 +155,7 @@ export default function FrontPage({ groups, briefing, preview }: { groups: Group
                 </Link>
               )}
             </div>
-            <StoryColumns stories={stories} section={slug === 'more' ? undefined : slug} />
+            <StoryColumns stories={stories} section={slug === 'more' ? undefined : slug} editionDate={editionDate} />
           </section>
         );
       })}

@@ -22,25 +22,26 @@ fn cache() -> &'static RwLock<Snapshot> {
     SNAPSHOT.get_or_init(|| RwLock::new(Snapshot::default()))
 }
 
-pub fn setting(key: &str) -> Option<String> {
-    let snapshot = cache().read().unwrap();
-    if !snapshot.available && snapshot.registry.is_some() && key == "RED_LETTER_NEWSROOM_MODE" {
-        return Some("shadow".into());
+impl Snapshot {
+    fn setting(&self, key: &str) -> Option<String> {
+        if !self.available && self.registry.is_some() && key == "RED_LETTER_NEWSROOM_MODE" {
+            return Some("shadow".into());
+        }
+        self.secrets.get(key).cloned()
+            .or_else(|| self.settings.get(key).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())))
+            .or_else(|| env::var(key).ok())
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
     }
-    snapshot
-        .secrets
-        .get(key)
-        .cloned()
-        .or_else(|| {
-            snapshot.settings.get(key).map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            })
-        })
-        .or_else(|| env::var(key).ok())
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+}
+
+pub fn setting(key: &str) -> Option<String> {
+    cache().read().unwrap().setting(key)
+}
+
+pub fn read_settings<T>(read: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> T) -> T {
+    let snapshot = cache().read().unwrap();
+    read(&|key| snapshot.setting(key))
 }
 
 pub fn custom_settings() -> Value {
@@ -63,7 +64,7 @@ pub fn base_registry() -> Result<Value> {
             .read_to_string(&mut content)?;
         ensure!(content.len() <= 1024 * 1024, "Feed registry exceeds 1 MiB");
     } else {
-        content = include_str!("../feeds.json").to_owned();
+        content = include_str!("../config/feeds/default.json").to_owned();
     }
     Ok(serde_json::from_str(&content)?)
 }

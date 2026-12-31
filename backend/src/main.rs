@@ -2,16 +2,14 @@ mod admin;
 mod runtime_config;
 mod cli;
 mod contract;
+mod coverage;
 mod discovery;
 mod feeds;
-mod legacy;
-mod news;
+mod model;
 mod newsroom;
 mod publication;
 mod reader;
 mod retrieval;
-mod source_body;
-mod synthesis;
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -247,6 +245,7 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             include_str!("../migrations/011_publication_assignment_version.sql"),
         ),
         ("012_administration.sql", include_str!("../migrations/012_administration.sql")),
+        ("013_model_usage_index.sql", include_str!("../migrations/013_model_usage_index.sql")),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
@@ -275,17 +274,17 @@ async fn migrate(pool: &PgPool) -> Result<()> {
         (
             "PUBLISHER_ROLE",
             "red_letter_publisher",
-            "GRANT SELECT, INSERT, UPDATE ON news_live_progress TO",
-        ),
-        (
-            "PUBLISHER_ROLE",
-            "red_letter_publisher",
             "GRANT INSERT ON article_revisions, live_revisions TO",
         ),
         (
             "PUBLISHER_ROLE",
             "red_letter_publisher",
-            "GRANT SELECT, INSERT, UPDATE ON feed_reports, news_clusters, news_cluster_reports, news_drafts, feed_health TO",
+            "GRANT SELECT, INSERT, UPDATE ON feed_reports, feed_health TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT ON news_drafts TO",
         ),
         (
             "PUBLISHER_ROLE",
@@ -450,22 +449,14 @@ async fn main() -> Result<()> {
             publication::schedule(&pool, args.get(1).is_some_and(|arg| arg == "--once")).await
         }
         Some(
-            "ingest" | "draft-news" | "publish-news" | "news-status" | "news-draft"
-            | "approve-draft" | "news-worker",
-        ) => { let pool = pool()?; runtime_config::initialize(&pool, true, true).await?; news::run(&pool, &args).await },
-        Some(
             "newsroom-worker" | "newsroom-run" | "newsroom-status" | "newsroom-poll"
             | "newsroom-cluster" | "newsroom-editor" | "newsroom-writer" | "newsroom-stage",
         ) => { let pool = pool()?; runtime_config::initialize(&pool, true, true).await?; newsroom::run(&pool, &args).await },
         Some("admin-api") => admin::run(&pool()?).await,
-        Some("import-legacy") => {
-            let path = args.get(1).context("import-legacy <export.json>")?;
-            legacy::run(&pool()?, path).await
-        }
         Some("init-env") => cli::init_env(),
         Some("seed" | "stage" | "probe" | "smoke") => cli::run(&args).await,
         _ => bail!(
-            "Usage: red-letter reader | publisher | preview-reader | migrate | scheduler [--once] | init-env | newsroom-worker | newsroom-run | newsroom-status | newsroom-poll | newsroom-cluster | newsroom-editor | newsroom-writer | newsroom-stage | ingest | draft-news | publish-news | news-status | news-draft <id> | approve-draft <id> | news-worker | import-legacy <export.json> | seed | stage <file> | probe <url>"
+            "Usage: red-letter reader | publisher | preview-reader | migrate | scheduler [--once] | init-env | newsroom-worker | newsroom-run | newsroom-status | newsroom-poll | newsroom-cluster | newsroom-editor | newsroom-writer | newsroom-stage | seed | stage <file> | probe <url>"
         ),
     }
 }

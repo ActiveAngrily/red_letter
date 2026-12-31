@@ -1,8 +1,0 @@
-<svg viewBox="0 0 512 512" role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg">
-  <title id="title">Red Letter — Open R</title>
-  <desc id="desc">A custom R with an open rounded bowl and a strong diagonal coral leg.</desc>
-  <g id="icon">
-    <path fill="#242325" d="M88 64H238C352 64 416 122 416 218C416 290 362 336 288 336H292L244 282L230 260H234C292 260 332 234 332 190C332 150 300 136 238 136H176V448H88Z" />
-    <path fill="#242325" d="M244 282L314 254L448 448H346Z" />
-  </g>
-</svg>

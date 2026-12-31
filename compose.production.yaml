@@ -4,7 +4,7 @@ services:
     image: ${RED_LETTER_IMAGE:-red-letter:production}
     build:
       context: .
-      dockerfile: Dockerfile.staging
+      dockerfile: Dockerfile
     init: true
     restart: unless-stopped
     stop_grace_period: 60s
@@ -16,6 +16,11 @@ services:
       RED_LETTER_MEDIA_BASE_URL: https://redletter.page
       RED_LETTER_FEED_FIXED_INTERVAL: "true"
       RED_LETTER_CLUSTER_SIMILARITY: "0.72"
+      RED_LETTER_MODEL_PROFILE: openrouter-nemotron-free
+      RED_LETTER_MODEL_DAILY_CALLS: 48
+      RED_LETTER_MODEL_TIMEOUT_SECONDS: 180
+      RED_LETTER_EMBEDDING_MODEL: local/minilm-l6-v2
+      RED_LETTER_CLUSTER_INTERVAL_SECONDS: 600
       RED_LETTER_EDITOR_TARGET: 100
       RED_LETTER_ARTICLE_TARGET: 100
       RED_LETTER_EDITOR_BATCH: 18
@@ -29,7 +34,7 @@ services:
     volumes:
       - database:/var/lib/postgresql/data
       - media:/var/lib/red-letter/media
-      - ./feeds.production.json:/etc/red-letter/feeds.json:ro
+      - ${RED_LETTER_PRODUCTION_FEEDS:-./feeds.production.json}:/etc/red-letter/feeds.json:ro
     ports:
       - "127.0.0.1:3000:3000"
     healthcheck:

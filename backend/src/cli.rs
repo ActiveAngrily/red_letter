@@ -84,21 +84,21 @@ fn fixture() -> (Value, Value, Value, Value) {
     let stamp = timestamp(slot - Duration::minutes(10));
     let slug = slot.format("%Y%m%d-%H");
     let aid = format!("demo-article-{slug}");
-    let source = json!({"id":"demo-source", "publisher":"Fictional pilot source", "url":"https://example.org/red-letter-pilot"});
-    let article = json!({"id":aid, "revision":1, "headline":"Fictional pilot: overnight bus trial", "kind":"news",
-        "publishedAt":stamp, "updatedAt":stamp, "bodyMarkdown":"This is fictional material for testing the Red Letter pilot.",
-        "publicationByline":"Red Letter pilot", "sectionSlugs":&SECTIONS[1..], "sources":[source], "corrections":[]});
+    let source = json!({"id":"demo-source", "publisher":"Fictional sample source", "url":"https://example.org/red-letter-sample"});
+    let article = json!({"id":aid, "revision":1, "headline":"Fictional edition: overnight bus trial", "kind":"news",
+        "publishedAt":stamp, "updatedAt":stamp, "bodyMarkdown":"This is fictional material for testing the Red Letter sample.",
+        "publicationByline":"Red Letter sample", "sectionSlugs":&SECTIONS[1..], "sources":[source], "corrections":[]});
     let groups: serde_json::Map<String, Value> = SECTIONS
         .iter()
         .map(|key| (key.to_string(), json!([{"id":key,"articleIds":[aid]}])))
         .collect();
     let edition = json!({"id":format!("demo-edition-{slug}"),"scheduledAt":timestamp(slot),"groupsBySection":groups});
-    let event = json!({"id":format!("demo-live-{slug}"), "revision":1, "headline":"Fictional pilot live coverage",
+    let event = json!({"id":format!("demo-live-{slug}"), "revision":1, "headline":"Fictional live coverage",
         "summary":"An example event summary.", "status":"active", "publishedAt":stamp, "updatedAt":stamp,
         "updates":[{"id":"update-1","publishedAt":stamp,"text":"An example verified update.","sources":[source]}],
         "relatedArticleIds":[aid]});
-    let briefing = json!({"id":"pilot-briefing","revision":1,"updatedAt":stamp,"items":[
-        {"id":"item-1","headline":"Fictional bus trial","summary":"The pilot tests article links.",
+    let briefing = json!({"id":"sample-briefing","revision":1,"updatedAt":stamp,"items":[
+        {"id":"item-1","headline":"Fictional bus trial","summary":"The sample demonstrates article links.",
             "target":{"kind":"article","id":aid}},
         {"id":"item-2","headline":"Fictional stand-alone headline","summary":"Tests unrelated coverage."}
     ]});
@@ -253,13 +253,13 @@ async fn smoke(client: &Client, publisher: &str, token: &str) -> Result<()> {
         assert_eq!(answer["replayed"], true);
     }
     let other = json!({"articleId":aid});
-    let alias = "/v1/publish/article-aliases/legacy-pilot-id";
+    let alias = "/v1/publish/article-aliases/alternate-article-id";
     request(client, publisher, alias, Some(&other), Some(token), 200).await?;
     assert_eq!(
         request(
             client,
             &reader,
-            "/v1/articles/legacy-pilot-id",
+            "/v1/articles/alternate-article-id",
             None,
             None,
             200
@@ -364,7 +364,7 @@ async fn smoke(client: &Client, publisher: &str, token: &str) -> Result<()> {
     let revised = request(client, &reader, "/v1/catch-up", None, None, 200).await?;
     assert_eq!(revised["items"].as_array().unwrap().len(), 1);
     assert_eq!(revised["items"][0]["id"], "item-2");
-    let withdrawal = json!({"revision":3,"notice":"Fictional withdrawal for the pilot."});
+    let withdrawal = json!({"revision":3,"notice":"Fictional withdrawal for testing."});
     let withdraw = format!("{article_write}/withdrawal");
     request(
         client,
@@ -391,7 +391,7 @@ async fn smoke(client: &Client, publisher: &str, token: &str) -> Result<()> {
         request(
             client,
             &reader,
-            "/v1/articles/legacy-pilot-id",
+            "/v1/articles/alternate-article-id",
             None,
             None,
             410
@@ -408,7 +408,7 @@ async fn smoke(client: &Client, publisher: &str, token: &str) -> Result<()> {
         json!([])
     );
     println!(
-        "Rust REST smoke passed: edition, concurrent replay, legacy alias, correction, withdrawal, live and catch-up."
+        "Rust REST smoke passed: edition, concurrent replay, article alias, correction, withdrawal, live and catch-up."
     );
     Ok(())
 }

@@ -22,7 +22,7 @@ jobs:
           from pathlib import Path
           from urllib.parse import urlparse
 
-          feeds = json.loads(Path('backend/feeds.production.json').read_text())
+          feeds = json.loads(Path('backend/config/feeds/production.json').read_text())
           ids = [feed['id'] for feed in feeds]
           assert len(ids) == len(set(ids)), 'Duplicate feed IDs'
           for feed in feeds:
@@ -71,11 +71,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          docker build -f Dockerfile.staging -t "red-letter:$RELEASE_SHA" .
+          docker build -f Dockerfile -t "red-letter:$RELEASE_SHA" .
           install -d "$RUNNER_TEMP/red-letter-release"
           docker save "red-letter:$RELEASE_SHA" | gzip -1 > "$RUNNER_TEMP/red-letter-release/red-letter-$RELEASE_SHA.tar.gz"
           install -m 644 compose.production.yaml "$RUNNER_TEMP/red-letter-release/compose.production.yaml"
-          install -m 644 backend/feeds.production.json "$RUNNER_TEMP/red-letter-release/feeds.production.json"
+          install -m 644 backend/config/feeds/production.json "$RUNNER_TEMP/red-letter-release/feeds.production.json"
           install -m 644 ops/Caddyfile.production "$RUNNER_TEMP/red-letter-release/Caddyfile.production"
           install -m 755 ops/deploy-release.sh "$RUNNER_TEMP/red-letter-release/deploy-release.sh"
           install -m 755 ops/admin/redletter-admin.py "$RUNNER_TEMP/red-letter-release/redletter-admin.py"

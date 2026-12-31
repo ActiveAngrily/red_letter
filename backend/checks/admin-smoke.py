@@ -42,7 +42,7 @@ def run_binary(command, url=OWNER, request=None, restricted=False, extra=()):
         "-e",
         "RED_LETTER_NEWSROOM_MODE=shadow",
         "-v",
-        str(ROOT / "backend/feeds.production.json") + ":/feeds.json:ro",
+        str(ROOT / "backend/config/feeds/production.json") + ":/feeds.json:ro",
         *extra,
         IMAGE,
         "/red-letter",
@@ -143,6 +143,18 @@ def main():
             call("table", table="admin_audit")
         )
         call("table", table="admin_secrets", expected=False)
+        fake_openrouter_key = "sk-or-v1-" + "fixture-only-" * 4
+        profile = call("openrouter_configure", key=fake_openrouter_key)
+        assert profile["profile"] == "openrouter-nemotron-free"
+        assert profile["model"] == "nvidia/nemotron-3-ultra-550b-a55b:free"
+        assert profile["dailyCallCeiling"] == 48
+        assert profile["commissionTarget"] == 10
+        assert fake_openrouter_key not in json.dumps(call("settings"))
+        assert fake_openrouter_key not in json.dumps(call("table", table="admin_audit"))
+        call("setting_reset", key="RED_LETTER_OPENROUTER_KEY")
+        call("setting_reset", key="RED_LETTER_MODEL_PROFILE")
+        call("setting_reset", key="RED_LETTER_MODEL_PAUSED")
+        call("setting_reset", key="RED_LETTER_LAYOUT_STRATEGY")
         viewer = call("token_create", label="Smoke viewer", role="viewer", hours=1)
         assert call("whoami", token=viewer["token"])["role"] == "viewer"
         call(

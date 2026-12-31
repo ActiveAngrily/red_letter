@@ -128,7 +128,7 @@ mod tests {
         let contract = Contract::new(true).unwrap();
         assert!(
             contract
-                .normalize("Alias", json!({"articleId":"pilot-1"}))
+                .normalize("Alias", json!({"articleId":"article-1"}))
                 .is_ok()
         );
         assert!(
@@ -138,14 +138,14 @@ mod tests {
         );
         assert!(
             contract
-                .normalize("Alias", json!({"articleId":"pilot-1","unknown":true}))
+                .normalize("Alias", json!({"articleId":"article-1","unknown":true}))
                 .is_err()
         );
         let briefing = contract
             .normalize(
                 "BriefingInput",
                 json!({
-                    "id":"pilot", "revision":1, "updatedAt":"2026-12-06T17:30:00+05:30",
+                    "id":"sample", "revision":1, "updatedAt":"2026-12-06T17:30:00+05:30",
                     "items":[{"id":"item","headline":"  Example headline  ","summary":"Example"}]
                 }),
             )

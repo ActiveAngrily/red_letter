@@ -17,5 +17,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde_json = "1"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "chrono", "json"] }
 subtle = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time", "process", "io-util"] }
 url = "2"

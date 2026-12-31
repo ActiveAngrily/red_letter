@@ -4,13 +4,13 @@ services:
     image: red-letter:staging
     build:
       context: .
-      dockerfile: Dockerfile.staging
+      dockerfile: Dockerfile
     init: true
     restart: unless-stopped
     stop_grace_period: 60s
     env_file:
       - .env
-      - backend/local-news.env
+      - backend/config/local-news.env
     environment:
       RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
       RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
@@ -34,7 +34,7 @@ services:
     volumes:
       - database:/var/lib/postgresql/data
       - media:/var/lib/red-letter/media
-      - ./backend/feeds.staging.json:/etc/red-letter/feeds.json:ro
+      - ./backend/config/feeds/staging.json:/etc/red-letter/feeds.json:ro
     ports:
       - "127.0.0.1:3000:3000"
       - "127.0.0.1:18870:8080"

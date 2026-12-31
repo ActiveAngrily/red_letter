@@ -1,8 +1,0 @@
-<svg viewBox="0 0 512 512" role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg">
-  <title id="title">Red Letter — Signal Merge symbol</title>
-  <desc id="desc">Three broad paths converge into one clear rectangular lead, expressing selected information.</desc>
-  <g id="icon">
-    <path fill="#242325" d="M80 80h64l152 128h136v96H296L144 432H80l156-144H80v-64h156Z" />
-    <path fill="#242325" d="M288 208h144v96H288Z" />
-  </g>
-</svg>

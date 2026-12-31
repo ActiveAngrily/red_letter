@@ -434,7 +434,7 @@ class Console:
         help_text = {
             "Feeds": "n add  e edit  f enable/disable  t test  p poll  a poll all  x reset",
             "Settings": "e edit   n custom   x reset to default",
-            "Models": "e edit value/key   x reset",
+            "Models": "o OpenRouter setup   v verify key   e edit value   x reset",
             "Access": "n issue token   x revoke",
             "History": "x restore selected change",
             "Newsroom": "g choose table   j retry error job",
@@ -690,6 +690,16 @@ class Console:
             )
             if query:
                 self.result(self.request("sql", query=query))
+        elif key == "o" and name == "Models":
+            credential = self.input("OpenRouter API key for free Nemotron", secret=True)
+            if credential and self.confirm("Enable the free Nemotron model profile"):
+                self.request("openrouter_configure", key=credential)
+                self.details = None
+                self.load()
+                self.status = "OpenRouter configured. Press v to verify the key."
+        elif key == "v" and name == "Models":
+            self.busy("Verifying OpenRouter key…")
+            self.result(self.request("openrouter_verify"))
         elif key == "e" and name in ("Settings", "Models"):
             self.edit_setting()
         elif key == "e" and name == "Feeds":

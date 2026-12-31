@@ -68,12 +68,6 @@ struct Source {
     syndication_group: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-pub struct SourcePolicy {
-    pub public_reuse: bool,
-    pub synthesis_allowed: bool,
-}
-
 #[derive(Clone)]
 pub struct DiscoveryPolicy {
     pub publisher: String,
@@ -105,21 +99,6 @@ pub fn discovery_policies(registry: &str) -> Result<HashMap<String, DiscoveryPol
         .collect())
 }
 
-pub fn source_policies(registry: &str) -> Result<HashMap<String, SourcePolicy>> {
-    Ok(parse_sources(registry)?
-        .into_iter()
-        .map(|source| {
-            (
-                source.id,
-                SourcePolicy {
-                    public_reuse: source.public_reuse,
-                    synthesis_allowed: source.synthesis_allowed,
-                },
-            )
-        })
-        .collect())
-}
-
 fn parse_sources(registry: &str) -> Result<Vec<Source>> {
     let document: Value = serde_json::from_str(registry).context("Parse feed registry JSON")?;
     let sources = document
@@ -127,7 +106,7 @@ fn parse_sources(registry: &str) -> Result<Vec<Source>> {
         .context("Feed registry must be an array")?;
     ensure!(
         sources.len() <= MAX_SOURCES,
-        "Feed registry size is outside the pilot limits"
+        "Feed registry size is outside the permitted limits"
     );
     let mut seen = HashSet::new();
     sources
@@ -1155,8 +1134,8 @@ mod tests {
 
     #[test]
     fn checked_in_feed_registry_obeys_parser_constraints() {
-        parse_sources(include_str!("../feeds.staging.json")).expect("staging registry parses");
-        let sources = parse_sources(include_str!("../feeds.json")).expect("feed registry parses");
+        parse_sources(include_str!("../config/feeds/staging.json")).expect("staging registry parses");
+        let sources = parse_sources(include_str!("../config/feeds/default.json")).expect("feed registry parses");
 
         assert!(sources.len() >= 50);
         assert!(sources.iter().all(|source| !source.public_reuse));
@@ -1184,7 +1163,7 @@ mod tests {
           {"id":"reader","publisher":"Reader Press","section":"world","url":"https://reader.example/feed.xml"},
           {"id":"licensed","publisher":"Licensed Press","section":"world","url":"https://licensed.example/feed.xml","public_reuse":false,"synthesis_allowed":true}
         ]"#;
-        let policies = source_policies(registry).unwrap();
+        let policies = discovery_policies(registry).unwrap();
         let reader = policies.get("reader").unwrap();
         assert!(!reader.public_reuse && !reader.synthesis_allowed);
         let licensed = policies.get("licensed").unwrap();

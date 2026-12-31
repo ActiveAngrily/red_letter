@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
-  <title id="title">Red Letter — Insertion</title>
-  <desc id="description">A low, wide editorial insertion caret that turns into a horizontal coral return.</desc>
-  <g id="icon">
-    <path fill="#242325" d="M64 344L224 160H288L361 256L313 344L256 242L176 344Z"/>
-    <path fill="#FF3962" d="M360 256H448V344H312Z"/>
-  </g>
-</svg>

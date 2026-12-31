@@ -2,8 +2,9 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import Icon from './Icons';
-import type { Briefing } from '@/lib/types';
-export default function CatchUp({ initial }: { initial: Briefing | null }) {
+import type { ArticleCard, Briefing } from '@/lib/types';
+import { headlineKey } from './Story';
+export default function CatchUp({ initial, covered = [] }: { initial: Briefing | null; covered?: ArticleCard[] }) {
   const [data, setData] = useState(initial);
   const [lastSuccess, setLastSuccess] = useState(0);
   const [now, setNow] = useState(0);
@@ -33,7 +34,7 @@ export default function CatchUp({ initial }: { initial: Briefing | null }) {
           }
         }
       } catch {
-        /* Keep the last visible briefing on a network failure. */
+        // The last successful briefing stays visible during an outage.
       } finally {
         clearTimeout(timeout);
         inFlight = false;
@@ -52,7 +53,17 @@ export default function CatchUp({ initial }: { initial: Briefing | null }) {
       document.removeEventListener('visibilitychange', refresh);
     };
   }, []);
-  if (!data || !data.items.length) return null;
+  if (!data) return null;
+  const ids = new Set(covered.map((article) => article.id));
+  const headlines = new Set(covered.map((article) => headlineKey(article.headline)));
+  const items = data.items.filter((item) => {
+    if (item.target?.kind === 'live') return true;
+    const key = headlineKey(item.headline);
+    if ((item.target?.kind === 'article' && ids.has(item.target.id)) || headlines.has(key)) return false;
+    headlines.add(key);
+    return true;
+  }).slice(0, 5);
+  if (!items.length) return null;
   return (
     <aside className="catchup" aria-label="Catch up">
       <h2>
@@ -61,7 +72,7 @@ export default function CatchUp({ initial }: { initial: Briefing | null }) {
       </h2>
       {now - lastSuccess >= 120_000 && <p className="status">Updates are temporarily delayed.</p>}
       <ol>
-        {data.items.slice(0, 5).map((item) => (
+        {items.map((item) => (
           <li key={item.id}>
             <h3>
               {item.target ? (

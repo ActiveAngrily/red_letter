@@ -47,7 +47,7 @@ export default function Home({
         <p className="status">Edition delayed. You’re reading the last complete edition.</p>
       )}
       {hasStories ? (
-        <FrontPage key={edition.data.id} groups={groups} briefing={initial}
+        <FrontPage key={edition.data.id} groups={groups} briefing={initial} editionDate={edition.data.scheduledAt}
           preview={edition.data.isPreview ? { count: storyCount, scheduledAt: edition.data.scheduledAt } : undefined} />
       ) : (
         <>

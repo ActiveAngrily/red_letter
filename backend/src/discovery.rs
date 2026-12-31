@@ -430,31 +430,44 @@ async fn backfill_metadata(
     Ok(())
 }
 
-struct EmbeddingConfig {
-    url: Url,
-    model: String,
-    model_key: String,
-    key: Option<String>,
+const LOCAL_EMBEDDING: &str = "local/minilm-l6-v2";
+
+enum EmbeddingBackend {
+    Local,
+    Remote { url: Url, model: String, key: Option<String> },
 }
+
+struct EmbeddingConfig {
+    backend: EmbeddingBackend,
+    model_key: String,
+}
+
 impl EmbeddingConfig {
     fn from_env() -> Result<Option<Self>> {
-        let url = crate::runtime_config::setting("RED_LETTER_EMBEDDING_URL")
-            .filter(|s| !s.trim().is_empty());
-        let model = crate::runtime_config::setting("RED_LETTER_EMBEDDING_MODEL")
-            .filter(|s| !s.trim().is_empty());
-        if url.is_none() && model.is_none() {
-            return Ok(None);
-        }
-        let version = crate::runtime_config::setting("RED_LETTER_EMBEDDING_VERSION");
-        let key = crate::runtime_config::setting("RED_LETTER_EMBEDDING_KEY");
-        let allow_http = crate::runtime_config::setting("RED_LETTER_EMBEDDING_ALLOW_HTTP").is_some_and(|v| v.trim() == "1");
-        Ok(Some(Self::parse(
-            &url.context("RED_LETTER_EMBEDDING_URL is required")?,
-            &model.context("RED_LETTER_EMBEDDING_MODEL is required")?,
-            version.as_deref(),
-            key.as_deref(),
-            allow_http,
-        )?))
+        crate::runtime_config::read_settings(|get| {
+            let url = get("RED_LETTER_EMBEDDING_URL");
+            let model = get("RED_LETTER_EMBEDDING_MODEL");
+            if model.as_deref() == Some(LOCAL_EMBEDDING) {
+                return Ok(Some(Self {
+                    backend: EmbeddingBackend::Local,
+                    model_key: format!("{LOCAL_EMBEDDING}@1110a243fdf4-int8-{}", std::env::consts::ARCH),
+                }));
+            }
+            if url.is_none() && model.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(Self::parse(
+                &url.context("RED_LETTER_EMBEDDING_URL is required")?,
+                &model.context("RED_LETTER_EMBEDDING_MODEL is required")?,
+                get("RED_LETTER_EMBEDDING_VERSION").as_deref(),
+                get("RED_LETTER_EMBEDDING_KEY").as_deref(),
+                get("RED_LETTER_EMBEDDING_ALLOW_HTTP").as_deref() == Some("1"),
+            )?))
+        })
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self.backend, EmbeddingBackend::Local)
     }
     fn parse(
         url: &str,
@@ -499,41 +512,15 @@ impl EmbeddingConfig {
         let endpoint = digest(url.as_str());
         let model_key = format!("{}@{}:{}", model, version, &endpoint[..12]);
         Ok(Self {
-            url,
-            model,
+            backend: EmbeddingBackend::Remote { url, model, key },
             model_key,
-            key,
         })
     }
     async fn embed(&self, client: &Client, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        let mut request = client
-            .post(self.url.clone())
-            .json(&json!({"model":self.model,"input":texts}));
-        if let Some(key) = &self.key {
-            request = request.bearer_auth(key);
-        }
-        let mut response = request
-            .send()
-            .await
-            .context("Embedding request failed")?
-            .error_for_status()
-            .context("Embedding endpoint returned an error")?;
-        const MAX_RESPONSE: usize = 16 * 1024 * 1024;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|n| n <= MAX_RESPONSE as u64),
-            "Embedding response too large"
-        );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                chunk.len() <= MAX_RESPONSE - bytes.len(),
-                "Embedding response too large"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        let body: Value = serde_json::from_slice(&bytes).context("Invalid embedding response")?;
+        let body = match &self.backend {
+            EmbeddingBackend::Local => local_embedding(texts).await?,
+            EmbeddingBackend::Remote { url, model, key } => remote_embedding(client, url, model, key.as_deref(), texts).await?,
+        };
         let data = body["data"]
             .as_array()
             .context("Embedding response requires data")?;
@@ -570,6 +557,61 @@ impl EmbeddingConfig {
             .map(|v| v.context("Missing embedding index"))
             .collect()
     }
+}
+
+async fn remote_embedding(client: &Client, url: &Url, model: &str, key: Option<&str>, texts: &[String]) -> Result<Value> {
+        let mut request = client
+            .post(url.clone())
+            .json(&json!({"model":model,"input":texts}));
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        let mut response = request
+            .send()
+            .await
+            .context("Embedding request failed")?
+            .error_for_status()
+            .context("Embedding endpoint returned an error")?;
+        const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|n| n <= MAX_RESPONSE as u64),
+            "Embedding response too large"
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                chunk.len() <= MAX_RESPONSE - bytes.len(),
+                "Embedding response too large"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).context("Invalid embedding response")
+}
+
+async fn local_embedding(texts: &[String]) -> Result<Value> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+    let input = serde_json::to_vec(texts)?;
+    tokio::time::timeout(StdDuration::from_secs(120), async {
+        let mut child = Command::new("/opt/red-letter/embeddings/venv/bin/python")
+            .arg("/opt/red-letter/embeddings/worker.py")
+            .env_clear()
+            .env("OMP_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .env("TOKENIZERS_PARALLELISM", "false")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn().context("Start local embedding model")?;
+        let mut stdin = child.stdin.take().context("Open local embedding input")?;
+        stdin.write_all(&input).await?;
+        drop(stdin);
+        let output = child.wait_with_output().await?;
+        ensure!(output.status.success(), "Local embedding model failed");
+        ensure!(output.stdout.len() <= 1024 * 1024, "Local embedding response exceeds its limit");
+        serde_json::from_slice(&output.stdout).context("Invalid local embedding response")
+    }).await.context("Local embedding model timed out")?
 }
 
 fn parse_vector(values: &[Value]) -> Result<Vec<f32>> {
@@ -613,8 +655,8 @@ async fn embed_pending(pool: &PgPool, config: &EmbeddingConfig) -> Result<usize>
          FROM feed_reports f WHERE f.embedding_allowed AND f.embedding_input_hash IS NOT NULL
            AND COALESCE(f.metadata_updated_at,f.discovered_at) > now() - interval '7 days'
            AND NOT EXISTS (SELECT 1 FROM report_embeddings e WHERE e.input_hash=f.embedding_input_hash AND e.model=$1)
-         GROUP BY f.embedding_input_hash,f.headline,f.summary ORDER BY activity DESC LIMIT 1000"
-    ).bind(&config.model_key).fetch_all(pool).await?;
+         GROUP BY f.embedding_input_hash,f.headline,f.summary ORDER BY activity DESC LIMIT $2"
+    ).bind(&config.model_key).bind(if config.is_local() { 256_i64 } else { 1000_i64 }).fetch_all(pool).await?;
     // The cluster lock serializes writers. Check all existing vectors before accepting new ones.
     let dimensions: (Option<i32>, Option<i32>) = sqlx::query_as(
         "SELECT min(dimensions),max(dimensions) FROM report_embeddings WHERE model=$1",
@@ -1284,7 +1326,11 @@ async fn snapshot(db: &mut PgConnection, cluster_id: &str) -> Result<bool> {
 }
 
 pub async fn cluster(pool: &PgPool) -> Result<Value> {
-    if crate::runtime_config::setting("RED_LETTER_MODEL_PAUSED").as_deref() == Some("true") { return Ok(json!({"state":"paused"})); }
+    let config = EmbeddingConfig::from_env()?;
+    let paused = crate::runtime_config::setting("RED_LETTER_EMBEDDING_PAUSED").as_deref() == Some("true")
+        || (crate::runtime_config::setting("RED_LETTER_MODEL_PAUSED").as_deref() == Some("true")
+            && config.as_ref().is_none_or(|config| !config.is_local()));
+    if paused { return Ok(json!({"state":"paused"})); }
     let policies = feeds::discovery_policies(&registry()?)?;
     let mut lock = pool.begin().await?;
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
@@ -1297,12 +1343,11 @@ pub async fn cluster(pool: &PgPool) -> Result<Value> {
     // A bounded background reconciliation compares recent publisher vectors.
     // Its timeout must not change the short timeout on reader API connections.
     sqlx::query("SET LOCAL statement_timeout = '45s'").execute(&mut *lock).await?;
-    // Commit policy changes and legacy backfill before calling the embedding service.
     let mut prep = pool.begin().await?;
     sync_policies(&mut prep, &policies).await?;
     backfill_metadata(&mut prep, &policies).await?;
     prep.commit().await?;
-    let Some(config) = EmbeddingConfig::from_env()? else {
+    let Some(config) = config else {
         lock.commit().await?;
         return Ok(
             json!({"state":"embedding_unconfigured","reportsClustered":0,"snapshotsCreated":0}),
@@ -1493,8 +1538,7 @@ mod tests {
         let default =
             EmbeddingConfig::parse("http://mock:8080/v1", "model", None, None, true).unwrap();
         assert_eq!(config.model_key, default.model_key);
-        assert_eq!(config.url.as_str(), "http://mock:8080/v1/embeddings");
-        assert!(config.key.is_none());
+        assert!(matches!(config.backend, EmbeddingBackend::Remote { url, key: None, .. } if url.as_str() == "http://mock:8080/v1/embeddings"));
         assert!(EmbeddingConfig::parse("http://mock:8080/v1", "model", None, None, false).is_err());
         assert!(
             EmbeddingConfig::parse("http://localhost/v1", "model", None, Some("secret"), true)

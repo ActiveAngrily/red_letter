@@ -86,6 +86,8 @@ fn edition_response(
     let mut grouped = serde_json::Map::new();
     for (name, group_list) in all_groups.as_object().into_iter().flatten()
         .filter(|(name, _)| section.as_ref().is_none_or(|key| key == *name)) {
+        let mut seen = std::collections::HashSet::new();
+        let mut coverage = Vec::new();
         let public: Vec<_> = group_list
             .as_array()
             .into_iter()
@@ -95,6 +97,16 @@ fn edition_response(
                     .iter()
                     .filter_map(|id| records.get(id))
                     .filter(|article| name == "frontpage" || ids(&article["sectionSlugs"]).contains(name))
+                    .filter(|article| {
+                        let signature = crate::coverage::Coverage::new(article);
+                        if !seen.insert(article["id"].as_str().unwrap_or("").to_owned())
+                            || coverage.iter().any(|other| signature.same_as(other))
+                        {
+                            return false;
+                        }
+                        coverage.push(signature);
+                        true
+                    })
                     .map(card)
                     .collect();
                 (!cards.is_empty())

@@ -1,4 +1,4 @@
-name: red-letter-pilot
+name: red-letter-dev
 
 x-backend: &backend
   image: red-letter-backend:local
@@ -19,7 +19,7 @@ services:
     environment:
       POSTGRES_DB: red_letter
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate .env as documented in backend/README.md}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate .env as documented in docs/development.md}
     volumes:
       - database:/var/lib/postgresql/data
     healthcheck:
@@ -32,11 +32,11 @@ services:
     <<: *backend
     command: ["migrate"]
     environment:
-      DATABASE_URL: postgresql://red_letter_owner:${DB_OWNER_PASSWORD:?Generate .env as documented in backend/README.md}@db/red_letter
+      DATABASE_URL: postgresql://red_letter_owner:${DB_OWNER_PASSWORD:?Generate .env as documented in docs/development.md}@db/red_letter
       BOOTSTRAP_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db/red_letter
       DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD}
-      DB_READER_PASSWORD: ${DB_READER_PASSWORD:?Generate .env as documented in backend/README.md}
-      DB_PUBLISHER_PASSWORD: ${DB_PUBLISHER_PASSWORD:?Generate .env as documented in backend/README.md}
+      DB_READER_PASSWORD: ${DB_READER_PASSWORD:?Generate .env as documented in docs/development.md}
+      DB_PUBLISHER_PASSWORD: ${DB_PUBLISHER_PASSWORD:?Generate .env as documented in docs/development.md}
     depends_on:
       db:
         condition: service_healthy
@@ -49,7 +49,7 @@ services:
       <<: *content-environment
       DATABASE_URL: postgresql://red_letter_reader:${DB_READER_PASSWORD}@db/red_letter
     volumes:
-      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/feeds.json}:/etc/red-letter/feeds.json:ro
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
       - media:/var/lib/red-letter/media:ro
     ports:
       - "127.0.0.1:${READER_PORT:-8080}:8080"
@@ -69,11 +69,11 @@ services:
     environment:
       <<: *content-environment
       DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
-      PUBLISHER_TOKEN: ${PUBLISHER_TOKEN:?Generate .env as documented in backend/README.md}
+      PUBLISHER_TOKEN: ${PUBLISHER_TOKEN:?Generate .env as documented in docs/development.md}
       PUBLISHER_URL: http://127.0.0.1:8081
       READER_URL: http://reader:8080
     volumes:
-      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/feeds.json}:/etc/red-letter/feeds.json:ro
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
       - media:/var/lib/red-letter/media:ro
     ports:
       - "127.0.0.1:${PUBLISHER_PORT:-8081}:8081"
@@ -94,7 +94,7 @@ services:
       <<: *content-environment
       DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
     volumes:
-      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/feeds.json}:/etc/red-letter/feeds.json:ro
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
       - media:/var/lib/red-letter/media:ro
     depends_on:
       migrate:
@@ -109,6 +109,8 @@ services:
       <<: *content-environment
       DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
       RED_LETTER_NEWS_MODE: ${RED_LETTER_NEWS_MODE:-shadow}
+      RED_LETTER_MODEL_PROFILE: ${RED_LETTER_MODEL_PROFILE:-custom}
+      RED_LETTER_OPENROUTER_KEY: ${RED_LETTER_OPENROUTER_KEY:-}
       RED_LETTER_EMBEDDING_URL: ${RED_LETTER_EMBEDDING_URL:-}
       RED_LETTER_EMBEDDING_MODEL: ${RED_LETTER_EMBEDDING_MODEL:-}
       RED_LETTER_EMBEDDING_KEY: ${RED_LETTER_EMBEDDING_KEY:-}
@@ -127,8 +129,6 @@ services:
       RED_LETTER_WRITER_CONCURRENCY: ${RED_LETTER_WRITER_CONCURRENCY:-4}
       RED_LETTER_WRITER_BATCH: ${RED_LETTER_WRITER_BATCH:-1000}
       RED_LETTER_WRITER_DRAFTS: ${RED_LETTER_WRITER_DRAFTS:-3}
-      RED_LETTER_PILOT_BACKFILL: ${RED_LETTER_PILOT_BACKFILL:-false}
-      RED_LETTER_PILOT_BACKFILL_DAYS: ${RED_LETTER_PILOT_BACKFILL_DAYS:-3}
       RED_LETTER_AUTO_LIVE: ${RED_LETTER_AUTO_LIVE:-false}
       RED_LETTER_SYNTHESIS_URL: ${RED_LETTER_SYNTHESIS_URL:-}
       RED_LETTER_SYNTHESIS_MODEL: ${RED_LETTER_SYNTHESIS_MODEL:-}
@@ -146,10 +146,8 @@ services:
       RED_LETTER_EDITION_URL: ${RED_LETTER_EDITION_URL:-}
       RED_LETTER_EDITION_MODEL: ${RED_LETTER_EDITION_MODEL:-}
       RED_LETTER_EDITION_KEY: ${RED_LETTER_EDITION_KEY:-}
-      RED_LETTER_SYNTHESIS_STYLE: ${RED_LETTER_SYNTHESIS_STYLE:-extractive}
-      RED_LETTER_RETRIEVE_BODY: ${RED_LETTER_RETRIEVE_BODY:-false}
     volumes:
-      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/feeds.json}:/etc/red-letter/feeds.json:ro
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
       - media:/var/lib/red-letter/media
     depends_on:
       migrate:

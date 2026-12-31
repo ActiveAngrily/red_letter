@@ -242,7 +242,7 @@ if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then
   curl -fsS "$frontend$india_media_path" > /dev/null
 fi
 
-# The authenticated legacy publisher cannot use an unmanaged candidate reference.
+# The authenticated publisher cannot use an unmanaged candidate reference.
 publisher_token=$("${compose[@]}" exec -T publisher sh -c 'printf %s "$PUBLISHER_TOKEN"')
 jq 'del(.relatedLiveId) | .id = "unverified-media-fixture"' "$scratch/world.json" > "$scratch/unverified.json"
 unverified_status=$(curl -sS -o "$scratch/unverified-response.json" -w '%{http_code}' \

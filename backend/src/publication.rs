@@ -392,8 +392,7 @@ fn uses_managed_media(data: &Value) -> bool {
         })
 }
 
-// Manual and legacy writes have no evidence authorization. Managed media
-// must enter through the verified publication paths below.
+// Verified publication is required for managed media and newsroom revisions.
 pub(crate) async fn article(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
     if uses_managed_media(data) {
         return Err(Problem::conflict(
@@ -864,7 +863,7 @@ async fn validate_references(
     let keys: Vec<_> = references.iter().map(|(_, id)| id.clone()).collect();
     let articles = articles(db, &keys).await?;
     let evidence = current_evidence(db, &keys).await?;
-    let legacy_cutoffs: HashMap<String, DateTime<Utc>> = sqlx::query_as(
+    let archived_cutoffs: HashMap<String, DateTime<Utc>> = sqlx::query_as(
         "SELECT article_id, evidence_at FROM news_drafts WHERE article_id = ANY($1)",
     )
     .bind(&keys)
@@ -886,7 +885,7 @@ async fn validate_references(
                         allowed(db, record, article).await?;
                     }
                     record.at
-                } else if let Some(at) = legacy_cutoffs.get(&id) {
+                } else if let Some(at) = archived_cutoffs.get(&id) {
                     *at
                 } else {
                     utc(&article["updatedAt"])?

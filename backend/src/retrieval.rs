@@ -2764,7 +2764,7 @@ mod tests {
 
     #[test]
     fn staging_registry_policies_and_reference_images_are_scoped() {
-        let registry: Value = serde_json::from_str(include_str!("../feeds.staging.json")).unwrap();
+        let registry: Value = serde_json::from_str(include_str!("../config/feeds/staging.json")).unwrap();
         for entry in registry.as_array().unwrap() {
             let policy = policy_from(&registry, entry["id"].as_str().unwrap()).unwrap();
             if policy.brief {
@@ -3162,9 +3162,9 @@ mod tests {
             assert!(!storage && !publication);
         }
         registry[0].as_object_mut().unwrap().remove("image_storage_requires_item_grant");
-        let legacy_policy = policy_from(&registry, "source").unwrap();
-        assert_ne!(policy.version, legacy_policy.version);
-        let (storage, publication, _, _) = item_rights(&registry, &legacy_policy, &picture);
+        let previous_policy = policy_from(&registry, "source").unwrap();
+        assert_ne!(policy.version, previous_policy.version);
+        let (storage, publication, _, _) = item_rights(&registry, &previous_policy, &picture);
         assert!(storage && !publication);
         registry[0]["image_storage_requires_item_grant"] = json!("true");
         assert!(policy_from(&registry, "source").is_err());

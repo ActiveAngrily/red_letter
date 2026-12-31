@@ -6,11 +6,18 @@ import { sectionName } from './Navigation';
 import { Save } from './Save';
 import { ImageCredit } from './reader/ImageCredit';
 
+export function headlineKey(headline: string) {
+  return headline.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
 export function uniqueStories(groups: Group[]) {
   const seen = new Set<string>();
+  const headlines = new Set<string>();
   return groups.flatMap((group) => group.articles).filter((article) => {
-    if (seen.has(article.id)) return false;
+    const key = article.kind + ":" + headlineKey(article.headline);
+    if (seen.has(article.id) || headlines.has(key)) return false;
     seen.add(article.id);
+    headlines.add(key);
     return true;
   });
 }
@@ -28,6 +35,7 @@ export function Story({
   headingLevel = 2,
   priority = false,
   eager = false,
+  editionDate,
 }: {
   article: ArticleCard;
   variant?: StoryVariant;
@@ -35,6 +43,7 @@ export function Story({
   headingLevel?: 2 | 3 | 4;
   priority?: boolean;
   eager?: boolean;
+  editionDate?: string;
 }) {
   const [failed, setFailed] = useState('');
   const Heading = headingLevel === 2 ? 'h2' : headingLevel === 3 ? 'h3' : 'h4';
@@ -42,9 +51,13 @@ export function Story({
   const visible = !!src && failed !== src;
   const href = '/article/' + encodeURIComponent(article.id);
   const slug = article.sectionSlugs?.[0] || section;
-  const showDesk = article.kind === 'opinion' || !section || (slug && slug !== section);
+  const showDesk = article.kind === 'opinion' || !section || !article.sectionSlugs?.some((desk) => desk === section);
   const label = article.kind === 'opinion' ? 'Opinion' : sectionName(slug || 'news');
   const time = new Date(article.publishedAt);
+  const sameDay = editionDate && article.publishedAt.slice(0, 10) === editionDate.slice(0, 10);
+  const clock = time.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' });
+  const date = time.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  const timeLabel = sameDay ? (clock === '00:00' ? '' : clock + ' UTC') : editionDate ? date : date + ', ' + clock + ' UTC';
   const image = article.image;
 
   return (
@@ -57,18 +70,18 @@ export function Story({
             ) : label}
           </div>
         )}
-        <Heading>
-          <Link href={href} prefetch={false}>{article.headline}</Link>
-        </Heading>
-        {article.summary && variant !== 'brief' && <p className="story-summary">{article.summary}</p>}
-        <div className="story-meta">
-          <time dateTime={article.publishedAt}>
-            {time.toLocaleString('en-GB', {
-              day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: 'UTC',
-            })} UTC
-          </time>
+        <div className="story-heading-row">
+          <Heading>
+            <Link href={href} prefetch={false}>{article.headline}</Link>
+          </Heading>
           <Save id={article.id} />
         </div>
+        {article.summary && variant !== 'brief' && <p className="story-summary">{article.summary}</p>}
+        {timeLabel && (
+          <div className="story-meta">
+            <time dateTime={article.publishedAt}>{timeLabel}</time>
+          </div>
+        )}
       </div>
       {visible && image && (
         <figure className="story-figure">

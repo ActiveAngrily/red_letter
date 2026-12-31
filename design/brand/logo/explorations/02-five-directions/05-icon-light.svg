@@ -1,8 +1,0 @@
-<svg viewBox="0 0 512 512" role="img" aria-labelledby="title desc" xmlns="http://www.w3.org/2000/svg">
-  <title id="title">Red Letter — Shared Ground</title>
-  <desc id="desc">Two opposing curved forms hold a generous open space between them.</desc>
-  <g id="icon">
-    <path fill="#242325" d="M64 256C64 142 148 64 304 64H400V152H304C216 152 152 200 152 256V312H64Z" />
-    <path fill="#FF3962" d="M448 256C448 370 364 448 208 448H112V360H208C296 360 360 312 360 256V200H448Z" />
-  </g>
-</svg>
