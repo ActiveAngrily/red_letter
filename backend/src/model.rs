@@ -40,6 +40,7 @@ pub const OPENROUTER_KEY: &str = "RED_LETTER_OPENROUTER_KEY";
 const FREE_DAILY: usize = 48;
 const FREE_MINUTE: i64 = 18;
 const EDITOR_PER_WINDOW: i64 = 3;
+const EDITOR_ATTEMPTS_PER_WINDOW: i64 = 5;
 
 #[derive(Debug)]
 pub struct Deferred {
@@ -81,6 +82,9 @@ pub fn commission_target(requested: usize) -> usize {
             requested
         }
     })
+}
+fn editor_window_exhausted(completed_or_running: i64, attempts: i64) -> bool {
+    completed_or_running >= EDITOR_PER_WINDOW || attempts >= EDITOR_ATTEMPTS_PER_WINDOW
 }
 
 impl Model {
@@ -142,10 +146,11 @@ impl Model {
 async fn reserve(pool: &PgPool, config: &Model, role: &str, assignment: Option<&str>, audit: &Value) -> Result<i64> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(MODEL_LOCK).execute(&mut *tx).await?;
-    let (daily, window, minute, editor, throttled): (i64, i64, i64, i64, bool) = sqlx::query_as(
+    let (daily, window, minute, editor, editor_attempts, throttled): (i64, i64, i64, i64, i64, bool) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE created_at >= date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'),
          count(*) FILTER (WHERE created_at >= date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')),
          count(*) FILTER (WHERE created_at > now()-interval '1 minute'),
+         count(*) FILTER (WHERE role='editor' AND error IS NULL AND created_at >= date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')),
          count(*) FILTER (WHERE role='editor' AND created_at >= date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')),
          COALESCE(bool_or(error='OpenRouter rate limited' AND created_at > now()-interval '2 minutes'),false)
          FROM newsroom_model_calls WHERE created_at >= LEAST(date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', now()-interval '2 minutes')"
@@ -158,7 +163,7 @@ async fn reserve(pool: &PgPool, config: &Model, role: &str, assignment: Option<&
         if window >= window_limit {
             return Err(deferred(1800, "OpenRouter edition-window budget exhausted"));
         }
-        if role == "editor" && editor >= EDITOR_PER_WINDOW {
+        if role == "editor" && editor_window_exhausted(editor, editor_attempts) {
             return Err(deferred(1800, "OpenRouter editor-window budget exhausted"));
         }
         if minute >= FREE_MINUTE || throttled {
@@ -283,6 +288,14 @@ mod tests {
         assert_eq!(body["provider"]["max_price"], json!({"prompt":0,"completion":0}));
         assert!(body.get("response_format").is_none());
         assert_eq!(body["reasoning"]["exclude"], true);
+    }
+
+    #[test]
+    fn failed_editor_calls_can_retry_within_the_window() {
+        assert!(!editor_window_exhausted(0, 3));
+        assert!(!editor_window_exhausted(2, 4));
+        assert!(editor_window_exhausted(3, 3));
+        assert!(editor_window_exhausted(0, 5));
     }
 
     #[test]

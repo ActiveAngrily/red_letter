@@ -418,15 +418,24 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     );
     let mut seen = HashSet::new();
     let mut prepared = Vec::new();
+    let mut rejected = Vec::new();
     for d in decisions {
-        let cluster = text(&d["clusterId"], 128)?;
-        ensure!(seen.insert(cluster.clone()), "Repeated editorial decision");
-        let candidate = candidates
-            .iter()
-            .find(|c| c["id"].as_str() == Some(cluster.as_str()))
-            .context("Unknown editorial cluster")?;
-        let commission = validate_decision(d, candidate, cutoff)?;
-        prepared.push((d.clone(), commission));
+        let checked = (|| -> Result<Option<Value>> {
+            let cluster = text(&d["clusterId"], 128)?;
+            ensure!(seen.insert(cluster.clone()), "Repeated editorial decision");
+            let candidate = candidates
+                .iter()
+                .find(|c| c["id"].as_str() == Some(cluster.as_str()))
+                .context("Unknown editorial cluster")?;
+            validate_decision(d, candidate, cutoff)
+        })();
+        match checked {
+            Ok(commission) => prepared.push((d.clone(), commission)),
+            Err(error) => rejected.push(json!({
+                "clusterId":d["clusterId"],"snapshotId":d["snapshotId"],
+                "editionSlot":timestamp(edition_slot),"reason":format!("{error:#}")
+            })),
+        }
     }
     // The model runs outside the lock. Recheck capacity and uniqueness at commit.
     let mut tx = pool.begin().await?;
@@ -436,6 +445,9 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
         .await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(discovery::CLUSTER_LOCK).execute(&mut *tx).await?;
+    for detail in &rejected {
+        event(&mut tx, None, None, "editor_decision_rejected", detail).await?;
+    }
     let occupied: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
          ON a.id=v.assignment_id AND a.current_version=v.version
@@ -553,7 +565,7 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
         commissioned += 1;
     }
     tx.commit().await?;
-    Ok(json!({"state":"complete","commissioned":commissioned,"editionSlot":timestamp(edition_slot)}))
+    Ok(json!({"state":"complete","commissioned":commissioned,"rejected":rejected.len(),"editionSlot":timestamp(edition_slot)}))
 }
 
 struct Job {
