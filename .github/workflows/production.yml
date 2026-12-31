@@ -1,4 +1,4 @@
-name: Production checks
+name: Production checks and release
 
 on:
   push:
@@ -50,43 +50,43 @@ jobs:
       - run: npm run build
       - run: npm run test:integration
 
-  deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/prod' && vars.PRODUCTION_DEPLOY_ENABLED == 'true'
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/prod'
     needs: [backend, frontend]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     concurrency:
-      group: production-deploy
+      group: production-release
       cancel-in-progress: false
-    environment: production
     steps:
       - uses: actions/checkout@v4
-      - name: Configure deployment connection
+      - name: Build production image and package release
         env:
-          DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.PRODUCTION_KNOWN_HOSTS }}
-        run: |
-          set -eu
-          test -n "$DEPLOY_KEY" && test -n "$KNOWN_HOSTS"
-          install -d -m 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
-          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
-      - name: Build and deploy
-        env:
-          DEPLOY_HOST: ${{ secrets.PRODUCTION_HOST }}
-          DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
           RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9.-]+$ ]]
-          [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
           [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git ls-remote origin refs/heads/prod | cut -f1)" = "$RELEASE_SHA" || { echo 'A newer prod commit exists; skipping this release.'; exit 0; }
           docker build -f Dockerfile.staging -t "red-letter:$RELEASE_SHA" .
-          target="$DEPLOY_USER@$DEPLOY_HOST"
-          ssh -o BatchMode=yes "$target" "mkdir -p ~/.red-letter/releases/$RELEASE_SHA/backend"
-          scp -o BatchMode=yes compose.production.yaml "$target:.red-letter/releases/$RELEASE_SHA/compose.production.yaml"
-          scp -o BatchMode=yes backend/feeds.production.json "$target:.red-letter/releases/$RELEASE_SHA/backend/feeds.production.json"
-          docker save "red-letter:$RELEASE_SHA" | gzip -1 | ssh -o BatchMode=yes "$target" 'gunzip | docker load'
-          test "$(git ls-remote origin refs/heads/prod | cut -f1)" = "$RELEASE_SHA" || { echo 'A newer prod commit exists; skipping activation.'; exit 0; }
-          ssh -o BatchMode=yes "$target" "cd ~/.red-letter/releases/$RELEASE_SHA && test -f ../../.env.production && ln -sfn ../../.env.production .env.production && RED_LETTER_IMAGE=red-letter:$RELEASE_SHA docker compose -f compose.production.yaml up -d --no-build --wait --wait-timeout 180"
+          install -d "$RUNNER_TEMP/red-letter-release"
+          docker save "red-letter:$RELEASE_SHA" | gzip -1 > "$RUNNER_TEMP/red-letter-release/red-letter-$RELEASE_SHA.tar.gz"
+          install -m 644 compose.production.yaml "$RUNNER_TEMP/red-letter-release/compose.production.yaml"
+          install -m 644 backend/feeds.production.json "$RUNNER_TEMP/red-letter-release/feeds.production.json"
+          install -m 644 ops/Caddyfile.production "$RUNNER_TEMP/red-letter-release/Caddyfile.production"
+          install -m 755 ops/deploy-release.sh "$RUNNER_TEMP/red-letter-release/deploy-release.sh"
+      - name: Publish the production release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="prod-$RELEASE_SHA"
+          assets=("$RUNNER_TEMP/red-letter-release"/*)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --latest
+          else
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
+              --title "Production $RELEASE_SHA" --notes "Red Letter production build from $RELEASE_SHA." \
+              --target "$RELEASE_SHA" --latest
+          fi

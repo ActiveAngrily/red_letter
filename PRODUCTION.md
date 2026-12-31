@@ -1,72 +1,66 @@
 # Production deployment
 
-The `prod` branch runs backend and frontend checks. Deployment is disabled until
-the `PRODUCTION_DEPLOY_ENABLED` repository variable is set to `true` and the
-production environment and host are configured. Once enabled, a successful push
-to `prod` builds one application image and sends it to the host. Pull requests
-only run checks. Deployments are serialized, use a pinned SSH host key, and skip
-activation if a newer `prod` commit is already available.
+Pushes to `prod` run backend and frontend checks, build one application image,
+and publish a versioned GitHub release after the checks pass. The Azure host
+checks public release metadata every five minutes, verifies asset digests,
+loads the image, and activates it with Docker Compose. Pull requests only run
+checks. The host needs no GitHub token and accepts no inbound deployment
+connection.
 
-The application container includes PostgreSQL, the reader, publisher,
-newsroom worker, scheduler, and frontend. Persistent Docker volumes hold the
-database and media. It listens on the host's loopback port 3000; an independently
-configured HTTPS reverse proxy must expose it on the domain. The proxy, firewall,
-domain DNS, backups and monitoring are not provisioned by the workflow.
+The application uses one container for PostgreSQL, the reader, publisher,
+newsroom worker, scheduler, and frontend. Docker volumes hold PostgreSQL data
+and media. Caddy runs as a host service and proxies to the application on the
+loopback interface. The `redletter.page` site obtains its HTTPS certificate
+after DNS resolves to the Azure public IP.
 
-## Host and secrets
+## Host setup
 
-Provision the host within the approved budget, install Docker and its Compose
-plugin, and arrange a reverse proxy with valid TLS. Give the deployment account
-access to Docker, create `~/.red-letter/.env.production` owned by that account
-with restrictive permissions, and keep a secure backup. Docker group access is
-effectively root access, so use a dedicated account and key. The existing site
-should remain in service until the new host has a populated edition and has been
-checked through HTTPS.
+The Azure VM needs Docker Engine, Docker Compose, Caddy, and a dedicated
+`redletter` account. That account must belong to the Docker group, which gives
+it root-equivalent Docker access. The systemd release poller runs as that
+account. Its timer checks GitHub every five minutes. An Azure network rule
+allows ports 80 and 443 from the internet and restricts setup SSH to a trusted
+address.
 
-Set these secrets in the GitHub `production` environment:
-
-- `PRODUCTION_HOST`: the host's address or DNS name.
-- `PRODUCTION_USER`: the dedicated deployment account.
-- `PRODUCTION_SSH_KEY`: its private Ed25519 key.
-- `PRODUCTION_KNOWN_HOSTS`: the host key, verified through a trusted channel.
-
-The host must accept SSH connections from GitHub-hosted runners. Do not disable
-host-key checking to make this work. Protect the `prod` branch and production
-environment as appropriate for the repository; a push to `prod` deploys code
-with the deployment account's privileges once the variable is enabled.
+The host keeps its private configuration at
+`/home/redletter/.red-letter/.env.production` with mode 600. Release files and
+the current image state live in `/home/redletter/.red-letter/releases`. Docker
+volumes survive image updates. Set up and test database and media backups
+before relying on production data.
 
 ## Private configuration
 
-The environment file requires `POSTGRES_PASSWORD`, `DB_OWNER_PASSWORD`,
-`DB_READER_PASSWORD`, `DB_PUBLISHER_PASSWORD`, and `PUBLISHER_TOKEN`. Use
-distinct, randomly generated URL-safe values. It also needs the embedding and
-editorial endpoint, model and key settings described in `backend/README.md`.
-Never commit these values. Choose the provider and verify its costs before
-adding credentials; the model worker can make many calls. Set an appropriate
-`RED_LETTER_MODEL_DAILY_CALLS` limit and provider-side spending controls.
+The host file contains distinct random values for `POSTGRES_PASSWORD`,
+`DB_OWNER_PASSWORD`, `DB_READER_PASSWORD`, `DB_PUBLISHER_PASSWORD`, and
+`PUBLISHER_TOKEN`. Model configuration uses the embedding and editorial
+endpoint, model, and key settings described in `backend/README.md`. Keep all
+values out of source control and back up the file securely.
 
-The newsroom defaults to `shadow`. Set `RED_LETTER_NEWSROOM_MODE=publish` in
-the private file only after the source grants, model settings, and output have
-been reviewed. Production feed configuration uses a 60-minute successful poll
-interval; failures and server Retry-After instructions can delay the next poll.
-Discovery feeds alone do not grant permission to retrieve or publish full text
-or images. Review the registry and its body and image grants before publication.
+The newsroom starts in `shadow` mode and does not publish articles. Configure
+and verify an AI provider before changing `RED_LETTER_NEWSROOM_MODE` to
+`publish`. Provider calls may incur charges, so set provider spending controls
+and `RED_LETTER_MODEL_DAILY_CALLS` based on the chosen plan. RSS polling uses
+the 270-source production registry and a 60-minute successful interval.
+Failures and server `Retry-After` responses can delay a poll. Full-body and
+image retrieval still require their explicit source grants.
 
-The reader returns 503 until an edition has been published. After the first
-deployment, verify the services, model access, source retrieval, image rights,
-publication, and the rendered edition before changing DNS. The 100-article
-target is not a guarantee of output or quality.
+The reader returns 503 until it has a published edition. The target of 100
+articles is a planning target and cannot be guaranteed. Review generated output
+and image rights before publication.
 
-## Operations
+## Domain and operations
 
-Docker volumes survive image updates, but they are not backups. Establish and
-test off-host PostgreSQL and media backups before relying on production data.
-Monitor available disk, memory, service health, the free-usage allowances and
-their expiry, model usage and network egress. The free Azure VM and disk
-allowances are time-limited and excess use can incur charges.
+Set the `redletter.page` A record to the Azure public IP. The current DNS
+response is the Name.com parking address. The release poller installs the Caddy
+configuration from each production release, and Caddy requests HTTPS after the
+A record changes. Keep the current website in place until the new endpoint is
+healthy over HTTPS and the first edition is ready.
 
-To inspect a release, connect to the host and use `docker compose -f
-~/.red-letter/releases/<commit>/compose.production.yaml ps`. Rollbacks require
-the previous image and release configuration and must take database migration
-compatibility into account; the deployment workflow does not automatically
-reverse database migrations.
+Monitor memory, disk space, free-service use, the free allowance expiry, model
+usage, and network egress. The Azure VM and disk allowances are time-limited,
+and use above their allowances can incur charges. Release assets provide
+versioned images for rollback, but database migrations may not be reversible.
+
+Inspect services with `docker compose -f
+/home/redletter/.red-letter/current/compose.production.yaml ps` and inspect the
+release poller with `systemctl status red-letter-release-poll.timer`.
