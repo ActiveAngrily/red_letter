@@ -29,7 +29,7 @@ services:
     volumes:
       - database:/var/lib/postgresql/data
       - media:/var/lib/red-letter/media
-      - ./backend/feeds.production.json:/etc/red-letter/feeds.json:ro
+      - ./feeds.production.json:/etc/red-letter/feeds.json:ro
     ports:
       - "127.0.0.1:3000:3000"
     healthcheck:
