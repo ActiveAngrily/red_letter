@@ -313,7 +313,11 @@ def model_response(input_data):
             "inlineImages": [],
         }
     if role == "validator":
-        return {"decision": "approve", "reasons": []}
+        return {"decision": "approve", "reasons": [
+            "The supplied fixture supports the timing, attribution and facts of this draft. "
+            "Both independent accounts agree on the principal development and every cited "
+            "paragraph is consistent with the evidence for this assignment."
+        ]}
     if role == "edition":
         groups = {}
         ordered = []
