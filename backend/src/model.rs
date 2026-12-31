@@ -118,7 +118,7 @@ impl Model {
             ensure!(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && key.is_none() && (local || allow_http)),
                 "Model endpoint requires HTTPS or explicitly allowed keyless local HTTP");
             let lineage = json!({"provider":endpoint.origin().ascii_serialization(),"path":endpoint.path(),
-                "model":model,"role":role,"promptVersion":"3","profile":if free { FREE_PROFILE } else { "custom" }});
+                "model":model,"role":role,"promptVersion":"4","profile":if free { FREE_PROFILE } else { "custom" }});
             Ok(Self {
                 endpoint, model, key, free, lineage,
                 daily: daily_limit(get, free),
@@ -134,8 +134,13 @@ impl Model {
             // The free NVIDIA route does not advertise JSON mode.
             body["messages"][0]["content"] = json!(format!("{prompt} Return a single syntactically valid JSON object. Do not include markdown or analysis in the answer."));
             body["provider"] = json!({"allow_fallbacks":false,"max_price":{"prompt":0,"completion":0}});
-            body["reasoning"] = json!({"effort":"low","exclude":true});
-            body["max_tokens"] = json!(match role { "editor" | "edition" => 8192, "writer" => 6144, _ => 3072 });
+            body["reasoning"] = json!({"effort":if role == "writer" {"medium"} else {"low"},"exclude":true});
+            body["max_tokens"] = json!(match role {
+                "editor" => 24576, "writer" => 12288, "edition" => 8192, _ => 4096
+            });
+            if role == "writer" {
+                body["temperature"] = json!(0.45);
+            }
         } else {
             body["response_format"] = json!({"type":"json_object"});
         }
@@ -183,6 +188,33 @@ fn parse_content(body: &Value) -> Result<Value> {
     let output: Value = serde_json::from_str(content).context("Model content is not JSON")?;
     ensure!(output.is_object(), "Model content must be an object");
     Ok(output)
+}
+
+fn parse_editor_content(body: &Value) -> Result<Value> {
+    if body["choices"][0]["finish_reason"] != "length" {
+        return parse_content(body);
+    }
+    let content = body["choices"][0]["message"]["content"].as_str()
+        .context("Editor response has no content")?.trim();
+    let content = content.strip_prefix("```json").unwrap_or(content).trim_start();
+    let mut remaining = content.strip_prefix('{').map(str::trim_start)
+        .and_then(|text| text.strip_prefix("\"decisions\"")).map(str::trim_start)
+        .and_then(|text| text.strip_prefix(':')).map(str::trim_start)
+        .and_then(|text| text.strip_prefix('['))
+        .context("Truncated editor response has no decision array")?;
+    let mut decisions = Vec::new();
+    while decisions.len() < 100 {
+        let mut values = serde_json::Deserializer::from_str(remaining).into_iter::<Value>();
+        let Some(Ok(decision)) = values.next() else { break };
+        if !decision.is_object() {
+            break;
+        }
+        decisions.push(decision);
+        let Some(rest) = remaining[values.byte_offset()..].trim_start().strip_prefix(',') else { break };
+        remaining = rest;
+    }
+    ensure!(!decisions.is_empty(), "Model response was truncated before a complete editorial decision");
+    Ok(json!({"decisions":decisions,"partialResponse":true}))
 }
 pub async fn call(
     pool: &PgPool,
@@ -253,7 +285,11 @@ pub async fn call(
             bytes.extend_from_slice(&chunk);
         }
         let body: Value = serde_json::from_slice(&bytes).context("Invalid model response")?;
-        parse_content(&body)
+        if role == "editor" {
+            parse_editor_content(&body)
+        } else {
+            parse_content(&body)
+        }
     }
     .await;
     let (output, error) = match &response {
@@ -303,5 +339,19 @@ mod tests {
         assert_eq!(parse_content(&json!({"choices":[{"finish_reason":"stop","message":{"content":r#"{"decision":"hold"}"#,"reasoning":"private"}}]})).unwrap(), json!({"decision":"hold"}));
         assert!(parse_content(&json!({"choices":[{"finish_reason":"length","message":{"content":"{}"}}]})).is_err());
         assert!(parse_content(&json!({"choices":[{"message":{"content":"explanation {}"}}]})).is_err());
+    }
+
+    #[test]
+    fn truncated_editor_answer_retains_only_complete_decisions() {
+        let response = json!({"choices":[{"finish_reason":"length","message":{"content":
+            r#"{"decisions":[{"clusterId":"one","decision":"defer"},{"clusterId":"two""#
+        }}]});
+        assert_eq!(parse_editor_content(&response).unwrap(), json!({
+            "decisions":[{"clusterId":"one","decision":"defer"}],"partialResponse":true
+        }));
+        assert!(parse_editor_content(&json!({"choices":[{"finish_reason":"length","message":{"content":
+            r#"{"decisions":[{"clusterId":"incomplete""#
+        }}]})).is_err());
+        assert!(parse_content(&response).is_err());
     }
 }

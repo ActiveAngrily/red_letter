@@ -10,7 +10,7 @@ The bundled production profile is `openrouter-nemotron-free`. It uses [NVIDIA Ne
 | Model | `nvidia/nemotron-3-ultra-550b-a55b:free` |
 | Editorial roles | Editor, writer, validator, optional edition model |
 | Routing | Provider fallback disabled and maximum input/output price set to zero |
-| Response | Single JSON object, with role-specific output limits and reasoning excluded from the answer |
+| Response | Single JSON object, with role-specific output limits and reasoning excluded from the answer. Complete editor decisions can be retained when a response reaches its output limit. |
 | Application budget | At most 48 editorial requests/day, 18/minute and 24 per UTC half-day window |
 | Commissioning | Up to 10 new ordinary commissions per 12-hour window with the default budget |
 | Embeddings | Pinned local MiniLM-L6-v2 CPU model; no OpenRouter embedding calls |
