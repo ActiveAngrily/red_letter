@@ -16,7 +16,7 @@ The bundled production profile is `openrouter-nemotron-free`. It uses [NVIDIA Ne
 | Embeddings | Pinned local MiniLM-L6-v2 CPU model; no OpenRouter embedding calls |
 | Edition layout | Deterministic priority layout by default |
 
-The free variant does not advertise native JSON mode. The adapter requests JSON in the prompt and validates parsed output using the newsroom's existing response and evidence checks. Rate-limited calls are deferred. The model-call ledger enforces the configured budgets across worker processes.
+The free variant does not advertise native JSON mode. The adapter requests JSON in the prompt and validates parsed output using the newsroom's existing response and evidence checks. Rate-limited calls are deferred. The editor can retry failed requests within a five-attempt ceiling and a three-successful-request ceiling per half-day. Every attempt still counts towards the overall free request budget. The model-call ledger enforces the configured budgets across worker processes.
 
 OpenRouter's [free-model limits](https://openrouter.ai/docs/api/reference/limits) are 20 requests/minute and 50 requests/day on an account without qualifying credits. Free capacity and availability may vary. An editor call plus independent writer and reviewer requests consume the same quota. A 100-new-story edition exceeds that allowance; actual throughput also depends on holds, rewrites and verified source availability.
 
