@@ -298,7 +298,8 @@ fn balanced_editor_candidates(mut available: Vec<(bool, Value)>, counts: &HashMa
     while !available.is_empty() && selected.len() < limit {
         let position = available.iter().enumerate().min_by_key(|(index,(multiple,candidate))| {
             let section = candidate["section"].as_str().unwrap_or("");
-            (!*multiple, offered.get(section).copied().unwrap_or(0), *index)
+            let count = offered.get(section).copied().unwrap_or(0);
+            (count != 0, !*multiple, count, *index)
         }).unwrap().0;
         let (_, candidate) = available.remove(position);
         if let Some(section) = candidate["section"].as_str() {
@@ -371,6 +372,7 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     let limit = number("RED_LETTER_EDITOR_BATCH", 40, 1, 100)
         .min((remaining + urgent_remaining).saturating_mul(3).max(1));
     let mut available = Vec::new();
+    let mut represented = HashSet::new();
     for c in raw {
         let cluster = c["id"].as_str().unwrap_or("");
         let snapshot = c["snapshotId"].as_str().unwrap_or("");
@@ -390,8 +392,13 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
         {
             continue;
         }
+        if let Some(section) = c["section"].as_str() {
+            represented.insert(section.to_owned());
+        }
         available.push((multiple,c));
-        if available.len() >= limit.saturating_mul(8) {
+        if available.len() >= limit.saturating_mul(8) && SECS.iter().all(|section| {
+            counts.get(*section).copied().unwrap_or(0) > 0 || represented.contains(*section)
+        }) {
             break;
         }
     }
@@ -977,7 +984,13 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
             if let Some(blocks) = pack["blocks"].as_array() {
                 for block in blocks {
                     if let Some(s) = block["text"].as_str() {
-                        ensure!(!copied(&paragraph, s), "Article copies a source passage");
+                        ensure!(
+                            !copied(&paragraph, s),
+                            "Paragraph {} repeats source wording from {} block {}. Rewrite this material in your own sentence structure.",
+                            index + 1,
+                            pack["publisher"].as_str().unwrap_or("a supplied source"),
+                            block["id"].as_str().unwrap_or("unknown")
+                        );
                     }
                 }
             }
@@ -1021,39 +1034,31 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
             "Primary-source claims require explicit publisher attribution"
         );
     }
-    let hero = match &draft["heroImageId"] {
-        Value::Null => None,
-        v => Some(text(v, 128)?),
-    };
+    let eligible = |candidate: &str| cited_packs.iter().any(|pack| {
+        pack["images"].as_array().is_some_and(|images| images.iter().any(|image| {
+            image["id"].as_str() == Some(candidate) && image["eligible"] == true
+        }))
+    });
+    let hero = text(&draft["heroImageId"], 128).ok().filter(|id| eligible(id));
     let mut images = HashSet::new();
     if let Some(h) = &hero {
         images.insert(h.clone());
     }
-    let mut inline = Vec::new();
+    let mut placements: Vec<_> = draft["inlineImages"].as_array().into_iter().flatten()
+        .filter_map(|item| {
+            let after = usize::try_from(item["afterParagraph"].as_u64()?).ok()?;
+            let candidate = text(&item["candidateId"], 128).ok()?;
+            (after > 0 && after <= body.len() && eligible(&candidate)).then_some((after, candidate))
+        }).collect();
+    placements.sort_by_key(|(after, _)| *after);
     let mut last = 0;
-    for item in arr(&draft["inlineImages"])? {
-        let after = item["afterParagraph"]
-            .as_u64()
-            .context("Invalid image position")? as usize;
-        let candidate = text(&item["candidateId"], 128)?;
-        ensure!(
-            after > last && after <= body.len() && images.insert(candidate.clone()),
-            "Invalid or repeated image placement"
-        );
-        last = after;
-        inline.push((after, candidate));
-    }
-    ensure!(inline.len() <= 20, "Too many images");
-    for candidate in images {
-        ensure!(
-            cited_packs.iter().any(
-                |p| p["images"].as_array().is_some_and(|a| a
-                    .iter()
-                    .any(|i| i["id"].as_str() == Some(&candidate) && i["eligible"] == true))
-            ),
-            "Image is not eligible or not linked to cited evidence"
-        );
-    }
+    let inline = placements.into_iter().filter(|(after, candidate)| {
+        if *after == last || !images.insert(candidate.clone()) {
+            return false;
+        }
+        last = *after;
+        true
+    }).take(20).collect();
     Ok(CheckedDraft {
         headline,
         summary,
@@ -1524,8 +1529,33 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
         set_status(pool, job, "drafting").await?;
         let input = json!({"role":"writer","assignment":commission,"sources":sources,
             "failures":failures,"previousReview":previous_review});
-        let raw = model::call(pool, "writer", Some(&job.assignment), &input).await?;
-        if let Some(reason) = raw.get("holdReason") {
+        // A previous response may become usable after a deterministic fix. Only
+        // recover a draft for this exact commission and retrieved snapshot set.
+        let recovered = if attempt == 1 && last_rejection.is_some() {
+            let previous: Vec<(i64, Value)> = sqlx::query_as(
+                "SELECT m.id,m.output FROM newsroom_model_calls m
+                 WHERE m.role='writer' AND m.assignment_id=$1 AND m.output IS NOT NULL
+                   AND m.input->'context'->'assignment'=$2
+                   AND (SELECT jsonb_agg(source->'snapshotId' ORDER BY position)
+                        FROM jsonb_array_elements(m.input->'context'->'sources')
+                        WITH ORDINALITY t(source,position))=$3
+                 ORDER BY m.id DESC LIMIT 5",
+            ).bind(&job.assignment).bind(&commission)
+            .bind(json!(packs.iter().map(|p| &p["snapshotId"]).collect::<Vec<_>>()))
+            .fetch_all(pool).await?;
+            previous.into_iter().find(|(_, raw)| check_draft(raw, &commission, &packs).is_ok())
+        } else {
+            None
+        };
+        let mut raw = if let Some((call, raw)) = recovered {
+            let mut db = pool.acquire().await?;
+            event(&mut db, Some(&job.assignment), Some(&job.key), "draft_recovered",
+                &json!({"modelCallId":call})).await?;
+            raw
+        } else {
+            model::call(pool, "writer", Some(&job.assignment), &input).await?
+        };
+        if let Some(reason) = raw.get("holdReason").filter(|value| !value.is_null()) {
             let reason = text(reason, 500)?;
             set_status(pool, job, "held").await?;
             let mut db = pool.acquire().await?;
@@ -1554,6 +1584,10 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
                 return Err(error);
             }
         };
+        raw["heroImageId"] = json!(checked.hero);
+        raw["inlineImages"] = json!(checked.inline.iter().map(|(after, candidate)| {
+            json!({"afterParagraph":after,"candidateId":candidate})
+        }).collect::<Vec<_>>());
         let entry = make_entry(
             pool,
             &job.assignment,
@@ -2808,6 +2842,12 @@ mod tests {
         let selected = balanced_editor_candidates(candidates,&counts,3);
         assert_eq!(selected.iter().map(|c| c["id"].as_str().unwrap()).collect::<Vec<_>>(),
                    vec!["culture1","sports1","world1"]);
+        let only_primary = vec![
+            (true, json!({"id":"world-extra","section":"world"})),
+            (false, json!({"id":"official-culture","section":"culture"})),
+        ];
+        let selected = balanced_editor_candidates(only_primary, &counts, 1);
+        assert_eq!(selected[0]["id"], "official-culture");
     }
 
     #[test]
@@ -2889,6 +2929,17 @@ mod tests {
             json!({"paragraph":1,"sourceIds":["r2","r1"]}),
             json!({"paragraph":2,"sourceIds":["r2"]}),
         ]);
+        let mut photos = packs.clone();
+        photos[0]["images"] = json!([{"id":"photo","eligible":true}]);
+        let mut illustrated = reordered.clone();
+        illustrated["heroImageId"] = json!("photo");
+        illustrated["inlineImages"] = json!([
+            {"afterParagraph":1,"candidateId":"photo"},
+            {"afterParagraph":2,"candidateId":"unknown"},
+        ]);
+        let checked = check_draft(&illustrated, &commission, &photos).unwrap();
+        assert_eq!(checked.hero.as_deref(), Some("photo"));
+        assert!(checked.inline.is_empty());
         let mut bad = draft.clone();
         bad["paragraphs"][1]["evidence"][0]["blockIds"] = json!(["unknown"]);
         assert!(check_draft(&bad, &commission, &packs).is_err());
