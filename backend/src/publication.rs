@@ -435,8 +435,8 @@ fn publish_mode(preferred: Option<&str>, fallback: Option<&str>) -> bool {
 }
 
 fn require_publish_mode() -> ApiResult<()> {
-    let preferred = std::env::var("RED_LETTER_NEWSROOM_MODE").ok();
-    let fallback = std::env::var("RED_LETTER_NEWS_MODE").ok();
+    let preferred = crate::runtime_config::setting("RED_LETTER_NEWSROOM_MODE");
+    let fallback = crate::runtime_config::setting("RED_LETTER_NEWS_MODE");
     if !publish_mode(preferred.as_deref(), fallback.as_deref()) {
         return Err(Problem::conflict(
             "Newsroom publication is disabled in shadow mode.",
@@ -1599,7 +1599,7 @@ pub(crate) async fn briefing(db: &mut PgConnection, id: &str, data: &Value) -> A
     Ok(false)
 }
 
-async fn activate_staged(pool: &PgPool) -> ApiResult<Option<String>> {
+pub(crate) async fn activate_staged(pool: &PgPool) -> ApiResult<Option<String>> {
     let mut db = locked(pool).await?;
     let slot = slot(Utc::now());
     let staged: Option<(Value, Option<Value>)> = sqlx::query_as(

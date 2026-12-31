@@ -30,8 +30,12 @@ jobs:
               assert feed['poll_minutes'] == 60, feed['id']
               assert feed['min_poll_minutes'] == 60, feed['id']
           PY
+      - name: Check SSH console syntax
+        run: python3 -m py_compile ops/admin/redletter-admin.py
       - name: Build and test backend
-        run: docker build --target test -f backend/Dockerfile .
+        run: docker build --target test -f backend/Dockerfile -t red-letter-admin-tests:local .
+      - name: Test administration database integration
+        run: python3 backend/checks/admin-smoke.py
 
   frontend:
     runs-on: ubuntu-latest
@@ -74,6 +78,7 @@ jobs:
           install -m 644 backend/feeds.production.json "$RUNNER_TEMP/red-letter-release/feeds.production.json"
           install -m 644 ops/Caddyfile.production "$RUNNER_TEMP/red-letter-release/Caddyfile.production"
           install -m 755 ops/deploy-release.sh "$RUNNER_TEMP/red-letter-release/deploy-release.sh"
+          install -m 755 ops/admin/redletter-admin.py "$RUNNER_TEMP/red-letter-release/redletter-admin.py"
       - name: Publish the production release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -7,8 +7,6 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    env,
-    io::Read,
     time::Duration as StdDuration,
 };
 
@@ -25,17 +23,7 @@ fn stable_id(prefix: &str, value: &str) -> String {
     format!("{prefix}-{}", &digest(value)[..32])
 }
 fn registry() -> Result<String> {
-    if let Some(path) = env::var_os("RED_LETTER_FEED_REGISTRY") {
-        let mut content = String::new();
-        std::fs::File::open(path)
-            .context("Open feed registry")?
-            .take(256 * 1024 + 1)
-            .read_to_string(&mut content)?;
-        ensure!(content.len() <= 256 * 1024, "Feed registry exceeds 256 KiB");
-        Ok(content)
-    } else {
-        Ok(include_str!("../feeds.json").to_owned())
-    }
+    Ok(crate::runtime_config::registry()?.to_string())
 }
 fn stamp(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Micros, true)
@@ -339,7 +327,7 @@ pub async fn poll(pool: &PgPool, force: bool) -> Result<Value> {
             count,
             added,
             failures,
-            std::env::var("RED_LETTER_FEED_FIXED_INTERVAL").is_ok_and(|v| v == "true"),
+            crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL").is_some_and(|v| v == "true"),
         );
         let delay = (interval * 60).max(outcome.retry_after_seconds.unwrap_or(0));
         let next = outcome.completed_at + Duration::seconds(delay);
@@ -450,18 +438,16 @@ struct EmbeddingConfig {
 }
 impl EmbeddingConfig {
     fn from_env() -> Result<Option<Self>> {
-        let url = env::var("RED_LETTER_EMBEDDING_URL")
-            .ok()
+        let url = crate::runtime_config::setting("RED_LETTER_EMBEDDING_URL")
             .filter(|s| !s.trim().is_empty());
-        let model = env::var("RED_LETTER_EMBEDDING_MODEL")
-            .ok()
+        let model = crate::runtime_config::setting("RED_LETTER_EMBEDDING_MODEL")
             .filter(|s| !s.trim().is_empty());
         if url.is_none() && model.is_none() {
             return Ok(None);
         }
-        let version = env::var("RED_LETTER_EMBEDDING_VERSION").ok();
-        let key = env::var("RED_LETTER_EMBEDDING_KEY").ok();
-        let allow_http = env::var("RED_LETTER_EMBEDDING_ALLOW_HTTP").is_ok_and(|v| v.trim() == "1");
+        let version = crate::runtime_config::setting("RED_LETTER_EMBEDDING_VERSION");
+        let key = crate::runtime_config::setting("RED_LETTER_EMBEDDING_KEY");
+        let allow_http = crate::runtime_config::setting("RED_LETTER_EMBEDDING_ALLOW_HTTP").is_some_and(|v| v.trim() == "1");
         Ok(Some(Self::parse(
             &url.context("RED_LETTER_EMBEDDING_URL is required")?,
             &model.context("RED_LETTER_EMBEDDING_MODEL is required")?,
@@ -1039,8 +1025,7 @@ async fn cluster_incoming(db: &mut PgConnection, model: &str) -> Result<(usize, 
     let mut touched = HashSet::new();
     let count = incoming.len();
     let mut anchors: HashMap<String, Story> = HashMap::new();
-    let threshold = env::var("RED_LETTER_CLUSTER_SIMILARITY")
-        .ok()
+    let threshold = crate::runtime_config::setting("RED_LETTER_CLUSTER_SIMILARITY")
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.84)
         .clamp(0.70, 0.99);
@@ -1299,6 +1284,7 @@ async fn snapshot(db: &mut PgConnection, cluster_id: &str) -> Result<bool> {
 }
 
 pub async fn cluster(pool: &PgPool) -> Result<Value> {
+    if crate::runtime_config::setting("RED_LETTER_MODEL_PAUSED").as_deref() == Some("true") { return Ok(json!({"state":"paused"})); }
     let policies = feeds::discovery_policies(&registry()?)?;
     let mut lock = pool.begin().await?;
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
@@ -1357,8 +1343,7 @@ pub async fn clusters_for_editor(
     considered: &[String],
 ) -> Result<Vec<Value>> {
     let limit = limit.clamp(0, 500);
-    let hours = env::var("RED_LETTER_DISCOVERY_HOURS")
-        .ok()
+    let hours = crate::runtime_config::setting("RED_LETTER_DISCOVERY_HOURS")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(72)
         .clamp(12, 168);

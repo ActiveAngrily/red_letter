@@ -6,7 +6,6 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::{
     collections::{HashMap, HashSet},
-    env,
     time::{Duration as StdDuration, Instant},
 };
 use tokio::task::JoinSet;
@@ -20,10 +19,7 @@ pub(crate) const EDITOR_LOCK: i64 = 20541011;
 const MODEL_LOCK: i64 = 20541012;
 
 fn setting(key: &str) -> Option<String> {
-    env::var(key)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+    crate::runtime_config::setting(key)
 }
 fn number(key: &str, default: usize, min: usize, max: usize) -> usize {
     setting(key)
@@ -152,7 +148,10 @@ async fn model_call(
     assignment: Option<&str>,
     input: &Value,
 ) -> Result<Value> {
+    ensure!(crate::runtime_config::available(), "Live configuration unavailable");
+    ensure!(setting("RED_LETTER_MODEL_PAUSED").as_deref() != Some("true"), "Model calls are paused");
     let config = Model::load(role)?;
+    let prompt = format!("{}\nEditorial configuration: {}\n{}", role_prompt(role), crate::runtime_config::custom_settings(), setting(&format!("RED_LETTER_{}_INSTRUCTIONS", role.to_uppercase())).unwrap_or_default());
     let encoded = serde_json::to_string(input)?;
     ensure!(
         encoded.len() <= 1_500_000,
@@ -202,7 +201,7 @@ async fn model_call(
         let mut req = client.post(config.endpoint.clone()).json(
             &json!({"model":config.model,"temperature":0,
             "response_format":{"type":"json_object"},"messages":[
-                {"role":"system","content":role_prompt(role)},{"role":"user","content":encoded}]}),
+                {"role":"system","content":prompt},{"role":"user","content":encoded}]}),
         );
         if let Some(key) = &config.key {
             req = req.bearer_auth(key);
@@ -513,7 +512,7 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     )
     .fetch_all(pool)
     .await?;
-    let review_revision = env::var("RED_LETTER_EDITOR_REVIEW_REVISION").unwrap_or_else(|_| "initial".into());
+    let review_revision = setting("RED_LETTER_EDITOR_REVIEW_REVISION").unwrap_or_else(|| "initial".into());
     let considered: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT detail->>'snapshotId' FROM newsroom_events
          WHERE event='editor_decision' AND detail->>'editionSlot'=$1
@@ -2621,7 +2620,7 @@ async fn stage_at(pool: &PgPool, edition_slot: DateTime<Utc>, launch_cutoff: Opt
     )
 }
 
-async fn stage(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
+pub(crate) async fn stage(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     if mode()? != "publish" {
         return Ok(json!({"state":"shadow","staged":false}));
     }
@@ -2646,7 +2645,7 @@ async fn stage(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
         (_, Err(error)) => Err(error),
     }
 }
-async fn status(pool: &PgPool) -> Result<Value> {
+pub(crate) async fn status(pool: &PgPool) -> Result<Value> {
     Ok(sqlx::query_scalar(
         "SELECT jsonb_build_object(
           'assignments',(SELECT count(*) FROM newsroom_assignments),
@@ -2715,20 +2714,21 @@ async fn once(pool: &PgPool, skip_poll: bool, current: bool) -> Result<()> {
     Ok(())
 }
 async fn next_boundary() {
+    let interval = number("RED_LETTER_CLUSTER_INTERVAL_SECONDS", 1200, 60, 3600) as i64;
     let now = Utc::now().timestamp();
-    tokio::time::sleep(StdDuration::from_secs((1200 - now.rem_euclid(1200)) as u64)).await;
+    tokio::time::sleep(StdDuration::from_secs((interval - now.rem_euclid(interval)) as u64)).await;
 }
 async fn poll_loop(pool: PgPool) -> Result<()> {
     loop {
-        if let Err(e) = discovery::poll(&pool, false).await {
+        if setting("RED_LETTER_POLL_PAUSED").as_deref() != Some("true") && let Err(e) = discovery::poll(&pool, false).await {
             eprintln!("Feed polling failed: {e:#}");
         }
-        tokio::time::sleep(StdDuration::from_secs(30)).await;
+        tokio::time::sleep(StdDuration::from_secs(number("RED_LETTER_POLL_SCAN_SECONDS",30,15,300) as u64)).await;
     }
 }
 async fn cluster_loop(pool: PgPool) -> Result<()> {
     loop {
-        if let Err(e) = discovery::cluster(&pool).await {
+        if setting("RED_LETTER_MODEL_PAUSED").as_deref() != Some("true") && let Err(e) = discovery::cluster(&pool).await {
             eprintln!("Clustering failed: {e:#}");
         }
         next_boundary().await;
@@ -2736,7 +2736,7 @@ async fn cluster_loop(pool: PgPool) -> Result<()> {
 }
 async fn editor_loop(pool: PgPool) -> Result<()> {
     loop {
-        if let Err(e) = editor(&pool, false, false).await {
+        if setting("RED_LETTER_MODEL_PAUSED").as_deref() != Some("true") && let Err(e) = editor(&pool, false, false).await {
             eprintln!("Editor deferred: {e:#}");
         }
         if let Err(e) = queue_revalidations(&pool).await {
@@ -2748,10 +2748,10 @@ async fn editor_loop(pool: PgPool) -> Result<()> {
 }
 async fn writer_loop(pool: PgPool) -> Result<()> {
     loop {
-        if let Err(e) = writer(&pool).await {
+        if setting("RED_LETTER_MODEL_PAUSED").as_deref() != Some("true") && let Err(e) = writer(&pool).await {
             eprintln!("Writer deferred: {e:#}");
         }
-        tokio::time::sleep(StdDuration::from_secs(5)).await;
+        tokio::time::sleep(StdDuration::from_secs(number("RED_LETTER_WRITER_INTERVAL_SECONDS",5,5,300) as u64)).await;
     }
 }
 async fn stage_loop(pool: PgPool) -> Result<()> {
@@ -2767,7 +2767,7 @@ async fn stage_loop(pool: PgPool) -> Result<()> {
                 eprintln!("Live closure deferred: {e:#}");
             }
         }
-        tokio::time::sleep(StdDuration::from_secs(60)).await;
+        tokio::time::sleep(StdDuration::from_secs(number("RED_LETTER_STAGE_INTERVAL_SECONDS",60,15,900) as u64)).await;
     }
 }
 async fn worker(pool: &PgPool) -> Result<()> {

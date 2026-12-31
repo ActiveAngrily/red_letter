@@ -80,17 +80,13 @@ fn stable_id(prefix: &str, parts: &[&str]) -> String {
     format!("{prefix}_{:x}", digest.finalize())
 }
 fn registry() -> Result<Value> {
-    let source = if let Some(path) = std::env::var_os("RED_LETTER_FEED_REGISTRY") {
-        let data = std::fs::read(path).context("Read configured source registry")?;
-        ensure!(
-            data.len() <= 256 * 1024,
-            "Source registry exceeds size limit"
-        );
-        serde_json::from_slice(&data)?
-    } else {
-        serde_json::from_str(include_str!("../feeds.json"))?
-    };
-    Ok(source)
+    crate::runtime_config::registry()
+}
+pub(crate) fn validate_registry(registry: &Value) -> Result<()> {
+    for entry in registry.as_array().context("Expected a source list")? {
+        policy_from(registry, entry["id"].as_str().context("Missing source ID")?)?;
+    }
+    Ok(())
 }
 fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
     let entry = registry
@@ -263,7 +259,7 @@ fn validate_url(url: &Url, hosts: &[String]) -> Result<String> {
     }
     Ok(host.to_owned())
 }
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, c, _] = v4.octets();

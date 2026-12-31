@@ -179,18 +179,7 @@ async fn sync_source_policies(
 }
 
 fn registry() -> Result<String> {
-    if let Some(path) = env::var_os("RED_LETTER_FEED_REGISTRY") {
-        let file = std::fs::File::open(path).context("Open configured feed registry")?;
-        let mut content = String::new();
-        use std::io::Read;
-        file.take(256 * 1024 + 1).read_to_string(&mut content)?;
-        if content.len() > 256 * 1024 {
-            bail!("Feed registry exceeds 256 KiB");
-        }
-        Ok(content)
-    } else {
-        Ok(include_str!("../feeds.json").into())
-    }
+    Ok(crate::runtime_config::registry()?.to_string())
 }
 
 async fn save_report(db: &mut PgConnection, report: &Report) -> Result<u64, sqlx::Error> {

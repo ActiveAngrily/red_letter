@@ -13,7 +13,7 @@ use std::{
 };
 use url::{Host, Url};
 
-const MAX_SOURCES: usize = 300;
+const MAX_SOURCES: usize = 500;
 const MAX_ITEMS: usize = 100;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARALLEL: usize = 6;
@@ -126,7 +126,7 @@ fn parse_sources(registry: &str) -> Result<Vec<Source>> {
         .as_array()
         .context("Feed registry must be an array")?;
     ensure!(
-        !sources.is_empty() && sources.len() <= MAX_SOURCES,
+        sources.len() <= MAX_SOURCES,
         "Feed registry size is outside the pilot limits"
     );
     let mut seen = HashSet::new();
@@ -372,8 +372,19 @@ pub async fn fetch_scheduled(
     Ok(results)
 }
 
+async fn public_feed_client(source: &Source) -> Result<Client> {
+    let host = source.url.host_str().context("Feed host missing")?;
+    let addresses: Vec<_> = tokio::time::timeout(Duration::from_secs(5),
+        tokio::net::lookup_host((host,443))).await.context("Feed DNS timeout")??.collect();
+    ensure!(!addresses.is_empty() && addresses.iter().all(|a| crate::retrieval::public_ip(a.ip())),
+        "Feed DNS resolved to a non-public address");
+    Ok(Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .user_agent("Red Letter RSS reader").connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15)).resolve_to_addrs(host,&addresses).build()?)
+}
+
 async fn fetch_conditional(
-    client: &Client,
+    _client: &Client,
     source: &Source,
     state: &PollState,
 ) -> (
@@ -382,6 +393,7 @@ async fn fetch_conditional(
     Option<String>,
     Option<i64>,
 ) {
+    let client = match public_feed_client(source).await {Ok(client)=>client,Err(error)=>return (Err(error),None,None,None)};
     let mut request = client
         .get(source.url.clone())
         .header(
@@ -510,7 +522,8 @@ fn classify_feed_error(error: &anyhow::Error) -> &'static str {
     "source_error"
 }
 
-async fn fetch_source(client: &Client, source: &Source) -> Result<Vec<Report>> {
+async fn fetch_source(_client: &Client, source: &Source) -> Result<Vec<Report>> {
+    let client = public_feed_client(source).await?;
     let mut response = client
         .get(source.url.clone())
         .header(

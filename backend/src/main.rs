@@ -1,3 +1,5 @@
+mod admin;
+mod runtime_config;
 mod cli;
 mod contract;
 mod discovery;
@@ -244,6 +246,7 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "011_publication_assignment_version.sql",
             include_str!("../migrations/011_publication_assignment_version.sql"),
         ),
+        ("012_administration.sql", include_str!("../migrations/012_administration.sql")),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
@@ -324,6 +327,8 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "red_letter_publisher",
             "GRANT SELECT ON published_media_assets TO",
         ),
+        ("READER_ROLE", "red_letter_reader", "GRANT SELECT ON admin_settings, admin_feed_overrides TO"),
+        ("PUBLISHER_ROLE", "red_letter_publisher", "GRANT SELECT ON admin_settings, admin_feed_overrides, admin_secrets TO"),
     ] {
         let role = env::var(key).unwrap_or_else(|_| default.into());
         let identifier = format!("\"{}\"", role.replace('"', "\"\""));
@@ -337,6 +342,7 @@ async fn migrate(pool: &PgPool) -> Result<()> {
 
 async fn serve(publisher: bool, address: &str) -> Result<()> {
     let pool = pool()?;
+    runtime_config::initialize(&pool, publisher, true).await?;
     let contract = contract::Contract::new(publisher)?;
     let specification = contract.spec.clone();
     let router = if publisher {
@@ -400,6 +406,7 @@ async fn shutdown() {
 
 async fn serve_preview() -> Result<()> {
     let pool = pool()?;
+    runtime_config::initialize(&pool, false, true).await?;
     let app = reader::preview_router(pool).layer(middleware::map_response(
         |mut response: Response| async {
             response.headers_mut().insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
@@ -438,16 +445,19 @@ async fn main() -> Result<()> {
             migrate(&pool()?).await
         }
         Some("scheduler") => {
-            publication::schedule(&pool()?, args.get(1).is_some_and(|arg| arg == "--once")).await
+            let pool = pool()?;
+            runtime_config::initialize(&pool, true, true).await?;
+            publication::schedule(&pool, args.get(1).is_some_and(|arg| arg == "--once")).await
         }
         Some(
             "ingest" | "draft-news" | "publish-news" | "news-status" | "news-draft"
             | "approve-draft" | "news-worker",
-        ) => news::run(&pool()?, &args).await,
+        ) => { let pool = pool()?; runtime_config::initialize(&pool, true, true).await?; news::run(&pool, &args).await },
         Some(
             "newsroom-worker" | "newsroom-run" | "newsroom-status" | "newsroom-poll"
             | "newsroom-cluster" | "newsroom-editor" | "newsroom-writer" | "newsroom-stage",
-        ) => newsroom::run(&pool()?, &args).await,
+        ) => { let pool = pool()?; runtime_config::initialize(&pool, true, true).await?; newsroom::run(&pool, &args).await },
+        Some("admin-api") => admin::run(&pool()?).await,
         Some("import-legacy") => {
             let path = args.get(1).context("import-legacy <export.json>")?;
             legacy::run(&pool()?, path).await

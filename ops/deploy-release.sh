@@ -40,6 +40,7 @@ required = [
     "feeds.production.json",
     "Caddyfile.production",
     "deploy-release.sh",
+    "redletter-admin.py",
 ]
 if any(name not in assets for name in required):
     raise SystemExit("The latest production release is missing deployment assets")
