@@ -1,0 +1,158 @@
+name: red-letter-dev
+
+x-backend: &backend
+  image: red-letter-backend:local
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+
+x-content-environment: &content-environment
+  RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
+  RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
+  RED_LETTER_MEDIA_BASE_URL: ${RED_LETTER_MEDIA_BASE_URL:-http://127.0.0.1:${READER_PORT:-8080}}
+  RED_LETTER_NEWSROOM_MODE: ${RED_LETTER_NEWSROOM_MODE:-${RED_LETTER_NEWS_MODE:-shadow}}
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: red_letter
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate .env as documented in docs/development.md}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=$$POSTGRES_PASSWORD psql -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB -Atqc 'SELECT 1'"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *backend
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgresql://red_letter_owner:${DB_OWNER_PASSWORD:?Generate .env as documented in docs/development.md}@db/red_letter
+      BOOTSTRAP_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db/red_letter
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD}
+      DB_READER_PASSWORD: ${DB_READER_PASSWORD:?Generate .env as documented in docs/development.md}
+      DB_PUBLISHER_PASSWORD: ${DB_PUBLISHER_PASSWORD:?Generate .env as documented in docs/development.md}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  reader:
+    <<: *backend
+    restart: unless-stopped
+    command: ["reader"]
+    environment:
+      <<: *content-environment
+      DATABASE_URL: postgresql://red_letter_reader:${DB_READER_PASSWORD}@db/red_letter
+    volumes:
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
+      - media:/var/lib/red-letter/media:ro
+    ports:
+      - "127.0.0.1:${READER_PORT:-8080}:8080"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "red-letter", "probe", "http://127.0.0.1:8080/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  publisher:
+    <<: *backend
+    restart: unless-stopped
+    command: ["publisher"]
+    environment:
+      <<: *content-environment
+      DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
+      PUBLISHER_TOKEN: ${PUBLISHER_TOKEN:?Generate .env as documented in docs/development.md}
+      PUBLISHER_URL: http://127.0.0.1:8081
+      READER_URL: http://reader:8080
+    volumes:
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
+      - media:/var/lib/red-letter/media:ro
+    ports:
+      - "127.0.0.1:${PUBLISHER_PORT:-8081}:8081"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "red-letter", "probe", "http://127.0.0.1:8081/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  scheduler:
+    <<: *backend
+    restart: unless-stopped
+    command: ["scheduler"]
+    environment:
+      <<: *content-environment
+      DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
+    volumes:
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
+      - media:/var/lib/red-letter/media:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  news:
+    <<: *backend
+    profiles: ["news"]
+    restart: unless-stopped
+    command: ["newsroom-worker"]
+    environment:
+      <<: *content-environment
+      DATABASE_URL: postgresql://red_letter_publisher:${DB_PUBLISHER_PASSWORD}@db/red_letter
+      RED_LETTER_NEWS_MODE: ${RED_LETTER_NEWS_MODE:-shadow}
+      RED_LETTER_MODEL_PROFILE: ${RED_LETTER_MODEL_PROFILE:-custom}
+      RED_LETTER_OPENROUTER_KEY: ${RED_LETTER_OPENROUTER_KEY:-}
+      RED_LETTER_EMBEDDING_URL: ${RED_LETTER_EMBEDDING_URL:-}
+      RED_LETTER_EMBEDDING_MODEL: ${RED_LETTER_EMBEDDING_MODEL:-}
+      RED_LETTER_EMBEDDING_KEY: ${RED_LETTER_EMBEDDING_KEY:-}
+      RED_LETTER_EMBEDDING_VERSION: ${RED_LETTER_EMBEDDING_VERSION:-}
+      RED_LETTER_EMBEDDING_ALLOW_HTTP: ${RED_LETTER_EMBEDDING_ALLOW_HTTP:-0}
+      RED_LETTER_CLUSTER_SIMILARITY: ${RED_LETTER_CLUSTER_SIMILARITY:-0.84}
+      RED_LETTER_DISCOVERY_HOURS: ${RED_LETTER_DISCOVERY_HOURS:-72}
+      RED_LETTER_ARTICLE_TARGET: ${RED_LETTER_ARTICLE_TARGET:-100}
+      RED_LETTER_EDITOR_TARGET: ${RED_LETTER_EDITOR_TARGET:-${RED_LETTER_ARTICLE_TARGET:-100}}
+      RED_LETTER_EDITOR_BATCH: ${RED_LETTER_EDITOR_BATCH:-40}
+      RED_LETTER_URGENT_TARGET: ${RED_LETTER_URGENT_TARGET:-5}
+      RED_LETTER_REVALIDATE_HOURS: ${RED_LETTER_REVALIDATE_HOURS:-24}
+      RED_LETTER_MODEL_DAILY_CALLS: ${RED_LETTER_MODEL_DAILY_CALLS:-10000}
+      RED_LETTER_MODEL_TIMEOUT_SECONDS: ${RED_LETTER_MODEL_TIMEOUT_SECONDS:-90}
+      RED_LETTER_MODEL_SOURCE_CHARS: ${RED_LETTER_MODEL_SOURCE_CHARS:-300000}
+      RED_LETTER_WRITER_CONCURRENCY: ${RED_LETTER_WRITER_CONCURRENCY:-4}
+      RED_LETTER_WRITER_BATCH: ${RED_LETTER_WRITER_BATCH:-1000}
+      RED_LETTER_WRITER_DRAFTS: ${RED_LETTER_WRITER_DRAFTS:-3}
+      RED_LETTER_AUTO_LIVE: ${RED_LETTER_AUTO_LIVE:-false}
+      RED_LETTER_SYNTHESIS_URL: ${RED_LETTER_SYNTHESIS_URL:-}
+      RED_LETTER_SYNTHESIS_MODEL: ${RED_LETTER_SYNTHESIS_MODEL:-}
+      RED_LETTER_SYNTHESIS_KEY: ${RED_LETTER_SYNTHESIS_KEY:-}
+      RED_LETTER_MODEL_ALLOW_HTTP: ${RED_LETTER_MODEL_ALLOW_HTTP:-0}
+      RED_LETTER_EDITOR_URL: ${RED_LETTER_EDITOR_URL:-}
+      RED_LETTER_EDITOR_MODEL: ${RED_LETTER_EDITOR_MODEL:-}
+      RED_LETTER_EDITOR_KEY: ${RED_LETTER_EDITOR_KEY:-}
+      RED_LETTER_WRITER_URL: ${RED_LETTER_WRITER_URL:-}
+      RED_LETTER_WRITER_MODEL: ${RED_LETTER_WRITER_MODEL:-}
+      RED_LETTER_WRITER_KEY: ${RED_LETTER_WRITER_KEY:-}
+      RED_LETTER_VALIDATOR_URL: ${RED_LETTER_VALIDATOR_URL:-}
+      RED_LETTER_VALIDATOR_MODEL: ${RED_LETTER_VALIDATOR_MODEL:-}
+      RED_LETTER_VALIDATOR_KEY: ${RED_LETTER_VALIDATOR_KEY:-}
+      RED_LETTER_EDITION_URL: ${RED_LETTER_EDITION_URL:-}
+      RED_LETTER_EDITION_MODEL: ${RED_LETTER_EDITION_MODEL:-}
+      RED_LETTER_EDITION_KEY: ${RED_LETTER_EDITION_KEY:-}
+    volumes:
+      - ${RED_LETTER_FEED_REGISTRY_FILE:-./backend/config/feeds/default.json}:/etc/red-letter/feeds.json:ro
+      - media:/var/lib/red-letter/media
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  database:
+  media:

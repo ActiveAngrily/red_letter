@@ -1,0 +1,2812 @@
+use crate::{SECTIONS, contract::Contract, coverage::Coverage, discovery, model, publication, retrieval, slot, timestamp};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, PgPool};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration as StdDuration, Instant},
+};
+use tokio::task::JoinSet;
+
+const SECS: [&str; 7] = [
+    "world", "india", "politics", "business", "tech", "sports", "culture",
+];
+const MAX_ATTEMPTS: i32 = 5;
+pub(crate) const EDITOR_LOCK: i64 = 20541011;
+
+fn setting(key: &str) -> Option<String> {
+    crate::runtime_config::setting(key)
+}
+fn number(key: &str, default: usize, min: usize, max: usize) -> usize {
+    setting(key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+        .clamp(min, max)
+}
+fn mode() -> Result<String> {
+    let mode = setting("RED_LETTER_NEWSROOM_MODE")
+        .or_else(|| setting("RED_LETTER_NEWS_MODE"))
+        .unwrap_or_else(|| "shadow".into());
+    ensure!(
+        matches!(mode.as_str(), "shadow" | "publish"),
+        "Newsroom mode must be shadow or publish"
+    );
+    Ok(mode)
+}
+fn id(prefix: &str, value: &str) -> String {
+    let hash = Sha256::digest(value.as_bytes());
+    format!("{prefix}_{:x}", hash)[..prefix.len() + 1 + 32].to_owned()
+}
+fn arr(value: &Value) -> Result<&Vec<Value>> {
+    value.as_array().context("Expected an array")
+}
+fn text(value: &Value, max: usize) -> Result<String> {
+    let s = value.as_str().context("Expected text")?.trim();
+    ensure!(
+        !s.is_empty() && s.chars().count() <= max && !s.chars().any(|c| c == '\0'),
+        "Text is empty or exceeds its limit"
+    );
+    Ok(s.to_owned())
+}
+fn strings(value: &Value, max: usize) -> Result<Vec<String>> {
+    let a = arr(value)?;
+    ensure!(a.len() <= max, "Too many values");
+    let out: Vec<_> = a.iter().map(|v| text(v, 200)).collect::<Result<_>>()?;
+    ensure!(
+        out.iter().collect::<HashSet<_>>().len() == out.len(),
+        "Repeated values"
+    );
+    Ok(out)
+}
+fn sections(value: &Value) -> Result<Vec<String>> {
+    let out = strings(value, 7)?;
+    ensure!(
+        !out.is_empty() && out.iter().all(|s| SECS.contains(&s.as_str())),
+        "Invalid sections"
+    );
+    Ok(out)
+}
+fn dt(value: &Value) -> Result<DateTime<Utc>> {
+    value
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .context("Invalid timestamp")
+}
+fn next_slot(now: DateTime<Utc>) -> DateTime<Utc> {
+    slot(now) + Duration::hours(12)
+}
+fn issue_id(at: DateTime<Utc>) -> String {
+    format!("issue_{}", at.format("%Y%m%d_%H"))
+}
+async fn event(
+    db: &mut PgConnection,
+    assignment: Option<&str>,
+    job: Option<&str>,
+    name: &str,
+    detail: &Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO newsroom_events(assignment_id,job_key,event,detail) VALUES($1,$2,$3,$4)",
+    )
+    .bind(assignment)
+    .bind(job)
+    .bind(name)
+    .bind(detail)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+async fn lock_job(db: &mut PgConnection, job: &Job) -> Result<()> {
+    let active: Option<String> = sqlx::query_scalar(
+        "SELECT j.key FROM newsroom_jobs j JOIN newsroom_assignments a ON a.id=j.assignment_id
+         WHERE j.key=$1 AND j.lease_token=$2 AND j.state='running' AND j.lease_until > now()
+           AND a.current_version=j.version FOR UPDATE OF j,a",
+    )
+    .bind(&job.key)
+    .bind(&job.token)
+    .fetch_optional(db)
+    .await?;
+    ensure!(active.is_some(), "Job lease or assignment version expired");
+    Ok(())
+}
+async fn set_status(pool: &PgPool, job: &Job, status: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    lock_job(&mut tx, job).await?;
+    sqlx::query("UPDATE newsroom_assignment_versions SET status=$3,updated_at=now() WHERE assignment_id=$1 AND version=$2")
+        .bind(&job.assignment).bind(job.version).bind(status).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+fn report_groups(report: &Value) -> (String, Option<String>) {
+    let group = report["independenceGroup"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| report["sourceId"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let syndication = report["syndicationGroup"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (group, syndication)
+}
+// Reports sharing a publisher group or a syndication group constitute one source.
+fn independent_count(reports: &[Value]) -> usize {
+    let mut groups: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
+    for report in reports {
+        let (group, syndication) = report_groups(report);
+        if group.is_empty() {
+            continue;
+        }
+        let mut mine = (HashSet::from([group.to_lowercase()]), HashSet::new());
+        if let Some(publisher) = report["publisher"].as_str() {
+            if !publisher.trim().is_empty() {
+                mine.0.insert(format!("publisher:{}", publisher.trim().to_lowercase()));
+            }
+        }
+        if let Some(s) = syndication {
+            mine.1.insert(s.to_lowercase());
+        }
+        if let Some(summary) = report["summary"].as_str().filter(|s| s.chars().count() >= 60) {
+            mine.1.insert(format!("summary:{}", summary.trim().to_lowercase()));
+        }
+        let mut i = 0;
+        while i < groups.len() {
+            if !mine.0.is_disjoint(&groups[i].0) || !mine.1.is_disjoint(&groups[i].1) {
+                let (a, b) = groups.swap_remove(i);
+                mine.0.extend(a);
+                mine.1.extend(b);
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        groups.push(mine);
+    }
+    groups.len()
+}
+fn report_available(report: &Value, cutoff: DateTime<Utc>) -> bool {
+    let Some(source) = report["sourceId"].as_str() else {
+        return false;
+    };
+    let Some(url) = report["url"].as_str() else {
+        return false;
+    };
+    dt(&report["discoveredAt"]).is_ok_and(|t| t <= cutoff)
+        && (report["publishedAt"].is_null()
+            || dt(&report["publishedAt"]).is_ok_and(|t| t <= cutoff))
+        && retrieval::report_evidence_allowed(source, url,
+            report["headline"].as_str().unwrap_or(""), report["summary"].as_str())
+}
+fn compact_candidate(mut c: Value, cutoff: DateTime<Utc>) -> Value {
+    if let Some(reports) = c["reports"].as_array_mut() {
+        for r in reports {
+            let allowed = report_available(r, cutoff);
+            r["eligibleForArticle"] = json!(allowed);
+            r["hasReferenceImage"] = json!(allowed && retrieval::has_reference_image(
+                r["sourceId"].as_str().unwrap_or(""), r["url"].as_str().unwrap_or("")));
+
+            r["primarySource"] = json!(
+                allowed
+                    && r["sourceId"]
+                        .as_str()
+                        .is_some_and(retrieval::primary_source)
+            );
+        }
+    }
+    c
+}
+fn validate_decision(d: &Value, candidate: &Value, cutoff: DateTime<Utc>) -> Result<Option<Value>> {
+    let decision = text(&d["decision"], 32)?;
+    ensure!(
+        matches!(
+            decision.as_str(),
+            "commission" | "defer" | "request_sources" | "dismiss"
+        ),
+        "Invalid editorial decision"
+    );
+    ensure!(
+        d["clusterId"] == candidate["id"] && d["snapshotId"] == candidate["snapshotId"],
+        "Unknown cluster snapshot"
+    );
+    if decision != "commission" {
+        return Ok(None);
+    }
+    let selected = strings(&d["selectedReportIds"], 6)?;
+    let alternates = strings(&d["alternateReportIds"], 6)?;
+    ensure!(!selected.is_empty(), "No selected reports");
+    let all: Vec<_> = selected.iter().chain(&alternates).collect();
+    ensure!(
+        all.iter().collect::<HashSet<_>>().len() == all.len(),
+        "Repeated report"
+    );
+    let reports = arr(&candidate["reports"])?;
+    let mut chosen = Vec::new();
+    for id in &all {
+        let report = reports
+            .iter()
+            .find(|r| r["id"].as_str() == Some(id.as_str()))
+            .context("Report does not belong to cluster snapshot")?;
+        ensure!(
+            report_available(report, cutoff),
+            "Selected report is ineligible"
+        );
+        chosen.push(report.clone());
+    }
+    let primary = if independent_count(&chosen) < 2 {
+        let report_id = text(&d["primaryReportId"], 128)?;
+        let claim_type = text(&d["primaryClaimType"], 32)?;
+        ensure!(
+            matches!(claim_type.as_str(), "announcement" | "decision" | "result"),
+            "Invalid primary scope"
+        );
+        ensure!(
+            chosen.iter().any(|r| r["id"] == report_id
+                && r["sourceId"]
+                    .as_str()
+                    .is_some_and(retrieval::primary_source)),
+            "Single-source commission needs an explicitly eligible primary source"
+        );
+        Some((report_id, claim_type))
+    } else {
+        None
+    };
+    let kind = text(&d["kind"], 20)?;
+    ensure!(
+        matches!(kind.as_str(), "news" | "urgent" | "opinion"),
+        "Invalid coverage type"
+    );
+    ensure!(
+        primary.is_none() || kind != "opinion",
+        "Opinion requires independent sources"
+    );
+    let priority = d["priority"]
+        .as_i64()
+        .filter(|n| (1..=100).contains(n))
+        .context("Invalid priority")?;
+    let section = sections(&d["sections"])?;
+    let angle_key = match d.get("angleKey") {
+        None | Some(Value::Null) => "primary".to_owned(),
+        Some(v) => {
+            let key = text(v, 80)?;
+            ensure!(
+                key.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "Invalid angle key"
+            );
+            key
+        }
+    };
+    Ok(Some(
+        json!({"clusterId":candidate["id"],"snapshotId":candidate["snapshotId"],
+        "headline":text(&d["headline"],500)?,"angle":text(&d["angle"],2000)?,
+        "selectedReportIds":selected,"alternateReportIds":alternates,"kind":kind,
+        "sections":section,"priority":priority,"reason":text(&d["reason"],2000)?,
+        "expectedEvidence":text(&d["expectedEvidence"],2000)?,"angleKey":angle_key,"reports":chosen,
+        "primaryReportId":primary.as_ref().map(|p|&p.0),"primaryClaimType":primary.as_ref().map(|p|&p.1)}),
+    ))
+}
+fn balanced_editor_candidates(mut available: Vec<(bool, Value)>, counts: &HashMap<String, i64>, limit: usize) -> Vec<Value> {
+    let mut offered = counts.clone();
+    let mut selected = Vec::new();
+    while !available.is_empty() && selected.len() < limit {
+        let position = available.iter().enumerate().min_by_key(|(index,(multiple,candidate))| {
+            let section = candidate["section"].as_str().unwrap_or("");
+            (!*multiple, offered.get(section).copied().unwrap_or(0), *index)
+        }).unwrap().0;
+        let (_, candidate) = available.remove(position);
+        if let Some(section) = candidate["section"].as_str() {
+            *offered.entry(section.to_owned()).or_default() += 1;
+        }
+        selected.push(candidate);
+    }
+    selected
+}
+
+async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
+    let now = Utc::now();
+    let edition_slot = if current || launch { slot(now) } else { next_slot(now) };
+    let cutoff = if launch { now } else { edition_slot };
+    // Launch work may retrieve sources until the end of this slot. Staging
+    // independently checks every evidence timestamp against its own cutoff.
+    let deadline = if launch { next_slot(now) } else { cutoff };
+    let requested = number(
+        "RED_LETTER_EDITOR_TARGET",
+        number("RED_LETTER_ARTICLE_TARGET", 100, 1, 1000),
+        1,
+        1000,
+    );
+    let target = model::commission_target(requested);
+    let occupied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
+         ON a.id=v.assignment_id AND a.current_version=v.version
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') AND v.kind <> 'urgent'",
+    )
+    .bind(edition_slot)
+    .fetch_one(pool)
+    .await?;
+    let remaining = target.saturating_sub(occupied as usize);
+    let urgent_budget = if model::free_profile() { 0 } else { number("RED_LETTER_URGENT_TARGET", 5, 0, 100) };
+    let urgent_used: i64 = sqlx::query_scalar("SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
+        ON a.id=v.assignment_id AND a.current_version=v.version WHERE v.kind='urgent' AND v.edition_slot=$1
+        AND v.status NOT IN ('held','superseded')").bind(edition_slot).fetch_one(pool).await?;
+    let urgent_remaining = urgent_budget.saturating_sub(urgent_used as usize);
+    if remaining == 0 && urgent_remaining == 0 {
+        return Ok(json!({"state":"target_reached","editionSlot":timestamp(edition_slot)}));
+    }
+    let prior: Vec<(String, String, String, i32, String)> = sqlx::query_as(
+        "SELECT a.cluster_id,a.angle_key,v.cluster_snapshot_id,a.current_version,v.status
+         FROM newsroom_assignments a JOIN newsroom_assignment_versions v
+         ON v.assignment_id=a.id AND v.version=a.current_version",
+    )
+    .fetch_all(pool)
+    .await?;
+    let review_revision = setting("RED_LETTER_EDITOR_REVIEW_REVISION").unwrap_or_else(|| "initial".into());
+    let considered: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT detail->>'snapshotId' FROM newsroom_events
+         WHERE event='editor_decision' AND detail->>'editionSlot'=$1
+           AND detail->>'decision' IN ('commission','defer','request_sources','dismiss')
+           AND COALESCE((detail->>'launch')::boolean,false)=$2
+           AND COALESCE(detail->>'reviewRevision','initial')=$3",
+    )
+    .bind(timestamp(edition_slot))
+    .bind(launch)
+    .bind(&review_revision)
+    .fetch_all(pool)
+    .await?;
+    let counts: Vec<(String,i64)> = sqlx::query_as(
+        "SELECT s,count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
+         ON a.id=v.assignment_id AND a.current_version=v.version CROSS JOIN LATERAL unnest(v.sections) s
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') GROUP BY s"
+    ).bind(edition_slot).fetch_all(pool).await?;
+    let counts: HashMap<_, _> = counts.into_iter().collect();
+    let sources = retrieval::evidence_sources()?;
+    let raw = discovery::clusters_for_editor(pool, 500, &sources, &considered).await?;
+    let limit = number("RED_LETTER_EDITOR_BATCH", 40, 1, 100)
+        .min((remaining + urgent_remaining).saturating_mul(3).max(1));
+    let mut available = Vec::new();
+    for c in raw {
+        let cluster = c["id"].as_str().unwrap_or("");
+        let snapshot = c["snapshotId"].as_str().unwrap_or("");
+        if cluster.is_empty() || snapshot.is_empty() {
+            continue;
+        }
+        let c = compact_candidate(c, cutoff);
+        let eligible = c["reports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["eligibleForArticle"] == true)
+            .cloned()
+            .collect::<Vec<_>>();
+        let multiple = independent_count(&eligible) >= 2;
+        if !multiple && !eligible.iter().any(|r| r["primarySource"] == true)
+        {
+            continue;
+        }
+        available.push((multiple,c));
+        if available.len() >= limit.saturating_mul(8) {
+            break;
+        }
+    }
+    let candidates = balanced_editor_candidates(available,&counts,limit);
+    if candidates.is_empty() {
+        return Ok(json!({"state":"no_candidates","editionSlot":timestamp(edition_slot)}));
+    }
+    let recent_coverage: Vec<String> = sqlx::query_scalar(
+        "SELECT v.commission->>'headline' FROM newsroom_assignment_versions v
+         JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+         WHERE v.edition_slot BETWEEN $1 - interval '12 hours' AND $1 AND v.status NOT IN ('held','superseded')
+         ORDER BY v.edition_slot DESC,v.priority DESC LIMIT 150")
+        .bind(edition_slot).fetch_all(pool).await?;
+    let input = json!({"role":"editor","editionSlot":timestamp(edition_slot),"cutoff":timestamp(cutoff),
+        "mode":mode()?,"target":target,"remaining":remaining,"urgentRemaining":urgent_remaining,"sections":SECS,"sectionCounts":counts,
+        "sectionTarget":(target+6)/7,"priorCoverage":prior.iter().filter(|p| candidates.iter().any(|c| c["id"] == p.0))
+            .map(|(c,a,s,v,status)| json!({"clusterId":c,"angleKey":a,"snapshotId":s,"version":v,"status":status})).collect::<Vec<_>>(),
+        "recentCoverage":recent_coverage,"candidates":candidates});
+    let response = model::call(pool, "editor", None, &input).await?;
+    let decisions = arr(&response["decisions"])?;
+    ensure!(
+        decisions.len() <= candidates.len(),
+        "Too many editorial decisions"
+    );
+    let mut seen = HashSet::new();
+    let mut prepared = Vec::new();
+    for d in decisions {
+        let cluster = text(&d["clusterId"], 128)?;
+        ensure!(seen.insert(cluster.clone()), "Repeated editorial decision");
+        let candidate = candidates
+            .iter()
+            .find(|c| c["id"].as_str() == Some(cluster.as_str()))
+            .context("Unknown editorial cluster")?;
+        let commission = validate_decision(d, candidate, cutoff)?;
+        prepared.push((d.clone(), commission));
+    }
+    // The model runs outside the lock. Recheck capacity and uniqueness at commit.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(EDITOR_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(discovery::CLUSTER_LOCK).execute(&mut *tx).await?;
+    let occupied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
+         ON a.id=v.assignment_id AND a.current_version=v.version
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') AND v.kind <> 'urgent'",
+    )
+    .bind(edition_slot)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut room = target.saturating_sub(occupied as usize);
+    let urgent_used: i64 = sqlx::query_scalar("SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
+        ON a.id=v.assignment_id AND a.current_version=v.version WHERE v.kind='urgent' AND v.edition_slot=$1
+        AND v.status NOT IN ('held','superseded')").bind(edition_slot).fetch_one(&mut *tx).await?;
+    let mut urgent_room = urgent_budget.saturating_sub(urgent_used as usize);
+    prepared.sort_by_key(|(_, v)| {
+        std::cmp::Reverse(v.as_ref().and_then(|c| c["priority"].as_i64()).unwrap_or(0))
+    });
+    let existing: Vec<Value> = sqlx::query_scalar(
+        "SELECT v.commission FROM newsroom_assignment_versions v
+         JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded')"
+    ).bind(edition_slot).fetch_all(&mut *tx).await?;
+    let mut coverage: Vec<_> = existing.iter().map(Coverage::new).collect();
+    let mut commissioned = 0;
+    for (decision, commission) in prepared {
+        let cluster = decision["clusterId"].as_str().unwrap();
+        let Some(c) = commission else {
+            event(
+                &mut tx,
+                None,
+                None,
+                "editor_decision",
+                &json!({"clusterId":cluster,"snapshotId":decision["snapshotId"],
+                "editionSlot":timestamp(edition_slot),"launch":launch,"reviewRevision":review_revision,"decision":decision["decision"]}),
+            )
+            .await?;
+            continue;
+        };
+        if (c["kind"] == "urgent" && urgent_room == 0) || (c["kind"] != "urgent" && room == 0) {
+            continue;
+        }
+        let current_snapshot: Option<String> = sqlx::query_scalar(
+            "SELECT current_snapshot_id FROM discovery_clusters WHERE id=$1")
+            .bind(cluster).fetch_one(&mut *tx).await?;
+        if current_snapshot.as_deref() != c["snapshotId"].as_str() {
+            continue;
+        }
+        let signature = Coverage::new(&c);
+        if coverage.iter().any(|other| signature.same_as(other)) {
+            event(&mut tx, None, None, "editor_decision",
+                &json!({"clusterId":cluster,"snapshotId":c["snapshotId"],
+                "editionSlot":timestamp(edition_slot),"launch":launch,"reviewRevision":review_revision,
+                "decision":"dismiss","reason":"Overlapping coverage in this edition"})).await?;
+            continue;
+        }
+        let angle = c["angleKey"].as_str().unwrap();
+        let previous: Option<(i32,String,String)> = sqlx::query_as(
+            "SELECT a.current_version,v.status,v.cluster_snapshot_id FROM newsroom_assignments a
+             JOIN newsroom_assignment_versions v ON v.assignment_id=a.id AND v.version=a.current_version
+             WHERE a.cluster_id=$1 AND a.angle_key=$2 FOR UPDATE OF a"
+        ).bind(cluster).bind(angle).fetch_optional(&mut *tx).await?;
+        if previous.as_ref().is_some_and(|(_, status, snap)| {
+            status != "held" || snap == c["snapshotId"].as_str().unwrap()
+        }) {
+            continue;
+        }
+        let identity = format!("{cluster}:{angle}");
+        let assignment = id("assign", &identity);
+        let article = id("story", &identity);
+        let version = previous.as_ref().map_or(1, |(v, _, _)| v + 1);
+        if version == 1 {
+            sqlx::query("INSERT INTO newsroom_assignments(id,article_id,cluster_id,angle_key,current_version) VALUES($1,$2,$3,$4,1)")
+                .bind(&assignment).bind(&article).bind(cluster).bind(angle).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("UPDATE newsroom_assignment_versions SET status='superseded',updated_at=now() WHERE assignment_id=$1 AND version=$2")
+                .bind(&assignment).bind(version-1).execute(&mut *tx).await?;
+            sqlx::query("UPDATE newsroom_assignments SET current_version=$2 WHERE id=$1")
+                .bind(&assignment)
+                .bind(version)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let section = sections(&c["sections"])?;
+        sqlx::query("INSERT INTO newsroom_assignment_versions(assignment_id,version,cluster_snapshot_id,edition_slot,deadline,kind,priority,sections,commission,status)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'commissioned')")
+            .bind(&assignment).bind(version).bind(c["snapshotId"].as_str().unwrap()).bind(edition_slot).bind(deadline)
+            .bind(c["kind"].as_str().unwrap()).bind(c["priority"].as_i64().unwrap() as i32).bind(&section).bind(&c)
+            .execute(&mut *tx).await?;
+        let selected = strings(&c["selectedReportIds"], 6)?;
+        let alternate = strings(&c["alternateReportIds"], 6)?;
+        for (position, report) in selected.iter().chain(&alternate).enumerate() {
+            sqlx::query("INSERT INTO newsroom_assignment_sources(assignment_id,version,report_id,position,selected) VALUES($1,$2,$3,$4,$5)")
+                .bind(&assignment).bind(version).bind(report).bind(position as i32).bind(position < selected.len())
+                .execute(&mut *tx).await?;
+        }
+        let key = format!("writer:{assignment}:{version}");
+        sqlx::query("INSERT INTO newsroom_jobs(key,kind,assignment_id,version,state,priority) VALUES($1,'writer',$2,$3,'pending',$4)")
+            .bind(&key).bind(&assignment).bind(version).bind(c["priority"].as_i64().unwrap() as i32)
+            .execute(&mut *tx).await?;
+        event(&mut tx, Some(&assignment), Some(&key), "commissioned", &c).await?;
+        event(
+            &mut tx,
+            Some(&assignment),
+            Some(&key),
+            "editor_decision",
+            &json!({"clusterId":cluster,"snapshotId":c["snapshotId"],
+            "editionSlot":timestamp(edition_slot),"launch":launch,"reviewRevision":review_revision,"decision":"commission"}),
+        )
+        .await?;
+        if c["kind"] != "urgent" {
+            room = room.saturating_sub(1);
+        } else {
+            urgent_room = urgent_room.saturating_sub(1);
+        }
+        coverage.push(signature);
+        commissioned += 1;
+    }
+    tx.commit().await?;
+    Ok(json!({"state":"complete","commissioned":commissioned,"editionSlot":timestamp(edition_slot)}))
+}
+
+struct Job {
+    key: String,
+    kind: String,
+    assignment: String,
+    version: i32,
+    token: String,
+    attempts: i32,
+}
+async fn claim(pool: &PgPool) -> Result<Option<Job>> {
+    let token = id(
+        "lease",
+        &format!(
+            "{}:{}:{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            Instant::now().elapsed().as_nanos()
+        ),
+    );
+    let row: Option<(String, String, String, i32, i32)> = sqlx::query_as(
+        "WITH next AS (
+           SELECT key FROM newsroom_jobs WHERE
+           (state='pending' AND due_at <= now()) OR (state='running' AND lease_until < now())
+           ORDER BY priority DESC,due_at,key FOR UPDATE SKIP LOCKED LIMIT 1
+         ) UPDATE newsroom_jobs j SET state='running',attempts=j.attempts+1,
+           lease_token=$1,lease_until=now()+interval '3 minutes',updated_at=now()
+         FROM next WHERE j.key=next.key
+         RETURNING j.key,j.kind,j.assignment_id,j.version,j.attempts",
+    )
+    .bind(&token)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(key, kind, assignment, version, attempts)| Job {
+        key,
+        kind,
+        assignment,
+        version,
+        token,
+        attempts,
+    }))
+}
+async fn owned(pool: &PgPool, job: &Job) -> Result<()> {
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM newsroom_jobs j JOIN newsroom_assignments a ON a.id=j.assignment_id
+          WHERE j.key=$1 AND j.state='running' AND j.lease_token=$2 AND j.lease_until > now() AND a.current_version=j.version)"
+    ).bind(&job.key).bind(&job.token).fetch_one(pool).await?;
+    ensure!(active, "Job lease expired");
+    Ok(())
+}
+async fn finish_job(pool: &PgPool, job: &Job, result: &Result<()>) -> Result<()> {
+    let deferred = result.as_ref().err().and_then(|error| error.downcast_ref::<model::Deferred>());
+    let (state, reason, delay) = match result {
+        Ok(()) => ("succeeded", None, 0_i64),
+        Err(error) if deferred.is_some() => ("pending", Some(error.to_string()), deferred.unwrap().seconds),
+        Err(error) => {
+            let reason = format!("{error:#}").chars().take(500).collect::<String>();
+            if job.attempts >= MAX_ATTEMPTS {
+                ("held", Some(reason), 0)
+            } else {
+                (
+                    "pending",
+                    Some(reason),
+                    60_i64 * (1_i64 << (job.attempts - 1).clamp(0, 5)),
+                )
+            }
+        }
+    };
+    let mut tx = pool.begin().await?;
+    let affected = sqlx::query(
+        "UPDATE newsroom_jobs SET state=$3,reason=$4,due_at=now()+$5*interval '1 second',
+         lease_token=NULL,lease_until=NULL,attempts=GREATEST(0,attempts-$6),updated_at=now() WHERE key=$1 AND lease_token=$2",
+    )
+    .bind(&job.key)
+    .bind(&job.token)
+    .bind(state)
+    .bind(&reason)
+    .bind(delay)
+    .bind(i32::from(deferred.is_some()))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if affected > 0 {
+        if state == "held" {
+            sqlx::query("UPDATE newsroom_assignment_versions SET status='held',failures=failures || $3::jsonb,updated_at=now()
+                         WHERE assignment_id=$1 AND version=$2 AND status NOT IN ('published','superseded')")
+                .bind(&job.assignment).bind(job.version).bind(json!([reason])).execute(&mut *tx).await?;
+        }
+        event(
+            &mut tx,
+            Some(&job.assignment),
+            Some(&job.key),
+            state,
+            &json!({"reason":reason,"attempt":job.attempts}),
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+async fn retrieve_for_cutoff(pool: &PgPool, report: &str, cutoff: DateTime<Utc>) -> Result<Value> {
+    if cutoff <= Utc::now() {
+        let snapshots: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM source_snapshots WHERE report_id=$1 AND fetched_at <= $2
+             AND (published_at IS NULL OR published_at <= $2) AND (modified_at IS NULL OR modified_at <= $2)
+             ORDER BY fetched_at DESC,id LIMIT 10"
+        ).bind(report).bind(cutoff).fetch_all(pool).await?;
+        for snapshot in snapshots {
+            if retrieval::evidence_allowed(pool, &snapshot).await? {
+                if let Ok(pack) = retrieval::load_snapshot(pool, &snapshot).await {
+                    return Ok(pack);
+                }
+            }
+        }
+        bail!("No eligible source snapshot was received by the edition cutoff");
+    }
+    retrieval::retrieve(pool, report).await
+}
+async fn retrieve_reports(
+    pool: &PgPool,
+    job: &Job,
+    commission: &Value,
+    cutoff: DateTime<Utc>,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let selected = strings(&commission["selectedReportIds"], 6)?;
+    let alternates = strings(&commission["alternateReportIds"], 6)?;
+    let mut packs = Vec::new();
+    let mut failures = Vec::new();
+    let mut failed_selected = 0usize;
+    // Retrieval has its own global concurrency and per-host limits.
+    let mut tasks = JoinSet::new();
+    for (position, report) in selected.iter().cloned().enumerate() {
+        let pool = pool.clone();
+        tasks.spawn(async move {
+            let result = retrieve_for_cutoff(&pool, &report, cutoff).await;
+            (position, report, result)
+        });
+    }
+    let mut results = Vec::new();
+    while let Some(task) = tasks.join_next().await {
+        results.push(task.context("Retrieval task failed")?);
+    }
+    results.sort_by_key(|(position, _, _)| *position);
+    async fn record(
+        pool: &PgPool,
+        job: &Job,
+        report: &str,
+        snapshot: Option<&str>,
+        outcome: &str,
+    ) -> Result<()> {
+        let mut tx = pool.begin().await?;
+        lock_job(&mut tx, job).await?;
+        sqlx::query(
+            "UPDATE newsroom_assignment_sources SET snapshot_id=$4,outcome=$5
+            WHERE assignment_id=$1 AND version=$2 AND report_id=$3",
+        )
+        .bind(&job.assignment)
+        .bind(job.version)
+        .bind(report)
+        .bind(snapshot)
+        .bind(outcome)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    fn acceptable(pack: &Value, cutoff: DateTime<Utc>) -> bool {
+        pack["eligibleForArticle"] == true
+            && dt(&pack["fetchedAt"]).is_ok_and(|t| t <= cutoff)
+            && ["publishedAt", "modifiedAt"]
+                .iter()
+                .all(|k| pack[*k].is_null() || dt(&pack[*k]).is_ok_and(|t| t <= cutoff))
+            && pack["blocks"].as_array().is_some_and(|a| !a.is_empty())
+    }
+    for (_, report, result) in results {
+        match result {
+            Ok(pack) if acceptable(&pack, cutoff) => {
+                let snapshot = text(&pack["snapshotId"], 128)?;
+                if retrieval::evidence_allowed(pool, &snapshot).await? {
+                    record(pool, job, &report, Some(&snapshot), "usable").await?;
+                    packs.push(pack);
+                } else {
+                    record(pool, job, &report, Some(&snapshot), "ineligible").await?;
+                    failures.push(json!({"reportId":report,"reason":"ineligible"}));
+                    failed_selected += 1;
+                }
+            }
+            other => {
+                let reason = match other {
+                    Err(e) => e
+                        .downcast_ref::<retrieval::RetrievalError>()
+                        .map(|e| e.0)
+                        .unwrap_or("retrieval_failed"),
+                    Ok(_) => "outside_cutoff_or_ineligible",
+                };
+                record(pool, job, &report, None, reason).await?;
+                failures.push(json!({"reportId":report,"reason":reason}));
+                failed_selected += 1;
+            }
+        }
+    }
+    for report in alternates {
+        if failed_selected == 0 && sufficient(&packs, commission) {
+            break;
+        }
+        let result = retrieve_for_cutoff(pool, &report, cutoff).await;
+        match result {
+            Ok(pack) if acceptable(&pack, cutoff) => {
+                let snapshot = text(&pack["snapshotId"], 128)?;
+                if retrieval::evidence_allowed(pool, &snapshot).await? {
+                    record(pool, job, &report, Some(&snapshot), "usable_alternate").await?;
+                    packs.push(pack);
+                    failed_selected = failed_selected.saturating_sub(1);
+                } else {
+                    record(pool, job, &report, Some(&snapshot), "ineligible").await?;
+                    failures.push(json!({"reportId":report,"reason":"ineligible"}));
+                }
+            }
+            other => {
+                let reason = match other {
+                    Err(e) => e
+                        .downcast_ref::<retrieval::RetrievalError>()
+                        .map(|e| e.0)
+                        .unwrap_or("retrieval_failed"),
+                    Ok(_) => "outside_cutoff_or_ineligible",
+                };
+                record(pool, job, &report, None, reason).await?;
+                failures.push(json!({"reportId":report,"reason":reason}));
+            }
+        }
+    }
+    ensure!(
+        sufficient(&packs, commission),
+        "Insufficient independent retrieved sources"
+    );
+    Ok((packs, failures))
+}
+fn pack_independence(packs: &[Value], commission: &Value) -> usize {
+    let reports: Vec<Value> = packs
+        .iter()
+        .filter_map(|p| {
+            commission["reports"]
+                .as_array()?
+                .iter()
+                .find(|r| r["id"] == p["reportId"])
+                .cloned()
+        })
+        .collect();
+    independent_count(&reports)
+}
+fn primary_pack<'a>(packs: &'a [Value], commission: &Value) -> Option<&'a Value> {
+    let report_id = commission["primaryReportId"].as_str()?;
+    if !matches!(
+        commission["primaryClaimType"].as_str(),
+        Some("announcement" | "decision" | "result")
+    ) {
+        return None;
+    }
+    let report = commission["reports"]
+        .as_array()?
+        .iter()
+        .find(|r| r["id"] == report_id)?;
+    let source = report["sourceId"].as_str()?;
+    let url = report["url"].as_str()?;
+    if !retrieval::primary_source(source) || !retrieval::source_eligible(source, url) {
+        return None;
+    }
+    packs.iter().find(|p| p["reportId"] == report_id)
+}
+fn sufficient(packs: &[Value], commission: &Value) -> bool {
+    pack_independence(packs, commission) >= 2 || primary_pack(packs, commission).is_some()
+}
+fn plain_paragraph(value: &Value) -> Result<String> {
+    let s = text(value, 4000)?;
+    ensure!(
+        !s.contains('\n')
+            && !s.contains('\r')
+            && !s.contains('<')
+            && !s.contains('>')
+            && !s.contains("](")
+            && !s.starts_with('#')
+            && !s.starts_with("- "),
+        "Paragraph must be plain text"
+    );
+    Ok(s)
+}
+fn words(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+fn copied(draft: &str, source: &str) -> bool {
+    const N: usize = 14;
+    let a = words(draft);
+    let b = words(source);
+    if a.len() < N || b.len() < N {
+        return false;
+    }
+    let ngrams: HashSet<Vec<String>> = b.windows(N).map(|w| w.to_vec()).collect();
+    a.windows(N).any(|w| ngrams.contains(w))
+}
+struct CheckedDraft {
+    headline: String,
+    summary: String,
+    sections: Vec<String>,
+    kind: String,
+    paragraphs: Vec<String>,
+    claims: HashMap<String, Vec<Value>>,
+    hero: Option<String>,
+    inline: Vec<(usize, String)>,
+}
+fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<CheckedDraft> {
+    let headline = text(&draft["headline"], 500)?;
+    let summary = text(&draft["summary"], 1000)?;
+    let section = sections(&draft["sections"])?;
+    let allowed = sections(&commission["sections"])?;
+    ensure!(
+        section.iter().all(|s| allowed.contains(s)),
+        "Writer changed assigned sections"
+    );
+    let kind = text(&draft["kind"], 20)?;
+    let expected = if commission["kind"] == "opinion" {
+        "opinion"
+    } else {
+        "news"
+    };
+    ensure!(kind == expected, "Writer changed coverage kind");
+    let paragraphs = arr(&draft["paragraphs"])?;
+    ensure!(
+        (2..=40).contains(&paragraphs.len()),
+        "Article needs 2 to 40 paragraphs"
+    );
+    let mut body = Vec::new();
+    let mut claims: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut cited = HashSet::new();
+    for (index, p) in paragraphs.iter().enumerate() {
+        let paragraph = plain_paragraph(&p["text"])?;
+        let references = arr(&p["evidence"])?;
+        ensure!(
+            !references.is_empty() && references.len() <= 6,
+            "Paragraph lacks bounded evidence"
+        );
+        let mut local = HashSet::new();
+        for reference in references {
+            let snapshot = text(&reference["snapshotId"], 128)?;
+            ensure!(local.insert(snapshot.clone()), "Repeated paragraph source");
+            let pack = packs
+                .iter()
+                .find(|p| p["snapshotId"].as_str() == Some(&snapshot))
+                .context("Unknown evidence snapshot")?;
+            let blocks = strings(&reference["blockIds"], 12)?;
+            ensure!(!blocks.is_empty(), "Missing evidence block");
+            for block in &blocks {
+                ensure!(
+                    pack["blocks"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|b| b["id"].as_str() == Some(block))),
+                    "Unknown evidence block"
+                );
+            }
+            claims
+                .entry(snapshot.clone())
+                .or_default()
+                .push(json!({"paragraph":index+1,"blockIds":blocks}));
+            cited.insert(snapshot);
+        }
+        for pack in packs {
+            if let Some(blocks) = pack["blocks"].as_array() {
+                for block in blocks {
+                    if let Some(s) = block["text"].as_str() {
+                        ensure!(!copied(&paragraph, s), "Article copies a source passage");
+                    }
+                }
+            }
+        }
+        body.push(paragraph);
+    }
+    let cited_packs: Vec<_> = packs
+        .iter()
+        .filter(|p| {
+            p["snapshotId"]
+                .as_str()
+                .is_some_and(|id| cited.contains(id))
+        })
+        .cloned()
+        .collect();
+    if pack_independence(&cited_packs, commission) < 2 {
+        let primary = primary_pack(&cited_packs, commission)
+            .context("Cited evidence lacks independent sources")?;
+        ensure!(
+            cited_packs.len() == 1,
+            "Primary exception permits only the named primary source"
+        );
+        let publisher = text(&primary["publisher"], 2000)?.to_lowercase();
+        ensure!(
+            body.iter().all(|p| p.to_lowercase().contains(&publisher))
+                && (headline.to_lowercase().contains(&publisher)
+                    || summary.to_lowercase().contains(&publisher)),
+            "Primary-source claims require explicit publisher attribution"
+        );
+    }
+    let hero = match &draft["heroImageId"] {
+        Value::Null => None,
+        v => Some(text(v, 128)?),
+    };
+    let mut images = HashSet::new();
+    if let Some(h) = &hero {
+        images.insert(h.clone());
+    }
+    let mut inline = Vec::new();
+    let mut last = 0;
+    for item in arr(&draft["inlineImages"])? {
+        let after = item["afterParagraph"]
+            .as_u64()
+            .context("Invalid image position")? as usize;
+        let candidate = text(&item["candidateId"], 128)?;
+        ensure!(
+            after > last && after <= body.len() && images.insert(candidate.clone()),
+            "Invalid or repeated image placement"
+        );
+        last = after;
+        inline.push((after, candidate));
+    }
+    ensure!(inline.len() <= 20, "Too many images");
+    for candidate in images {
+        ensure!(
+            cited_packs.iter().any(
+                |p| p["images"].as_array().is_some_and(|a| a
+                    .iter()
+                    .any(|i| i["id"].as_str() == Some(&candidate) && i["eligible"] == true))
+            ),
+            "Image is not eligible or not linked to cited evidence"
+        );
+    }
+    Ok(CheckedDraft {
+        headline,
+        summary,
+        sections: section,
+        kind,
+        paragraphs: body,
+        claims,
+        hero,
+        inline,
+    })
+}
+async fn make_entry(
+    pool: &PgPool,
+    assignment: &str,
+    assignment_version: i32,
+    article_id: &str,
+    checked: &CheckedDraft,
+    packs: &[Value],
+    prior: Option<&Value>,
+    cutoff: DateTime<Utc>,
+) -> Result<Value> {
+    let mut snapshots: Vec<_> = checked.claims.keys().cloned().collect();
+    snapshots.sort();
+    let mut sources = Vec::new();
+    let mut evidence_at = DateTime::<Utc>::MIN_UTC;
+    for snapshot in &snapshots {
+        ensure!(
+            retrieval::evidence_allowed(pool, snapshot).await?,
+            "Source policy changed"
+        );
+        let pack = packs
+            .iter()
+            .find(|p| p["snapshotId"].as_str() == Some(snapshot))
+            .context("Missing source")?;
+        for field in ["fetchedAt", "publishedAt", "modifiedAt"] {
+            if !pack[field].is_null() {
+                evidence_at = evidence_at.max(dt(&pack[field])?);
+            }
+        }
+        let report_id = text(&pack["reportId"], 128)?;
+        let discovered: Value = sqlx::query_scalar(
+            "SELECT report FROM discovery_snapshot_reports WHERE report_id=$1
+             AND snapshot_id=(SELECT cluster_snapshot_id FROM newsroom_assignment_versions v
+               JOIN newsroom_assignments a ON a.id=v.assignment_id WHERE a.id=$2 AND v.version=a.current_version)"
+        ).bind(&report_id).bind(assignment).fetch_one(pool).await?;
+        if !discovered["discoveredAt"].is_null() {
+            evidence_at = evidence_at.max(dt(&discovered["discoveredAt"])?);
+        }
+        sources.push(
+            json!({"id":report_id,"publisher":pack["publisher"],"url":pack["url"],
+            "title":pack["title"],"publishedAt":pack["publishedAt"]}),
+        );
+    }
+    ensure!(
+        evidence_at <= cutoff,
+        "Evidence was received after the edition cutoff"
+    );
+    let mut image_ids = Vec::new();
+    let hero = if let Some(candidate) = &checked.hero {
+        image_ids.push(candidate.clone());
+        retrieval::image_for_article(pool, &snapshots, candidate)
+            .await?
+            .context("Hero image is no longer eligible")?
+    } else {
+        Value::Null
+    };
+    let mut inline = Vec::new();
+    for (after, candidate) in &checked.inline {
+        let image = retrieval::image_for_article(pool, &snapshots, candidate)
+            .await?
+            .context("Inline image is no longer eligible")?;
+        image_ids.push(candidate.clone());
+        inline.push(json!({"afterParagraph":after,"image":image}));
+    }
+    let now = timestamp(Utc::now());
+    let (revision, published_at, corrections) = if let Some(previous) = prior {
+        let rev = previous["revision"]
+            .as_i64()
+            .context("Missing prior revision")?
+            + 1;
+        let mut notes = previous["corrections"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        notes.push(
+            json!({"id":id("correction",&format!("{article_id}:{rev}")),"publishedAt":now,
+            "note":"Updated following a recheck of the supporting source material."}),
+        );
+        (rev, previous["publishedAt"].clone(), json!(notes))
+    } else {
+        (1, json!(now), json!([]))
+    };
+    let article = json!({"id":article_id,"revision":revision,"headline":checked.headline,
+        "summary":checked.summary,"kind":checked.kind,"publishedAt":published_at,"updatedAt":now,
+        "bodyMarkdown":checked.paragraphs.join("\n\n"),"sectionSlugs":checked.sections,
+        "publicationByline":"Red Letter","sources":sources,"image":hero,"inlineMedia":inline,"corrections":corrections});
+    let article = Contract::new(true)?
+        .normalize("Article", article)
+        .map_err(|_| anyhow::anyhow!("Article contract rejected draft"))?;
+    Ok(
+        json!({"article":article,"evidenceAt":timestamp(evidence_at),"assignmentId":assignment,"assignmentVersion":assignment_version,
+        "snapshotIds":snapshots,"imageCandidateIds":image_ids}),
+    )
+}
+
+fn model_sources(packs: &[Value]) -> Vec<Value> {
+    // Keep full blocks when they fit. Long pages are sampled evenly with stable
+    // block IDs, while the complete original remains in source_snapshots.
+    let total = number("RED_LETTER_MODEL_SOURCE_CHARS", 300000, 30000, 1000000);
+    let per_source = total / packs.len().max(1);
+    packs
+        .iter()
+        .map(|pack| {
+            let mut out = pack.clone();
+            if let Some(blocks) = pack["blocks"].as_array() {
+                let size: usize = blocks
+                    .iter()
+                    .map(|b| b["text"].as_str().map_or(0, |s| s.len()))
+                    .sum();
+                if size > per_source {
+                    let average = (size / blocks.len().max(1)).max(1);
+                    let count = (per_source / average).clamp(1, blocks.len().max(1));
+                    let selected: Vec<Value> = (0..count)
+                        .filter_map(|i| {
+                            let pos = if count == 1 {
+                                0
+                            } else {
+                                i * (blocks.len() - 1) / (count - 1)
+                            };
+                            blocks.get(pos).cloned().map(|mut b| {
+                                if let Some(t) = b["text"].as_str() {
+                                    if t.len() > 12000 {
+                                        b["text"] =
+                                            json!(t.chars().take(12000).collect::<String>());
+                                    }
+                                }
+                                b
+                            })
+                        })
+                        .collect();
+                    out["blocks"] = json!(selected);
+                    out["omittedBlockCount"] = json!(blocks.len().saturating_sub(count));
+                }
+            }
+            out
+        })
+        .collect()
+}
+async fn save_draft(
+    pool: &PgPool,
+    job: &Job,
+    attempt: i32,
+    raw: &Value,
+    entry: &Value,
+    checked: &CheckedDraft,
+) -> Result<String> {
+    owned(pool, job).await?;
+    let draft = id(
+        "draft",
+        &format!("{}:{}:{attempt}", job.assignment, job.version),
+    );
+    let mut tx = pool.begin().await?;
+    lock_job(&mut tx, job).await?;
+    sqlx::query(
+        "INSERT INTO newsroom_drafts(id,assignment_id,version,attempt,model_output,article,entry)
+        VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(&draft)
+    .bind(&job.assignment)
+    .bind(job.version)
+    .bind(attempt)
+    .bind(raw)
+    .bind(&entry["article"])
+    .bind(entry)
+    .execute(&mut *tx)
+    .await?;
+    for (snapshot, claims) in &checked.claims {
+        let report: String =
+            sqlx::query_scalar("SELECT report_id FROM source_snapshots WHERE id=$1")
+                .bind(snapshot)
+                .fetch_one(&mut *tx)
+                .await?;
+        sqlx::query("INSERT INTO newsroom_dependencies(assignment_id,version,draft_id,snapshot_id,report_id,claims)
+            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+            .bind(&job.assignment).bind(job.version).bind(&draft).bind(snapshot).bind(report)
+            .bind(json!(claims)).execute(&mut *tx).await?;
+    }
+    event(
+        &mut tx,
+        Some(&job.assignment),
+        Some(&job.key),
+        "draft_saved",
+        &json!({"draftId":draft,"attempt":attempt}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(draft)
+}
+async fn save_review(pool: &PgPool, job: &Job, draft: &str, review: &Value) -> Result<()> {
+    let decision = text(&review["decision"], 20)?;
+    ensure!(
+        matches!(decision.as_str(), "approve" | "hold" | "rewrite"),
+        "Invalid review decision"
+    );
+    let reasons = strings(&review["reasons"], 30)?;
+    ensure!(
+        decision == "approve" || !reasons.is_empty(),
+        "Review needs reasons"
+    );
+    owned(pool, job).await?;
+    let mut tx = pool.begin().await?;
+    lock_job(&mut tx, job).await?;
+    sqlx::query(
+        "INSERT INTO newsroom_reviews(id,draft_id,decision,reasons,result) VALUES($1,$2,$3,$4,$5)
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(id("review", draft))
+    .bind(draft)
+    .bind(&decision)
+    .bind(json!(reasons))
+    .bind(review)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        Some(&job.assignment),
+        Some(&job.key),
+        "reviewed",
+        review,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+async fn complete_entry(pool: &PgPool, job: &Job, commission: &Value, entry: &Value) -> Result<()> {
+    owned(pool, job).await?;
+    let correction = entry["article"]["revision"].as_i64().unwrap_or(1) > 1;
+    if mode()? == "publish" && (commission["kind"] == "urgent" || correction) {
+        set_status(pool, job, "validating").await?;
+        publication::publish_verified(pool, entry)
+            .await
+            .map_err(|e| anyhow::anyhow!("Verified publication held: {}", e.1["message"]))?;
+        set_status(pool, job, "published").await?;
+        let live_id = id("live", entry["article"]["id"].as_str().unwrap_or(""));
+        let has_live: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM live_events WHERE id=$1)")
+                .bind(live_id)
+                .fetch_one(pool)
+                .await?;
+        if commission["kind"] == "urgent" || (correction && has_live) {
+            refresh_live(
+                pool,
+                entry["article"]["id"].as_str().unwrap_or(""),
+                &entry["article"],
+            )
+            .await?;
+        }
+        refresh_briefing(pool).await?;
+    } else {
+        set_status(pool, job, "ready").await?;
+    }
+    Ok(())
+}
+// A missed cutoff is preserved in the old version. The next commission
+// obtains its own evidence and can never silently alter an earlier issue.
+async fn roll_forward_job(pool: &PgPool, job: &Job, reason: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(EDITOR_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    lock_job(&mut tx, job).await?;
+    let next = job.version + 1;
+    let cutoff = next_slot(Utc::now());
+    sqlx::query("INSERT INTO newsroom_assignment_versions
+        (assignment_id,version,cluster_snapshot_id,edition_slot,deadline,kind,priority,sections,commission,status)
+        SELECT assignment_id,$3,cluster_snapshot_id,$4,$4,kind,priority,sections,commission,'commissioned'
+        FROM newsroom_assignment_versions WHERE assignment_id=$1 AND version=$2")
+        .bind(&job.assignment).bind(job.version).bind(next).bind(cutoff).execute(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO newsroom_assignment_sources(assignment_id,version,report_id,position,selected)
+        SELECT assignment_id,$3,report_id,position,selected FROM newsroom_assignment_sources
+        WHERE assignment_id=$1 AND version=$2",
+    )
+    .bind(&job.assignment)
+    .bind(job.version)
+    .bind(next)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE newsroom_assignment_versions SET status='superseded',updated_at=now()
+        WHERE assignment_id=$1 AND version=$2",
+    )
+    .bind(&job.assignment)
+    .bind(job.version)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE newsroom_assignments SET current_version=$2 WHERE id=$1")
+        .bind(&job.assignment)
+        .bind(next)
+        .execute(&mut *tx)
+        .await?;
+    let key = format!("writer:{}:{next}", job.assignment);
+    sqlx::query(
+        "INSERT INTO newsroom_jobs(key,kind,assignment_id,version,state,priority)
+        SELECT $1,'writer',assignment_id,$3,'pending',priority FROM newsroom_assignment_versions
+        WHERE assignment_id=$2 AND version=$3",
+    )
+    .bind(key)
+    .bind(&job.assignment)
+    .bind(next)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        Some(&job.assignment),
+        Some(&job.key),
+        "cutoff_missed",
+        &json!({"nextVersion":next,
+        "nextSlot":timestamp(cutoff),"reason":reason.chars().take(500).collect::<String>()}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
+    let row: Option<(String, i32, Value, DateTime<Utc>, Option<Value>, Value)> = sqlx::query_as(
+        "SELECT a.article_id,a.current_version,v.commission,v.deadline,v.evidence,v.failures
+         FROM newsroom_assignments a JOIN newsroom_assignment_versions v ON v.assignment_id=a.id
+         WHERE a.id=$1 AND v.version=$2",
+    )
+    .bind(&job.assignment)
+    .bind(job.version)
+    .fetch_optional(pool)
+    .await?;
+    let (article_id, current, commission, cutoff, saved, failures) =
+        row.context("Assignment version missing")?;
+    if current != job.version {
+        return Ok(());
+    }
+    let prior: Option<Value> =
+        sqlx::query_scalar("SELECT content FROM articles WHERE id=$1 AND withdrawal IS NULL")
+            .bind(&article_id)
+            .fetch_optional(pool)
+            .await?;
+    let (packs, failures) = if let Some(saved) = saved.filter(|v| v.is_array()) {
+        let snapshot_ids = strings(&saved, 12)?;
+        let mut packs = Vec::new();
+        for snapshot in snapshot_ids {
+            packs.push(
+                retrieval::load_snapshot(pool, &snapshot)
+                    .await
+                    .context("Saved source is no longer eligible")?,
+            );
+        }
+        ensure!(
+            !packs.is_empty() && sufficient(&packs, &commission),
+            "Saved evidence is incomplete"
+        );
+        (packs, failures)
+    } else {
+        set_status(pool, job, "retrieving").await?;
+        let (packs, failures) = match retrieve_reports(pool, job, &commission, cutoff).await {
+            Ok(result) => result,
+            Err(error) if cutoff <= Utc::now() => {
+                roll_forward_job(pool, job, &format!("{error:#}")).await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        (packs, json!(failures))
+    };
+    let mut tx = pool.begin().await?;
+    lock_job(&mut tx, job).await?;
+    sqlx::query("UPDATE newsroom_assignment_versions SET evidence=$3,failures=$4,status='evidence_ready',updated_at=now()
+        WHERE assignment_id=$1 AND version=$2")
+        .bind(&job.assignment).bind(job.version).bind(json!(packs.iter().map(|p| &p["snapshotId"]).collect::<Vec<_>>())).bind(&failures).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let sources = model_sources(&packs);
+    // Preserve deterministic rejection feedback across a resumed writer job.
+    // Retrieval failures are reported independently in the writer input.
+    let last_rejection: Option<Value> = sqlx::query_scalar(
+        "SELECT detail FROM newsroom_events
+         WHERE job_key=$1 AND event='deterministic_rejection' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&job.key)
+    .fetch_optional(pool)
+    .await?;
+    let mut previous_review = last_rejection.clone().or_else(|| {
+        failures
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(|a| json!(a))
+    });
+    let max_drafts = number("RED_LETTER_WRITER_DRAFTS", 3, 1, 10) as i32;
+    loop {
+        owned(pool, job).await?;
+        let latest: Option<(String,i32,Value,Value,Option<String>,Option<Value>)> = sqlx::query_as(
+            "SELECT d.id,d.attempt,d.model_output,d.entry,r.decision,r.result FROM newsroom_drafts d
+             LEFT JOIN newsroom_reviews r ON r.draft_id=d.id
+             WHERE d.assignment_id=$1 AND d.version=$2 ORDER BY d.attempt DESC LIMIT 1"
+        ).bind(&job.assignment).bind(job.version).fetch_optional(pool).await?;
+        let mut attempt = 1;
+        if let Some((draft_id, n, raw, entry, decision, review)) = latest {
+            match decision.as_deref() {
+                Some("approve") => return complete_entry(pool, job, &commission, &entry).await,
+                Some("hold") => {
+                    set_status(pool, job, "held").await?;
+                    return Ok(());
+                }
+                Some("rewrite") => {
+                    previous_review = if let Some(rejection) = &last_rejection {
+                        Some(json!({"review":review,"previousAttempt":rejection}))
+                    } else {
+                        review
+                    };
+                    attempt = n + 1;
+                }
+                None => {
+                    set_status(pool, job, "validating").await?;
+                    let input = json!({"role":"validator","assignment":commission,"draft":raw,"sources":sources});
+                    let review =
+                        model::call(pool, "validator", Some(&job.assignment), &input).await?;
+                    let cited: HashSet<_> = raw["paragraphs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|p| p["evidence"].as_array().into_iter().flatten())
+                        .filter_map(|e| e["snapshotId"].as_str())
+                        .collect();
+                    let cited_packs: Vec<_> = packs
+                        .iter()
+                        .filter(|p| {
+                            p["snapshotId"]
+                                .as_str()
+                                .is_some_and(|id| cited.contains(id))
+                        })
+                        .cloned()
+                        .collect();
+                    if review["decision"] == "approve"
+                        && pack_independence(&cited_packs, &commission) < 2
+                    {
+                        ensure!(
+                            review["primaryScopeVerified"] == true,
+                            "Primary source scope was not independently verified"
+                        );
+                    }
+                    save_review(pool, job, &draft_id, &review).await?;
+                    continue;
+                }
+                _ => bail!("Unknown saved review"),
+            }
+        }
+        if attempt > max_drafts {
+            set_status(pool, job, "held").await?;
+            let mut db = pool.acquire().await?;
+            event(
+                &mut db,
+                Some(&job.assignment),
+                Some(&job.key),
+                "rewrite_limit",
+                &json!({"attempts":max_drafts}),
+            )
+            .await?;
+            return Ok(());
+        }
+        set_status(pool, job, "drafting").await?;
+        let input = json!({"role":"writer","assignment":commission,"sources":sources,
+            "failures":failures,"previousReview":previous_review});
+        let raw = model::call(pool, "writer", Some(&job.assignment), &input).await?;
+        if let Some(reason) = raw.get("holdReason") {
+            let reason = text(reason, 500)?;
+            set_status(pool, job, "held").await?;
+            let mut db = pool.acquire().await?;
+            event(
+                &mut db,
+                Some(&job.assignment),
+                Some(&job.key),
+                "writer_hold",
+                &json!({"reason":reason}),
+            )
+            .await?;
+            return Ok(());
+        }
+        let checked = match check_draft(&raw, &commission, &packs) {
+            Ok(c) => c,
+            Err(error) => {
+                let mut db = pool.acquire().await?;
+                event(
+                    &mut db,
+                    Some(&job.assignment),
+                    Some(&job.key),
+                    "deterministic_rejection",
+                    &json!({"reason":format!("{error:#}")}),
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+        let entry = make_entry(
+            pool,
+            &job.assignment,
+            job.version,
+            &article_id,
+            &checked,
+            &packs,
+            prior.as_ref(),
+            cutoff,
+        )
+        .await?;
+        save_draft(pool, job, attempt, &raw, &entry, &checked).await?;
+    }
+}
+async fn run_job(pool: PgPool, job: Job) -> Result<()> {
+    let heartbeat_pool = pool.clone();
+    let key = job.key.clone();
+    let token = job.token.clone();
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(StdDuration::from_secs(30)).await;
+            if sqlx::query(
+                "UPDATE newsroom_jobs SET lease_until=now()+interval '3 minutes',updated_at=now()
+                WHERE key=$1 AND lease_token=$2 AND state='running'",
+            )
+            .bind(&key)
+            .bind(&token)
+            .execute(&heartbeat_pool)
+            .await
+            .is_ok_and(|r| r.rows_affected() == 0)
+            {
+                break;
+            }
+        }
+    });
+    let result = match job.kind.as_str() {
+        "writer" => write_job(&pool, &job).await,
+        "revalidate" => revalidate_job(&pool, &job).await,
+        _ => Err(anyhow::anyhow!("Unknown job kind")),
+    };
+    heartbeat.abort();
+    finish_job(&pool, &job, &result).await?;
+    if let Err(e) = result {
+        eprintln!("Newsroom job {} deferred: {e:#}", job.key);
+    }
+    Ok(())
+}
+async fn writer(pool: &PgPool) -> Result<Value> {
+    let concurrency = number("RED_LETTER_WRITER_CONCURRENCY", 4, 1, 12);
+    let max_jobs = number("RED_LETTER_WRITER_BATCH", 1000, 1, 10000);
+    let mut running = JoinSet::new();
+    let mut count = 0;
+    loop {
+        while running.len() < concurrency && count < max_jobs {
+            let Some(job) = claim(pool).await? else { break };
+            let pool = pool.clone();
+            running.spawn(async move { run_job(pool, job).await });
+            count += 1;
+        }
+        let Some(result) = running.join_next().await else {
+            break;
+        };
+        result.context("Writer task panicked")??;
+    }
+    Ok(json!({"state":"complete","jobs":count}))
+}
+
+async fn refresh_live(pool: &PgPool, article_id: &str, article: &Value) -> Result<()> {
+    let live_id = id("live", article_id);
+    let update_id = id("update", &format!("{article_id}:{}", article["revision"]));
+    let mut tx = publication::locked(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Publisher lock: {}", e.1["message"]))?;
+    let current: Option<Value> =
+        sqlx::query_scalar("SELECT content FROM articles WHERE id=$1 AND withdrawal IS NULL")
+            .bind(article_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    if current["revision"] != article["revision"] {
+        return Ok(());
+    }
+    let article = &current;
+    let prior: Option<Value> = sqlx::query_scalar("SELECT content FROM live_events WHERE id=$1")
+        .bind(&live_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if prior.as_ref().is_some_and(|v| {
+        v["updates"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|u| u["id"] == update_id))
+    }) {
+        return Ok(());
+    }
+    let now = timestamp(Utc::now());
+    let mut updates = prior
+        .as_ref()
+        .and_then(|v| v["updates"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    ensure!(updates.len() < 300, "Live timeline limit reached");
+    let summary = article["summary"]
+        .as_str()
+        .unwrap_or_else(|| article["headline"].as_str().unwrap_or("Verified update"));
+    if article["revision"].as_i64().unwrap_or(1) > 1 {
+        let base =
+            setting("RED_LETTER_MEDIA_BASE_URL").unwrap_or_else(|| "http://localhost:8080".into());
+        let article_url = format!("{}/v1/articles/{}", base.trim_end_matches('/'), article_id);
+        for update in &mut updates {
+            update["text"] = json!("This earlier update has been superseded by a correction.");
+            update["sources"] =
+                json!([{"id":article_id,"publisher":"Red Letter","url":article_url}]);
+        }
+    }
+    updates.push(
+        json!({"id":update_id,"publishedAt":now,"text":summary,"sources":article["sources"]}),
+    );
+    let revision = prior
+        .as_ref()
+        .and_then(|v| v["revision"].as_i64())
+        .unwrap_or(0)
+        + 1;
+    let published = prior
+        .as_ref()
+        .map(|v| v["publishedAt"].clone())
+        .unwrap_or_else(|| json!(now));
+    let live = json!({"id":live_id,"revision":revision,"headline":article["headline"],"summary":summary,
+        "status":"active","publishedAt":published,"updatedAt":now,"updates":updates,"relatedArticleIds":[article_id]});
+    let live = Contract::new(true)?
+        .normalize("LiveInput", live)
+        .map_err(|_| anyhow::anyhow!("Live contract rejected update"))?;
+    publication::live(&mut tx, &live_id, &live)
+        .await
+        .map_err(|e| anyhow::anyhow!("Live publication held: {}", e.1["message"]))?;
+    tx.commit().await?;
+    Ok(())
+}
+async fn briefing_candidates(db: &mut PgConnection) -> Result<Vec<(String, Value, Vec<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT a.id,a.content,e.snapshot_ids FROM articles a
+         JOIN article_revision_evidence e ON e.article_id=a.id AND e.revision=a.revision
+         WHERE a.withdrawal IS NULL AND (a.content->>'updatedAt')::timestamptz > now()-interval '2 days'
+         ORDER BY (EXISTS(SELECT 1 FROM newsroom_assignments n JOIN newsroom_assignment_versions v
+                 ON v.assignment_id=n.id AND v.version=n.current_version
+                 WHERE n.article_id=a.id AND v.kind='urgent')) DESC,
+                 (a.content->>'updatedAt')::timestamptz DESC,a.id LIMIT 30"
+    ).fetch_all(db).await?)
+}
+async fn refresh_briefing(pool: &PgPool) -> Result<()> {
+    // Check policy outside the publisher lock. Re-read under the lock before
+    // committing so concurrent urgent articles cannot overwrite a newer briefing.
+    for _ in 0..4 {
+        let candidates = {
+            let mut db = pool.acquire().await?;
+            briefing_candidates(&mut db).await?
+        };
+        let mut items = Vec::new();
+        for (article, content, snapshots) in &candidates {
+            let mut valid = true;
+            for snapshot in snapshots {
+                valid &= retrieval::evidence_allowed(pool, snapshot).await?;
+            }
+            if !valid || !content["summary"].is_string() {
+                continue;
+            }
+            items.push(
+                json!({"id":article,"headline":content["headline"],"summary":content["summary"],
+                "target":{"kind":"article","id":article}}),
+            );
+            if items.len() == 5 {
+                break;
+            }
+        }
+        let mut tx = publication::locked(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("Publisher lock: {}", e.1["message"]))?;
+        if candidates != briefing_candidates(&mut tx).await? {
+            continue;
+        }
+        let prior: Option<(String, i32, Value, Vec<String>)> =
+            sqlx::query_as("SELECT id,revision,content,invalidated_ids FROM briefing")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let (briefing_id, revision) = if let Some((key, revision, content, invalid)) = prior {
+            if key != "newsroom-catchup" {
+                return Ok(());
+            }
+            let visible: Vec<_> = content["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    !item["id"]
+                        .as_str()
+                        .is_some_and(|id| invalid.iter().any(|v| v == id))
+                })
+                .cloned()
+                .collect();
+            if visible == items {
+                return Ok(());
+            }
+            (key, revision + 1)
+        } else {
+            if items.is_empty() {
+                return Ok(());
+            }
+            ("newsroom-catchup".into(), 1)
+        };
+        let data = json!({"id":briefing_id,"revision":revision,"updatedAt":timestamp(Utc::now()),"items":items});
+        let data = Contract::new(true)?
+            .normalize("BriefingInput", data)
+            .map_err(|_| anyhow::anyhow!("Briefing contract rejected update"))?;
+        publication::briefing(&mut tx, &briefing_id, &data)
+            .await
+            .map_err(|e| anyhow::anyhow!("Briefing publication held: {}", e.1["message"]))?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    bail!("Briefing inventory changed during refresh")
+}
+async fn close_live(pool: &PgPool) -> Result<()> {
+    let rows: Vec<(String,Value)> = sqlx::query_as(
+        "SELECT l.id,l.content FROM live_events l JOIN newsroom_assignments a ON
+         l.content->'relatedArticleIds' @> jsonb_build_array(a.article_id)
+         WHERE l.content->>'status'='active' AND (l.content->>'updatedAt')::timestamptz <= now()-interval '24 hours' LIMIT 100"
+    ).fetch_all(pool).await?;
+    for (key, _) in rows {
+        let mut tx = publication::locked(pool)
+            .await
+            .map_err(|e| anyhow::anyhow!("Publisher lock: {}", e.1["message"]))?;
+        let prior: Value = sqlx::query_scalar("SELECT content FROM live_events WHERE id=$1")
+            .bind(&key)
+            .fetch_one(&mut *tx)
+            .await?;
+        if prior["status"] != "active"
+            || dt(&prior["updatedAt"])? > Utc::now() - Duration::hours(24)
+        {
+            continue;
+        }
+        let mut next = prior.clone();
+        next["revision"] = json!(
+            prior["revision"]
+                .as_i64()
+                .context("Missing live revision")?
+                + 1
+        );
+        next["status"] = json!("ended");
+        publication::live(&mut tx, &key, &next)
+            .await
+            .map_err(|e| anyhow::anyhow!("Live closure held: {}", e.1["message"]))?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+// Recheck only evidence actually used by the current public revision or latest
+// approved private draft. Consulted sources and rejected drafts never cause withdrawal.
+async fn recheck_evidence(
+    pool: &PgPool,
+    assignment: &str,
+    version: i32,
+    article: &str,
+) -> Result<Option<(Option<i32>, Vec<String>, Vec<String>)>> {
+    let public: Option<(i32, Vec<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT p.revision,e.snapshot_ids,e.image_candidate_ids FROM articles p
+         JOIN article_revision_evidence e ON e.article_id=p.id AND e.revision=p.revision
+         WHERE p.id=$1 AND p.withdrawal IS NULL AND e.assignment_id=$2",
+    )
+    .bind(article)
+    .bind(assignment)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((revision, snapshots, images)) = public {
+        return Ok(Some((Some(revision), snapshots, images)));
+    }
+    let entry: Option<Value> = sqlx::query_scalar(
+        "SELECT d.entry FROM newsroom_drafts d JOIN newsroom_reviews r ON r.draft_id=d.id AND r.decision='approve'
+         JOIN newsroom_assignment_versions v ON v.assignment_id=d.assignment_id AND v.version=d.version
+         WHERE d.assignment_id=$1 AND d.version=$2 AND v.status IN ('ready','staged')
+         ORDER BY d.attempt DESC LIMIT 1"
+    ).bind(assignment).bind(version).fetch_optional(pool).await?;
+    if let Some(entry) = entry {
+        return Ok(Some((
+            None,
+            strings(&entry["snapshotIds"], 12)?,
+            strings(&entry["imageCandidateIds"], 21)?,
+        )));
+    }
+    Ok(None)
+}
+async fn queue_revalidations(pool: &PgPool) -> Result<()> {
+    let rows: Vec<(String, i32, String)> = sqlx::query_as(
+        "SELECT a.id,a.current_version,a.article_id FROM newsroom_assignments a
+         WHERE a.next_recheck_at <= now() AND
+          (EXISTS(SELECT 1 FROM articles p WHERE p.id=a.article_id AND p.withdrawal IS NULL)
+           OR EXISTS(SELECT 1 FROM newsroom_assignment_versions v WHERE v.assignment_id=a.id
+             AND v.version=a.current_version AND v.status IN ('ready','staged')))
+         ORDER BY a.next_recheck_at,a.id LIMIT 250",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (assignment, version, article) in rows {
+        let Some((revision, snapshots, images)) =
+            recheck_evidence(pool, &assignment, version, &article).await?
+        else {
+            continue;
+        };
+        let mut reasons = Vec::new();
+        for snapshot in &snapshots {
+            let allowed = retrieval::evidence_allowed(pool, snapshot).await?;
+            let info: Option<(DateTime<Utc>, Option<DateTime<Utc>>, String)> = sqlx::query_as(
+                "SELECT s.last_verified_at,f.metadata_updated_at,COALESCE(f.metadata_hash,'')
+                 FROM source_snapshots s JOIN feed_reports f ON f.id=s.report_id WHERE s.id=$1",
+            )
+            .bind(snapshot)
+            .fetch_optional(pool)
+            .await?;
+            if let Some((verified, metadata, hash)) = info {
+                let stale = verified
+                    <= Utc::now()
+                        - Duration::hours(number("RED_LETTER_REVALIDATE_HOURS", 24, 1, 168) as i64);
+                let changed = metadata.is_some_and(|t| t > verified);
+                if !allowed || stale || changed {
+                    reasons.push(json!({"snapshot":snapshot,"allowed":allowed,"hash":hash,
+                        "day":if stale {Some(Utc::now().date_naive().to_string())} else {None}}));
+                }
+            } else {
+                reasons.push(json!({"snapshot":snapshot,"allowed":false}));
+            }
+        }
+        for image in &images {
+            if retrieval::image_for_article(pool, &snapshots, image)
+                .await?
+                .is_none()
+            {
+                reasons.push(json!({"image":image,"allowed":false}));
+            }
+        }
+        if !reasons.is_empty() {
+            reasons.sort_by_key(|v| v.to_string());
+            let key = format!(
+                "revalidate:{assignment}:{version}:{}",
+                id("change", &json!([revision, reasons]).to_string())
+            );
+            sqlx::query(
+                "INSERT INTO newsroom_jobs(key,kind,assignment_id,version,state,priority)
+                VALUES($1,'revalidate',$2,$3,'pending',95) ON CONFLICT(key) DO NOTHING",
+            )
+            .bind(key)
+            .bind(&assignment)
+            .bind(version)
+            .execute(pool)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE newsroom_assignments SET next_recheck_at=now()+interval '20 minutes'
+            WHERE id=$1",
+        )
+        .bind(assignment)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+async fn withdraw_revoked(
+    pool: &PgPool,
+    job: &Job,
+    article: &str,
+    expected_revision: i32,
+) -> Result<()> {
+    let mut tx = publication::locked(pool)
+        .await
+        .map_err(|e| anyhow::anyhow!("Publisher lock: {}", e.1["message"]))?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(EDITOR_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    lock_job(&mut tx, job).await?;
+    let prior: Option<(i32, Option<Value>)> =
+        sqlx::query_as("SELECT revision,withdrawal FROM articles WHERE id=$1 FOR UPDATE")
+            .bind(article)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some((rev, None)) = prior {
+        if rev != expected_revision {
+            return Ok(());
+        }
+        let withdrawal = json!({"revision":rev+1,"notice":"Withdrawn because supporting source material is no longer eligible for publication."});
+        let withdrawal = Contract::new(true)?
+            .normalize("Withdrawal", withdrawal)
+            .map_err(|_| anyhow::anyhow!("Withdrawal contract rejected notice"))?;
+        publication::withdraw(&mut tx, article, &withdrawal)
+            .await
+            .map_err(|e| anyhow::anyhow!("Withdrawal held: {}", e.1["message"]))?;
+        // Keep timeline identifiers and timestamps, while removing claims and
+        // links that depended on the withdrawn material.
+        let live_id = id("live", article);
+        let live: Option<Value> = sqlx::query_scalar("SELECT content FROM live_events WHERE id=$1")
+            .bind(&live_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(mut live) = live {
+            let base = setting("RED_LETTER_MEDIA_BASE_URL")
+                .unwrap_or_else(|| "http://localhost:8080".into());
+            let notice_url = format!("{}/v1/articles/{}", base.trim_end_matches('/'), article);
+            live["revision"] = json!(live["revision"].as_i64().unwrap_or(1) + 1);
+            live["status"] = json!("ended");
+            live["headline"] = json!("Coverage withdrawn");
+            live["summary"] = json!(
+                "This coverage was withdrawn because supporting material is no longer eligible."
+            );
+            if let Some(updates) = live["updates"].as_array_mut() {
+                for update in updates {
+                    update["text"] = json!(
+                        "This update was withdrawn because its supporting material is no longer eligible."
+                    );
+                    update["sources"] =
+                        json!([{"id":article,"publisher":"Red Letter","url":notice_url}]);
+                }
+            }
+            publication::live(&mut tx, &live_id, &live)
+                .await
+                .map_err(|e| anyhow::anyhow!("Live withdrawal held: {}", e.1["message"]))?;
+        }
+    }
+    sqlx::query(
+        "UPDATE newsroom_assignment_versions SET status='superseded',updated_at=now()
+        WHERE assignment_id=$1 AND version=$2",
+    )
+    .bind(&job.assignment)
+    .bind(job.version)
+    .execute(&mut *tx)
+    .await?;
+    event(
+        &mut tx,
+        Some(&job.assignment),
+        Some(&job.key),
+        "source_policy_withdrawal",
+        &json!({"articleId":article}),
+    )
+    .await?;
+    tx.commit().await?;
+    if mode()? == "publish" {
+        refresh_briefing(pool).await?;
+    }
+    Ok(())
+}
+async fn revalidate_job(pool: &PgPool, job: &Job) -> Result<()> {
+    let row: Option<(String, i32, Value, String)> = sqlx::query_as(
+        "SELECT a.article_id,a.current_version,v.commission,v.status
+         FROM newsroom_assignments a JOIN newsroom_assignment_versions v ON v.assignment_id=a.id
+         WHERE a.id=$1 AND v.version=$2",
+    )
+    .bind(&job.assignment)
+    .bind(job.version)
+    .fetch_optional(pool)
+    .await?;
+    let (article, current, commission, status) = row.context("Revalidation version missing")?;
+    if current != job.version {
+        return Ok(());
+    }
+    let Some((published, snapshots, images)) =
+        recheck_evidence(pool, &job.assignment, job.version, &article).await?
+    else {
+        return Ok(());
+    };
+    if snapshots.is_empty() {
+        return Ok(());
+    }
+    let mut revoked = false;
+    for snapshot in &snapshots {
+        revoked |= !retrieval::evidence_allowed(pool, snapshot).await?;
+    }
+    if revoked {
+        if let Some(revision) = published {
+            if mode()? == "publish" {
+                return withdraw_revoked(pool, job, &article, revision).await;
+            }
+        } else {
+            set_status(pool, job, "held").await?;
+        }
+        let mut db = pool.acquire().await?;
+        event(
+            &mut db,
+            Some(&job.assignment),
+            Some(&job.key),
+            "source_policy_hold",
+            &json!({"publishedRevision":published}),
+        )
+        .await?;
+        return Ok(());
+    }
+    let mut changed = false;
+    for image in &images {
+        changed |= retrieval::image_for_article(pool, &snapshots, image)
+            .await?
+            .is_none();
+    }
+    for snapshot in &snapshots {
+        let old = retrieval::load_snapshot(pool, snapshot).await?;
+        let report = text(&old["reportId"], 128)?;
+        let fresh = retrieval::retrieve_fresh(pool, &report)
+            .await
+            .context("Source recheck failed")?;
+        let new_id = text(&fresh["snapshotId"], 128)?;
+        changed |= new_id != *snapshot;
+    }
+    if !changed {
+        let mut db = pool.acquire().await?;
+        event(
+            &mut db,
+            Some(&job.assignment),
+            Some(&job.key),
+            "source_rechecked",
+            &json!({"changed":false}),
+        )
+        .await?;
+        return Ok(());
+    }
+    // An existing correction is already being prepared. Its own writer will
+    // obtain fresh evidence, and the next scan will revisit it if it is held.
+    if published.is_some() && !matches!(status.as_str(), "published" | "held") {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(EDITOR_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    lock_job(&mut tx, job).await?;
+    let next = job.version + 1;
+    let cutoff = next_slot(Utc::now());
+    let (snapshot,kind,priority,sections): (String,String,i32,Vec<String>) = sqlx::query_as(
+        "SELECT cluster_snapshot_id,kind,priority,sections FROM newsroom_assignment_versions WHERE assignment_id=$1 AND version=$2"
+    ).bind(&job.assignment).bind(job.version).fetch_one(&mut *tx).await?;
+    if status != "published" {
+        sqlx::query("UPDATE newsroom_assignment_versions SET status='superseded',updated_at=now() WHERE assignment_id=$1 AND version=$2")
+            .bind(&job.assignment).bind(job.version).execute(&mut *tx).await?;
+    }
+    sqlx::query("INSERT INTO newsroom_assignment_versions(assignment_id,version,cluster_snapshot_id,edition_slot,deadline,kind,priority,sections,commission,status)
+        VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8,'commissioned')")
+        .bind(&job.assignment).bind(next).bind(snapshot).bind(cutoff).bind(kind).bind(priority).bind(sections).bind(commission)
+        .execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO newsroom_assignment_sources(assignment_id,version,report_id,position,selected)
+        SELECT assignment_id,$3,report_id,position,selected FROM newsroom_assignment_sources WHERE assignment_id=$1 AND version=$2")
+        .bind(&job.assignment).bind(job.version).bind(next).execute(&mut *tx).await?;
+    sqlx::query("UPDATE newsroom_assignments SET current_version=$2 WHERE id=$1")
+        .bind(&job.assignment)
+        .bind(next)
+        .execute(&mut *tx)
+        .await?;
+    let key = format!("writer:{}:{next}", job.assignment);
+    sqlx::query("INSERT INTO newsroom_jobs(key,kind,assignment_id,version,state,priority) VALUES($1,'writer',$2,$3,'pending',100)")
+        .bind(&key).bind(&job.assignment).bind(next).execute(&mut *tx).await?;
+    event(
+        &mut tx,
+        Some(&job.assignment),
+        Some(&job.key),
+        "source_changed",
+        &json!({"nextVersion":next}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+struct InventoryItem {
+    article: Value,
+    entry: Option<Value>,
+    assignment: Option<(String, i32)>,
+    evidence_at: DateTime<Utc>,
+    priority: i32,
+}
+fn inventory_card(item: &InventoryItem) -> Value {
+    let a = &item.article;
+    json!({"id":a["id"],"headline":a["headline"],"summary":a["summary"],"kind":a["kind"],
+        "sectionSlugs":a["sectionSlugs"],"image":!a["image"].is_null(),"evidenceAt":timestamp(item.evidence_at)})
+}
+async fn usable_entry(pool: &PgPool, entry: &Value, cutoff: DateTime<Utc>) -> Result<bool> {
+    if !dt(&entry["evidenceAt"]).is_ok_and(|t| t <= cutoff) {
+        return Ok(false);
+    }
+    let snapshots = strings(&entry["snapshotIds"], 12)?;
+    if snapshots.is_empty() {
+        return Ok(false);
+    }
+    for snapshot in &snapshots {
+        if !retrieval::evidence_allowed(pool, snapshot).await? {
+            return Ok(false);
+        }
+    }
+    for image in strings(&entry["imageCandidateIds"], 21)? {
+        if retrieval::image_for_article(pool, &snapshots, &image)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+async fn sync_publications(pool: &PgPool) -> Result<()> {
+    sqlx::query("UPDATE newsroom_assignment_versions v SET status='published',updated_at=now()
+        FROM newsroom_assignments a,newsroom_drafts d,newsroom_reviews r,articles p,article_revision_evidence e
+        WHERE a.id=v.assignment_id AND a.current_version=v.version
+          AND d.assignment_id=v.assignment_id AND d.version=v.version AND r.draft_id=d.id AND r.decision='approve'
+          AND p.id=a.article_id AND p.revision=(d.article->>'revision')::integer AND p.withdrawal IS NULL
+          AND e.article_id=p.id AND e.revision=p.revision AND e.assignment_id=a.id AND e.assignment_version=v.version
+          AND to_jsonb(e.snapshot_ids)=d.entry->'snapshotIds' AND to_jsonb(e.image_candidate_ids)=d.entry->'imageCandidateIds'
+          AND v.status IN ('ready','staged')")
+        .execute(pool).await?;
+    sqlx::query(
+        "UPDATE newsroom_edition_plans p SET state='published',updated_at=now()
+        FROM editions e WHERE p.slot=e.scheduled_at AND p.id=e.id AND p.state='staged'",
+    )
+    .execute(pool)
+    .await?;
+    // Move missed private inventory forward. The next slot still checks its
+    // original evidence timestamps before the article can be selected.
+    let current = slot(Utc::now());
+    sqlx::query("UPDATE newsroom_assignment_versions SET edition_slot=$2,deadline=$2,status='ready',updated_at=now()
+        WHERE edition_slot < $1 AND status IN ('ready','staged')")
+        .bind(current).bind(current).execute(pool).await?;
+    Ok(())
+}
+async fn inventory(pool: &PgPool, cutoff: DateTime<Utc>, through_slot: DateTime<Utc>) -> Result<Vec<InventoryItem>> {
+    let mut out = Vec::new();
+    let mut used = HashSet::new();
+    let private: Vec<(String,i32,i32,Value)> = sqlx::query_as(
+        "SELECT v.assignment_id,v.version,v.priority,d.entry FROM newsroom_assignment_versions v
+         JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+         JOIN newsroom_drafts d ON d.assignment_id=v.assignment_id AND d.version=v.version
+         JOIN newsroom_reviews r ON r.draft_id=d.id AND r.decision='approve'
+         WHERE d.attempt=(SELECT max(x.attempt) FROM newsroom_drafts x WHERE x.assignment_id=d.assignment_id AND x.version=d.version)
+           AND v.status IN ('ready','staged') AND v.edition_slot <= $1
+         ORDER BY v.priority DESC,v.updated_at DESC,a.id LIMIT 1000"
+    ).bind(through_slot).fetch_all(pool).await?;
+    for (assignment, version, priority, entry) in private {
+        if !usable_entry(pool, &entry, cutoff).await? {
+            continue;
+        }
+        let article = entry["article"].clone();
+        let article_id = text(&article["id"], 128)?;
+        if !used.insert(article_id) {
+            continue;
+        }
+        let evidence_at = dt(&entry["evidenceAt"])?;
+        out.push(InventoryItem {
+            article,
+            entry: Some(entry),
+            assignment: Some((assignment, version)),
+            evidence_at,
+            priority,
+        });
+    }
+    // Previously published, still eligible stories may fill a section.
+    let public: Vec<(Value, DateTime<Utc>, Vec<String>, Vec<String>)> = sqlx::query_as(
+        "SELECT a.content,e.evidence_at,e.snapshot_ids,e.image_candidate_ids FROM articles a
+         JOIN article_revision_evidence e ON e.article_id=a.id AND e.revision=a.revision
+         WHERE a.withdrawal IS NULL AND e.evidence_at <= $1
+           AND (a.content->>'updatedAt')::timestamptz > $1-interval '3 days'
+         ORDER BY (a.content->>'updatedAt')::timestamptz DESC,a.id LIMIT 500",
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?;
+    for (article, evidence_at, snapshots, images) in public {
+        let article_id = text(&article["id"], 128)?;
+        if used.contains(&article_id) {
+            continue;
+        }
+        let mut allowed = true;
+        for snapshot in &snapshots {
+            allowed &= retrieval::evidence_allowed(pool, snapshot).await?;
+        }
+        for image in &images {
+            allowed &= retrieval::image_for_article(pool, &snapshots, image)
+                .await?
+                .is_some();
+        }
+        if !allowed {
+            continue;
+        }
+        used.insert(article_id);
+        out.push(InventoryItem {
+            article,
+            entry: None,
+            assignment: None,
+            evidence_at,
+            priority: 0,
+        });
+    }
+    Ok(out)
+}
+fn check_layout(groups: &Value, inventory: &[InventoryItem]) -> Result<HashSet<String>> {
+    let object = groups.as_object().context("Missing edition groups")?;
+    ensure!(
+        object.len() == SECTIONS.len() && SECTIONS.iter().all(|s| object.contains_key(*s)),
+        "Edition needs all sections"
+    );
+    let by_id: HashMap<_, _> = inventory
+        .iter()
+        .filter_map(|item| item.article["id"].as_str().map(|id| (id, item)))
+        .collect();
+    let mut references = HashSet::new();
+    for section in SECTIONS {
+        let groups = arr(&object[section])?;
+        ensure!(
+            !groups.is_empty() && groups.len() <= 12,
+            "Invalid section groups"
+        );
+        let mut group_ids = HashSet::new();
+        let mut stories = HashSet::new();
+        let mut coverage = Vec::new();
+        for group in groups {
+            let group_id = text(&group["id"], 128)?;
+            ensure!(
+                crate::reader::valid_id(&group_id) && group_ids.insert(group_id),
+                "Invalid group ID"
+            );
+            let ids = strings(&group["articleIds"], 30)?;
+            ensure!(!ids.is_empty(), "Empty edition group");
+            for id in ids {
+                ensure!(stories.insert(id.clone()), "Repeated section story");
+                let item = by_id.get(id.as_str()).context("Unknown edition article")?;
+                let signature = Coverage::new(&item.article);
+                ensure!(!coverage.iter().any(|other| signature.same_as(other)), "Overlapping edition coverage");
+                coverage.push(signature);
+                if section != "frontpage" {
+                    ensure!(
+                        item.article["sectionSlugs"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|s| s == section)),
+                        "Article is not in its selected section"
+                    );
+                }
+                references.insert(id);
+            }
+        }
+    }
+    Ok(references)
+}
+fn edition_groups(name: &str, stories: &[Value]) -> Value {
+    Value::Array(
+        stories
+            .chunks(30)
+            .take(12)
+            .enumerate()
+            .map(|(index, chunk)| {
+                let key = if index == 0 {
+                    name.to_owned()
+                } else {
+                    format!("{name}-{}", index + 1)
+                };
+                json!({"id":key,"heading":null,"articleIds":chunk})
+            })
+            .collect(),
+    )
+}
+fn distinct_inventory<'a>(items: impl IntoIterator<Item = &'a InventoryItem>) -> Vec<&'a InventoryItem> {
+    let mut coverage = Vec::new();
+    items.into_iter().filter(|item| {
+        let signature = Coverage::new(&item.article);
+        if coverage.iter().any(|other| signature.same_as(other)) {
+            return false;
+        }
+        coverage.push(signature);
+        true
+    }).collect()
+}
+
+fn fallback_layout(inventory: &[InventoryItem]) -> Value {
+    let mut ordered: Vec<_> = inventory.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.evidence_at.cmp(&a.evidence_at))
+            .then_with(|| a.article["id"].as_str().cmp(&b.article["id"].as_str()))
+    });
+    let mut result = serde_json::Map::new();
+    for section in SECS {
+        let ids: Vec<_> = distinct_inventory(ordered.iter().copied()
+            .filter(|item| {
+                item.article["sectionSlugs"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s == section))
+            }))
+            .into_iter()
+            .take(360)
+            .map(|i| i.article["id"].clone())
+            .collect();
+        if !ids.is_empty() {
+            result.insert(
+                section.into(),
+                edition_groups(section, &ids),
+            );
+        }
+    }
+    let ordered = distinct_inventory(ordered);
+    let mut lead = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(item) = ordered.first() {
+        let key = item.article["id"].as_str().unwrap_or("").to_owned();
+        seen.insert(key);
+        lead.push(item.article["id"].clone());
+    }
+    for section in SECS {
+        if let Some(item) = ordered.iter().find(|item| {
+            item.article["sectionSlugs"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s == section))
+        }) {
+            let key = item.article["id"].as_str().unwrap_or("").to_owned();
+            if seen.insert(key) {
+                lead.push(item.article["id"].clone());
+            }
+        }
+    }
+    for item in ordered {
+        if lead.len() >= 100 {
+            break;
+        }
+        let key = item.article["id"].as_str().unwrap_or("").to_owned();
+        if seen.insert(key) {
+            lead.push(item.article["id"].clone());
+        }
+    }
+    // Spread verified photographs through the first rows and later story groups.
+    // Keep the editorial lead even when its companion is the illustrated story.
+    if lead.len() > 1 {
+        let illustrated: HashSet<&str> = inventory.iter()
+            .filter(|item| !item.article["image"].is_null())
+            .filter_map(|item| item.article["id"].as_str())
+            .collect();
+        let first = lead.remove(0);
+        let (pictures, plain): (Vec<_>, Vec<_>) = lead.into_iter()
+            .partition(|article| article.as_str().is_some_and(|id| illustrated.contains(id)));
+        let mut reordered = plain;
+        let first_slot = if first.as_str().is_some_and(|id| illustrated.contains(id)) { 4 } else { 0 };
+        for (index, picture) in pictures.into_iter().enumerate() {
+            let position = (first_slot + index * 4).min(reordered.len());
+            reordered.insert(position, picture);
+        }
+        lead = vec![first];
+        lead.extend(reordered);
+    }
+    if !lead.is_empty() {
+        result.insert(
+            "frontpage".into(),
+            edition_groups("lead", &lead),
+        );
+    }
+    Value::Object(result)
+}
+async fn stage_at(pool: &PgPool, edition_slot: DateTime<Utc>, launch_cutoff: Option<DateTime<Utc>>) -> Result<Value> {
+    let cutoff = launch_cutoff.unwrap_or(edition_slot);
+    let occupied: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editions WHERE scheduled_at=$1)")
+            .bind(edition_slot)
+            .fetch_one(pool)
+            .await?;
+    if occupied {
+        return Ok(json!({"state":"published","editionSlot":timestamp(edition_slot)}));
+    }
+    if launch_cutoff.is_none() {
+        let staged_launch: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM staged_editions
+             WHERE scheduled_at=$1 AND (bundle -> -1) ? 'launchCutoff')",
+        )
+        .bind(edition_slot)
+        .fetch_one(pool)
+        .await?;
+        if staged_launch {
+            return Ok(json!({"state":"staged","editionSlot":timestamp(edition_slot),"replayed":true}));
+        }
+    }
+    // A launch can use already approved work commissioned for the upcoming
+    // slot, provided its evidence is available by the launch cutoff.
+    let through_slot = if launch_cutoff.is_some() { next_slot(edition_slot) } else { edition_slot };
+    let inventory = inventory(pool, cutoff, through_slot).await?;
+    let missing: Vec<_> = SECS
+        .iter()
+        .copied()
+        .filter(|s| {
+            !inventory.iter().any(|item| {
+                item.article["sectionSlugs"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == *s))
+            })
+        })
+        .collect();
+    let edition_id = issue_id(edition_slot);
+    if !missing.is_empty() {
+        sqlx::query(
+            "INSERT INTO newsroom_edition_plans(slot,id,state,detail) VALUES($1,$2,'held',$3)
+            ON CONFLICT(slot) DO UPDATE SET state='held',detail=EXCLUDED.detail,updated_at=now()
+            WHERE newsroom_edition_plans.state <> 'staged'",
+        )
+        .bind(edition_slot)
+        .bind(&edition_id)
+        .bind(json!({"missingSections":missing}))
+        .execute(pool)
+        .await?;
+        return Ok(
+            json!({"state":"held","editionSlot":timestamp(edition_slot),"missingSections":missing}),
+        );
+    }
+    let cards: Vec<_> = inventory.iter().map(inventory_card).collect();
+    let fingerprint_data: Vec<_> = inventory
+        .iter()
+        .map(|item| {
+            json!({"article":item.article,
+        "entry":item.entry,"assignment":item.assignment,"evidenceAt":timestamp(item.evidence_at)})
+        })
+        .collect();
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(json!({"layoutVersion":2,"inventory":fingerprint_data}).to_string().as_bytes())
+    );
+    let prior: Option<(String, Value)> =
+        sqlx::query_as("SELECT state,detail FROM newsroom_edition_plans WHERE slot=$1")
+            .bind(edition_slot)
+            .fetch_optional(pool)
+            .await?;
+    let priority_layout = setting("RED_LETTER_LAYOUT_STRATEGY").as_deref() == Some("priority");
+    if prior
+        .as_ref()
+        .is_some_and(|(state, detail)| state == "staged" && detail["inventoryHash"] == fingerprint
+            && (!priority_layout || detail["layoutSource"] == "priority"))
+    {
+        return Ok(json!({"state":"staged","editionSlot":timestamp(edition_slot),"replayed":true}));
+    }
+    let input = json!({"role":"edition","editionSlot":timestamp(edition_slot),"cutoff":timestamp(cutoff),
+        "inventory":cards,"sections":SECTIONS});
+    let (groups, source) = if priority_layout {
+        (fallback_layout(&inventory), "priority")
+    } else {
+        match model::call(pool, "edition", None, &input).await {
+            Ok(response) if check_layout(&response["groupsBySection"], &inventory).is_ok() =>
+                (response["groupsBySection"].clone(), "model"),
+            _ => (fallback_layout(&inventory), "fallback"),
+        }
+    };
+    let references = check_layout(&groups, &inventory)?;
+    let edition = json!({"id":edition_id,"scheduledAt":timestamp(edition_slot),"groupsBySection":groups});
+    let edition = Contract::new(true)?
+        .normalize("EditionInput", edition)
+        .map_err(|_| anyhow::anyhow!("Edition contract rejected layout"))?;
+    let entries: Vec<_> = inventory
+        .iter()
+        .filter(|item| {
+            item.article["id"]
+                .as_str()
+                .is_some_and(|id| references.contains(id))
+        })
+        .filter_map(|item| item.entry.clone())
+        .collect();
+    let replayed = publication::stage_bundle(pool, &edition, &entries, launch_cutoff)
+        .await
+        .map_err(|e| anyhow::anyhow!("Edition held: {}", e.1["message"]))?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("INSERT INTO newsroom_edition_plans(slot,id,state,layout,detail) VALUES($1,$2,'staged',$3,$4)
+        ON CONFLICT(slot) DO UPDATE SET state='staged',layout=EXCLUDED.layout,detail=EXCLUDED.detail,updated_at=now()")
+        .bind(edition_slot).bind(&edition_id).bind(&edition).bind(json!({"inventoryHash":fingerprint,"layoutSource":source,"launchCutoff":launch_cutoff.map(timestamp)}))
+        .execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE newsroom_assignment_versions SET status='ready',updated_at=now()
+        WHERE edition_slot=$1 AND status='staged'",
+    )
+    .bind(edition_slot)
+    .execute(&mut *tx)
+    .await?;
+    for item in &inventory {
+        if let Some((assignment, version)) = &item.assignment {
+            if item.article["id"]
+                .as_str()
+                .is_some_and(|id| references.contains(id))
+            {
+                sqlx::query("UPDATE newsroom_assignment_versions SET status='staged',edition_slot=$3,deadline=$4,updated_at=now()
+                    WHERE assignment_id=$1 AND version=$2 AND status IN ('ready','staged')")
+                    .bind(assignment).bind(version).bind(edition_slot).bind(cutoff).execute(&mut *tx).await?;
+            }
+        }
+    }
+    event(
+        &mut tx,
+        None,
+        None,
+        "edition_staged",
+        &json!({"slot":timestamp(edition_slot),"layoutSource":source,
+        "newArticles":entries.len(),"references":references.len()}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(
+        json!({"state":"staged","editionSlot":timestamp(edition_slot),"id":edition_id,"newArticles":entries.len(),"replayed":replayed}),
+    )
+}
+
+pub(crate) async fn stage(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
+    if mode()? != "publish" {
+        return Ok(json!({"state":"shadow","staged":false}));
+    }
+    sync_publications(pool).await?;
+    let now = Utc::now();
+    let current_slot = slot(now);
+    if launch {
+        return stage_at(pool, current_slot, Some(now)).await;
+    }
+    if current {
+        return stage_at(pool, current_slot, None).await;
+    }
+    let current_result = stage_at(pool, current_slot, None).await;
+    let next_result = stage_at(pool, next_slot(now), None).await;
+    match (current_result, next_result) {
+        (Ok(current), Ok(next)) => Ok(json!({"current":current,"next":next})),
+        (Err(error), Ok(next)) => {
+            eprintln!("Current edition planning deferred: {error:#}");
+            Ok(json!({"current":{"state":"held"},"next":next}))
+        }
+        (_, Err(error)) => Err(error),
+    }
+}
+pub(crate) async fn status(pool: &PgPool) -> Result<Value> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+          'assignments',(SELECT count(*) FROM newsroom_assignments),
+          'versions',COALESCE((SELECT jsonb_object_agg(status,n) FROM
+             (SELECT status,count(*) n FROM newsroom_assignment_versions GROUP BY status) q),'{}'::jsonb),
+          'jobs',COALESCE((SELECT jsonb_object_agg(state,n) FROM
+             (SELECT state,count(*) n FROM newsroom_jobs GROUP BY state) q),'{}'::jsonb),
+          'reviews',COALESCE((SELECT jsonb_object_agg(decision,n) FROM
+             (SELECT decision,count(*) n FROM newsroom_reviews GROUP BY decision) q),'{}'::jsonb),
+          'editions',COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY slot DESC)
+             FROM (SELECT slot,id,state,detail FROM newsroom_edition_plans ORDER BY slot DESC LIMIT 4) p),'[]'::jsonb),
+          'recentEvents',COALESCE((SELECT jsonb_agg(to_jsonb(e) ORDER BY id DESC)
+             FROM (SELECT id,occurred_at,assignment_id,job_key,event,detail FROM newsroom_events ORDER BY id DESC LIMIT 20) e),'[]'::jsonb)
+        )"
+    ).fetch_one(pool).await?)
+}
+fn print_result(label: &str, result: &Result<Value>) {
+    match result {
+        Ok(v) => println!("{label}: {v}"),
+        Err(e) => eprintln!("{label}: {e:#}"),
+    }
+}
+async fn once(pool: &PgPool, skip_poll: bool, current: bool) -> Result<()> {
+    let mut errors = Vec::new();
+    if !skip_poll {
+        let result = discovery::poll(pool, false).await;
+        print_result("poll", &result);
+        if let Err(e) = result {
+            errors.push(format!("poll: {e:#}"));
+        }
+    }
+    let result = discovery::cluster(pool).await;
+    print_result("cluster", &result);
+    if let Err(e) = result {
+        errors.push(format!("cluster: {e:#}"));
+    }
+    let result = editor(pool, current, false).await;
+    print_result("editor", &result);
+    if let Err(e) = result {
+        errors.push(format!("editor: {e:#}"));
+    }
+    if let Err(e) = queue_revalidations(pool).await {
+        errors.push(format!("revalidation: {e:#}"));
+    }
+    let result = writer(pool).await;
+    print_result("writer", &result);
+    if let Err(e) = result {
+        errors.push(format!("writer: {e:#}"));
+    }
+    let result = stage(pool, current, false).await;
+    print_result("stage", &result);
+    if let Err(e) = result {
+        errors.push(format!("stage: {e:#}"));
+    }
+    if mode()? == "publish" {
+        if let Err(e) = refresh_briefing(pool).await {
+            errors.push(format!("briefing: {e:#}"));
+        }
+        if let Err(e) = close_live(pool).await {
+            errors.push(format!("live: {e:#}"));
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(())
+}
+async fn next_boundary() {
+    let interval = number("RED_LETTER_CLUSTER_INTERVAL_SECONDS", 1200, 60, 3600) as i64;
+    let now = Utc::now().timestamp();
+    tokio::time::sleep(StdDuration::from_secs((interval - now.rem_euclid(interval)) as u64)).await;
+}
+async fn poll_loop(pool: PgPool) -> Result<()> {
+    loop {
+        if setting("RED_LETTER_POLL_PAUSED").as_deref() != Some("true") && let Err(e) = discovery::poll(&pool, false).await {
+            eprintln!("Feed polling failed: {e:#}");
+        }
+        tokio::time::sleep(StdDuration::from_secs(number("RED_LETTER_POLL_SCAN_SECONDS",30,15,300) as u64)).await;
+    }
+}
+async fn cluster_loop(pool: PgPool) -> Result<()> {
+    loop {
+        if let Err(e) = discovery::cluster(&pool).await {
+            eprintln!("Clustering failed: {e:#}");
+        }
+        next_boundary().await;
+    }
+}
+async fn editor_loop(pool: PgPool) -> Result<()> {
+    loop {
+        if model::ready() && let Err(e) = editor(&pool, false, false).await {
+            eprintln!("Editor deferred: {e:#}");
+        }
+        if let Err(e) = queue_revalidations(&pool).await {
+            eprintln!("Revalidation scan failed: {e:#}");
+        }
+        tokio::time::sleep(StdDuration::from_secs(
+            number("RED_LETTER_EDITOR_INTERVAL_SECONDS", 60, 15, 900) as u64)).await;
+    }
+}
+async fn writer_loop(pool: PgPool) -> Result<()> {
+    loop {
+        if model::ready() && let Err(e) = writer(&pool).await {
+            eprintln!("Writer deferred: {e:#}");
+        }
+        tokio::time::sleep(StdDuration::from_secs(number("RED_LETTER_WRITER_INTERVAL_SECONDS",5,5,300) as u64)).await;
+    }
+}
+async fn stage_loop(pool: PgPool) -> Result<()> {
+    loop {
+        if let Err(e) = stage(&pool, false, false).await {
+            eprintln!("Edition planning deferred: {e:#}");
+        }
+        if mode().is_ok_and(|m| m == "publish") {
+            if let Err(e) = refresh_briefing(&pool).await {
+                eprintln!("Catch-up deferred: {e:#}");
+            }
+            if let Err(e) = close_live(&pool).await {
+                eprintln!("Live closure deferred: {e:#}");
+            }
+        }
+        tokio::time::sleep(StdDuration::from_secs(number("RED_LETTER_STAGE_INTERVAL_SECONDS",60,15,900) as u64)).await;
+    }
+}
+async fn worker(pool: &PgPool) -> Result<()> {
+    mode()?;
+    let mut tasks = JoinSet::new();
+    tasks.spawn(poll_loop(pool.clone()));
+    tasks.spawn(cluster_loop(pool.clone()));
+    tasks.spawn(editor_loop(pool.clone()));
+    tasks.spawn(writer_loop(pool.clone()));
+    tasks.spawn(stage_loop(pool.clone()));
+    tokio::select! {
+        result = tasks.join_next() => {
+            if let Some(result) = result { result.context("Newsroom loop stopped")??; }
+            bail!("Newsroom loop stopped")
+        }
+        result = tokio::signal::ctrl_c() => { result?; tasks.abort_all(); Ok(()) }
+    }
+}
+pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
+    let current = args.iter().any(|a| a == "--current");
+    let launch = args.iter().any(|a| a == "--launch");
+    if launch {
+        ensure!(matches!(args.first().map(String::as_str), Some("newsroom-editor" | "newsroom-stage")),
+            "--launch is only available for newsroom-editor and newsroom-stage");
+    }
+    if matches!(args.first().map(String::as_str), Some("newsroom-editor" | "newsroom-stage")) {
+        ensure!(args.iter().skip(1).all(|a| matches!(a.as_str(), "--current" | "--launch")),
+            "Expected --current or --launch");
+    }
+    match args.first().map(String::as_str) {
+        Some("newsroom-worker") => worker(pool).await,
+        Some("newsroom-run") => once(pool, args.iter().any(|a| a == "--skip-poll"), current).await,
+        Some("newsroom-status") => {
+            println!("{}", status(pool).await?);
+            Ok(())
+        }
+        Some("newsroom-poll") => {
+            println!(
+                "{}",
+                discovery::poll(pool, args.iter().any(|a| a == "--force")).await?
+            );
+            Ok(())
+        }
+        Some("newsroom-cluster") => {
+            println!("{}", discovery::cluster(pool).await?);
+            Ok(())
+        }
+        Some("newsroom-editor") => {
+            println!("{}", editor(pool, current, launch).await?);
+            Ok(())
+        }
+        Some("newsroom-writer") => {
+            println!("{}", writer(pool).await?);
+            Ok(())
+        }
+        Some("newsroom-stage") => {
+            println!("{}", stage(pool, current, launch).await?);
+            Ok(())
+        }
+        _ => bail!("Unknown newsroom command"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn report(id: &str, source: &str, group: &str, syndication: Option<&str>) -> Value {
+        json!({"id":id,"sourceId":source,"independenceGroup":group,"syndicationGroup":syndication})
+    }
+    #[test]
+    fn editor_batch_prioritizes_independent_underrepresented_desks() {
+        let candidates = vec![
+            (true,json!({"id":"world1","section":"world"})),
+            (true,json!({"id":"world2","section":"world"})),
+            (false,json!({"id":"primary","section":"culture"})),
+            (true,json!({"id":"culture1","section":"culture"})),
+            (true,json!({"id":"sports1","section":"sports"})),
+        ];
+        let counts = HashMap::from([("world".into(),10),("culture".into(),0),("sports".into(),1)]);
+        let selected = balanced_editor_candidates(candidates,&counts,3);
+        assert_eq!(selected.iter().map(|c| c["id"].as_str().unwrap()).collect::<Vec<_>>(),
+                   vec!["culture1","sports1","world1"]);
+    }
+
+    #[test]
+    fn front_page_preserves_one_hundred_stories_in_order() {
+        let ids: Vec<_> = (0..100).map(|n| json!(format!("story-{n}"))).collect();
+        let groups = edition_groups("lead", &ids);
+        let groups = groups.as_array().unwrap();
+        assert_eq!(groups.len(), 4);
+        let restored: Vec<_> = groups.iter().flat_map(|group| {
+            let articles = group["articleIds"].as_array().unwrap();
+            assert!(articles.len() <= 30);
+            articles.iter().cloned()
+        }).collect();
+        assert_eq!(restored, ids);
+    }
+
+    #[test]
+    fn priority_layout_keeps_the_lead_and_distributes_illustrated_stories() {
+        let now = Utc::now();
+        let items: Vec<_> = (0..100).map(|i| InventoryItem {
+            article: json!({"id":format!("story-{i}"),"sectionSlugs":[SECS[i%SECS.len()]],
+                "image":if i == 20 || i == 50 {json!({"url":"https://media.example.org/image.jpg"})} else {Value::Null}}),
+            entry: None,
+            assignment: None,
+            evidence_at: now,
+            priority: 100-i as i32,
+        }).collect();
+        let layout = fallback_layout(&items);
+        check_layout(&layout, &items).unwrap();
+        let front: Vec<_> = layout["frontpage"].as_array().unwrap().iter()
+            .flat_map(|g| g["articleIds"].as_array().unwrap().iter()).collect();
+        assert_eq!(front.len(), 100);
+        assert_eq!(*front[0], json!("story-0"));
+        assert_eq!(*front[1], json!("story-20"));
+        assert_eq!(*front[5], json!("story-50"));
+        assert_eq!(front.iter().filter_map(|id| id.as_str()).collect::<HashSet<_>>().len(), 100);
+    }
+
+    #[test]
+    fn independence_collapses_syndication_and_common_ownership() {
+        let reports = vec![
+            report("a", "one", "a", Some("wire")),
+            report("b", "two", "b", Some("wire")),
+            report("c", "three", "b", None),
+            report("d", "four", "d", None),
+        ];
+        assert_eq!(independent_count(&reports), 2);
+    }
+    #[test]
+    fn copying_and_paragraph_boundaries_are_checked() {
+        let source = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen";
+        assert!(copied(source, source));
+        assert!(!copied("a short phrase", source));
+        assert!(plain_paragraph(&json!("A paragraph.")).is_ok());
+        assert!(plain_paragraph(&json!("A paragraph.\nAnother.")).is_err());
+        assert!(plain_paragraph(&json!("<script>bad</script>")).is_err());
+    }
+    #[test]
+    fn draft_requires_real_evidence_and_independent_sources() {
+        let commission = json!({"sections":["world"],"kind":"news","reports":[
+            {"id":"r1","sourceId":"s1"},{"id":"r2","sourceId":"s2"}]});
+        let packs = vec![
+            json!({"snapshotId":"ss1","reportId":"r1","images":[],"blocks":[{"id":"b1","text":"First source information."}]}),
+            json!({"snapshotId":"ss2","reportId":"r2","images":[],"blocks":[{"id":"b2","text":"Second source information."}]}),
+        ];
+        let draft = json!({"headline":"Headline","summary":"Summary","sections":["world"],"kind":"news",
+            "paragraphs":[{"text":"First passage.","evidence":[{"snapshotId":"ss1","blockIds":["b1"]}]},
+              {"text":"Second passage.","evidence":[{"snapshotId":"ss2","blockIds":["b2"]}]}],
+            "heroImageId":null,"inlineImages":[]});
+        assert!(check_draft(&draft, &commission, &packs).is_ok());
+        let mut bad = draft.clone();
+        bad["paragraphs"][1]["evidence"][0]["blockIds"] = json!(["unknown"]);
+        assert!(check_draft(&bad, &commission, &packs).is_err());
+        bad = draft;
+        bad["paragraphs"][1]["evidence"] = json!([{"snapshotId":"ss1","blockIds":["b1"]}]);
+        assert!(check_draft(&bad, &commission, &packs).is_err());
+    }
+    #[test]
+    fn layout_rejects_unknown_or_misclassified_ids() {
+        let article = json!({"id":"a","sectionSlugs":["world"]});
+        let items = vec![InventoryItem {
+            article,
+            entry: None,
+            assignment: None,
+            evidence_at: Utc::now(),
+            priority: 1,
+        }];
+        let groups = fallback_layout(&items);
+        assert!(check_layout(&groups, &items).is_err());
+        let mut all = serde_json::Map::new();
+        for section in SECTIONS {
+            all.insert(section.into(), json!([{"id":section,"articleIds":["a"]}]));
+        }
+        assert!(check_layout(&Value::Object(all), &items).is_err());
+    }
+}

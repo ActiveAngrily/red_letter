@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Exercise the SSH protocol and live-configuration migration on a disposable DB."""
+import json
+import pathlib
+import subprocess
+import time
+import uuid
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+IMAGE = "red-letter-admin-tests:local"
+NAME = "red-letter-admin-check-" + uuid.uuid4().hex[:10]
+DB = NAME + "-db"
+OWNER = "postgresql://red_letter_owner:owner-test-password@" + DB + "/red_letter"
+PUBLISHER = (
+    "postgresql://red_letter_publisher:publisher-test-password@" + DB + "/red_letter"
+)
+READER = "postgresql://red_letter_reader:reader-test-password@" + DB + "/red_letter"
+
+
+def docker(*args, input=None):
+    result = subprocess.run(["docker", *args], input=input, text=True, capture_output=True)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, args, result.stdout, result.stderr)
+    return result.stdout
+
+
+def run_binary(command, url=OWNER, request=None, restricted=False, extra=()):
+    args = [
+        "run",
+        "--rm",
+        "-i",
+        "--network",
+        NAME,
+        "-e",
+        "DATABASE_URL=" + url,
+        "-e",
+        "RED_LETTER_FEED_REGISTRY=/feeds.json",
+        "-e",
+        "RED_LETTER_ADMIN_ACTOR=smoke-test",
+        "-e",
+        "RED_LETTER_ADMIN_REQUIRE_TOKEN=" + str(int(restricted)),
+        "-e",
+        "RED_LETTER_NEWSROOM_MODE=shadow",
+        "-v",
+        str(ROOT / "backend/config/feeds/production.json") + ":/feeds.json:ro",
+        *extra,
+        IMAGE,
+        "/red-letter",
+        command,
+    ]
+    return docker(*args, input=json.dumps(request) if request is not None else None)
+
+
+def call(action, expected=True, token=None, **fields):
+    response = json.loads(
+        run_binary(
+            "admin-api",
+            request={"action": action, "token": token, **fields},
+            restricted=token is not None,
+        )
+    )
+    assert response.get("ok") is expected, (action, response)
+    return response.get("data")
+
+
+def main():
+    docker("network", "create", NAME)
+    try:
+        docker(
+            "run",
+            "-d",
+            "--name",
+            DB,
+            "--network",
+            NAME,
+            "-e",
+            "POSTGRES_PASSWORD=postgres-test-password",
+            "-e",
+            "POSTGRES_DB=red_letter",
+            "pgvector/pgvector:pg17",
+        )
+        for _ in range(40):
+            try:
+                docker("exec", DB, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "red_letter")
+                break
+            except subprocess.CalledProcessError:
+                time.sleep(0.5)
+        else:
+            raise RuntimeError("Database failed to start")
+        run_binary(
+            "migrate",
+            extra=(
+                "-e",
+                "BOOTSTRAP_DATABASE_URL=postgresql://postgres:postgres-test-password@"
+                + DB
+                + "/red_letter",
+                "-e",
+                "DB_OWNER_PASSWORD=owner-test-password",
+                "-e",
+                "DB_READER_PASSWORD=reader-test-password",
+                "-e",
+                "DB_PUBLISHER_PASSWORD=publisher-test-password",
+            ),
+        )
+        assert call("overview")["feeds"]["registered"] == 270
+        assert call("whoami")["role"] == "administrator"
+        original = call("feeds")[0]
+        entry = {
+            k: v
+            for k, v in original.items()
+            if k not in ("enabled", "health", "override")
+        }
+        entry["poll_minutes"] = 90
+        assert call("feed_save", id=entry["id"], entry=entry, enabled=True)["saved"]
+        assert call("feed_disable", id=entry["id"])["active"] == 269
+        assert call("feed_enable", id=entry["id"])["active"] == 270
+        assert call("feed_reset", id=entry["id"])["saved"]
+        new = {
+            "id": "admin-smoke-feed",
+            "publisher": "Smoke test",
+            "section": "world",
+            "url": "https://example.com/rss",
+            "poll_minutes": 60,
+            "embedding_allowed": False,
+        }
+        assert (
+            call("feed_save", id=new["id"], entry=new, enabled=False)["active"] == 270
+        )
+        assert call("feed_reset", id=new["id"])["active"] == 270
+        call("setting_set", key="RED_LETTER_EDITOR_TARGET", value=75)
+        assert (
+            next(x for x in call("settings") if x["key"] == "RED_LETTER_EDITOR_TARGET")[
+                "value"
+            ]
+            == 75
+        )
+        call("setting_set", key="RED_LETTER_EDITOR_TARGET", value=0, expected=False)
+        call("setting_reset", key="RED_LETTER_EDITOR_TARGET")
+        call("setting_set", key="custom.style", value={"format": "test"})
+        call("setting_set", key="RED_LETTER_WRITER_KEY", value="smoke-test-credential")
+        assert "smoke-test-credential" not in json.dumps(call("settings"))
+        assert "smoke-test-credential" not in json.dumps(
+            call("table", table="admin_audit")
+        )
+        call("table", table="admin_secrets", expected=False)
+        fake_openrouter_key = "sk-or-v1-" + "fixture-only-" * 4
+        profile = call("openrouter_configure", key=fake_openrouter_key)
+        assert profile["profile"] == "openrouter-nemotron-free"
+        assert profile["model"] == "nvidia/nemotron-3-ultra-550b-a55b:free"
+        assert profile["dailyCallCeiling"] == 48
+        assert profile["commissionTarget"] == 10
+        assert fake_openrouter_key not in json.dumps(call("settings"))
+        assert fake_openrouter_key not in json.dumps(call("table", table="admin_audit"))
+        call("setting_reset", key="RED_LETTER_OPENROUTER_KEY")
+        call("setting_reset", key="RED_LETTER_MODEL_PROFILE")
+        call("setting_reset", key="RED_LETTER_MODEL_PAUSED")
+        call("setting_reset", key="RED_LETTER_LAYOUT_STRATEGY")
+        viewer = call("token_create", label="Smoke viewer", role="viewer", hours=1)
+        assert call("whoami", token=viewer["token"])["role"] == "viewer"
+        call(
+            "setting_set",
+            token=viewer["token"],
+            key="RED_LETTER_EDITOR_TARGET",
+            value=25,
+            expected=False,
+        )
+        call("feed_disable", token=viewer["token"], id=entry["id"], expected=False)
+        call("sql", token=viewer["token"], query="SELECT 1", expected=False)
+        call("token_revoke", id=viewer["id"])
+        call("whoami", token=viewer["token"], expected=False)
+        editor = call("token_create", label="Smoke editor", role="editor", hours=1)
+        call("feed_disable", token=editor["token"], id=entry["id"])
+        call("feed_reset", token=editor["token"], id=entry["id"])
+        call(
+            "setting_set",
+            token=editor["token"],
+            key="RED_LETTER_EDITOR_TARGET",
+            value=25,
+            expected=False,
+        )
+        assert call("sql", query="SELECT count(*) AS total FROM feed_reports")[
+            "rows"
+        ] == [{"total": 0}]
+        call("sql", query="DELETE FROM feed_reports", expected=False)
+        call("setting_set", key="RED_LETTER_MODEL_PAUSED", value=True)
+        # Publisher role must see database runtime settings, and reader must be unable to see secrets.
+        assert (
+            json.loads(run_binary("newsroom-cluster", url=PUBLISHER))["state"]
+            == "paused"
+        )
+        check = subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-e",
+                "PGPASSWORD=reader-test-password",
+                DB,
+                "psql",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "red_letter_reader",
+                "-d",
+                "red_letter",
+                "-c",
+                "SELECT value FROM admin_secrets",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        assert (
+            check.returncode != 0 and "permission denied" in check.stderr
+        ), check.stderr
+        print(
+            "Administration integration passed: migration, feed edits, configuration, credentials, token permissions, audit and worker runtime override"
+        )
+    finally:
+        docker("rm", "-f", DB)
+        docker("network", "rm", NAME)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        print(error.stderr)
+        raise

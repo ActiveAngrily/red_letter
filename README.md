@@ -1,91 +1,112 @@
-# Red Letter AI - Commander
+<p align="center">
+  <img src="frontend/public/wordmark.svg" alt="Red Letter" width="292" />
+</p>
 
-> A radically objective, autonomous news organization orchestrator.
+<p align="center">An automated, evidence-led newspaper with a twice-daily editorial edition.</p>
 
-This repository contains the **Commander** (Frontend) for Red Letter AI. Built with Next.js, it orchestrates a stateless background worker to scrape, mathematically cluster, and synthesize news using LLMs to deliver perfectly unbiased articles.
+<p align="center">
+  <a href="https://redletter.page">Read the newspaper</a> ·
+  <a href="docs/development.md">Run locally</a> ·
+  <a href="docs/operations.md">Operate the newsroom</a>
+</p>
 
-## Architecture: Commander-Worker Model
+Red Letter discovers news from RSS, groups independent reporting about the same event, commissions selected stories, retrieves permitted source evidence and photographs, and prepares articles through a writer and an independent editorial review. A Rust backend owns the newsroom, evidence, publication, and administration. Next.js renders a responsive newspaper with editorially ordered headlines, sections, live coverage, search, and saved stories.
 
-Due to serverless execution limits, the project is split into two halves:
+## Newspaper
 
-1.  **Project A (The Worker):** [`news-aggregator-engine`](https://github.com/ActiveAngrily/news-aggregator-engine) — A stateless Node.js service running on GitHub Actions. It handles all heavy web scraping (Playwright stealth) and mathematical clustering (Gemini embeddings + Cosine Similarity).
-2.  **Project B (The Commander):** `red-letter` (This repo) — The Next.js frontend that triggers the worker, receives the clustered data via webhooks, synthesizes the final article using Google Gemini, and saves it to the Appwrite database.
+![Red Letter front page in desktop staging](docs/screenshots/front-page.webp)
 
----
+| Section coverage | Mobile newspaper |
+| --- | --- |
+| ![A section with compact headlines and expandable coverage](docs/screenshots/section.webp) | <img src="docs/screenshots/mobile.webp" alt="Red Letter mobile front page" width="250" /> |
 
-## 🚀 Setup & Installation
+Screenshots show the local reviewed-edition preview. The public site begins displaying editions once verified coverage has been published.
 
-To run this project locally or deploy it to Vercel, you need to configure several services.
+## Architecture
 
-### Prerequisites
-- Node.js 18+
-- An Appwrite project and database
-- A Google Gemini API Key
-- A GitHub Personal Access Token (PAT)
-- The GitHub repository for the worker (`news-aggregator-engine`)
-
-### 1. Environment Variables
-
-Create a `.env.local` file in the root directory and add the following keys:
-
-```env
-# Appwrite Configuration
-NEXT_PUBLIC_APPWRITE_ENDPOINT=https://fra.cloud.appwrite.io/v1
-NEXT_PUBLIC_APPWRITE_PROJECT=your_project_id
-NEXT_PUBLIC_APPWRITE_DATABASE_ID=news_aggregator_db
-NEXT_PUBLIC_APPWRITE_ARTICLES_COLLECTION_ID=articles
-APPWRITE_API_KEY=your_appwrite_server_api_key
-
-# Gemini AI
-GEMINI_API_KEY=your_gemini_api_key
-
-# GitHub Worker Orchestration
-GITHUB_PAT=your_github_personal_access_token
-WORKER_SECRET_KEY=a_secure_random_string_to_auth_webhooks
-NEXT_PUBLIC_APP_URL=http://localhost:3000 # Use your Ngrok/Vercel URL for actual testing
+```mermaid
+flowchart TD
+    RSS["RSS sources and aggregators"] --> POLL["Scheduled feed poller"]
+    POLL --> REPORTS["Report metadata and rights"]
+    REPORTS --> EMBED["MiniLM embeddings and event clustering"]
+    EMBED --> EDITOR["Commissioning editor"]
+    EDITOR --> QUEUE["Versioned assignments and leased jobs"]
+    QUEUE --> RETRIEVE["Permitted source retrieval"]
+    RETRIEVE --> EVIDENCE["Immutable evidence and eligible media"]
+    EVIDENCE --> WRITER["Article writer"]
+    WRITER --> REVIEW["Editorial and deterministic review"]
+    REVIEW -->|Rewrite| WRITER
+    REVIEW -->|Approved| LAYOUT["Edition planning"]
+    REVIEW -->|Hold| QUEUE
+    LAYOUT --> SCHEDULER["00:00 / 12:00 UTC publication"]
+    SCHEDULER --> DB[("PostgreSQL + pgvector")]
+    EVIDENCE --> MEDIA[("Managed media volume")]
+    DB --> API["Public reader API"]
+    MEDIA --> API
+    API --> WEB["Next.js newspaper"]
+    ADMIN["SSH administration"] --> DB
+    ADMIN --> QUEUE
 ```
 
-### 2. Setting up the GitHub Actions Worker
+| Layer | Implementation |
+| --- | --- |
+| Discovery | RSS polling, deduplication, versioned metadata, MiniLM-L6-v2 vectors, and event snapshots |
+| Editorial | OpenRouter Nemotron 3 Ultra free profile or configured local/custom endpoints, commissioning, writing, and review |
+| Evidence | Source snapshots, paragraph citations, captioned image candidates, permissions, and provenance |
+| Publication | Verified edition bundles, revisions, corrections, withdrawals, live coverage, and public REST contracts |
+| Reader | Next.js, React, TypeScript, Newsreader typography, and responsive editorial layouts |
+| Storage | PostgreSQL 17 with pgvector, separate database roles, persistent media volume |
+| Operations | SSH terminal administration, one application container, Caddy HTTPS, and GitHub release-based deployments |
 
-To allow this Next.js app to trigger the background scraper, you must set up a GitHub PAT and configure the worker repository.
+Production polls 270 configured feeds at approximately hourly successful intervals. The planning target supports 100 stories per edition. The chosen free OpenRouter profile has a much smaller model-call budget and targets up to 10 new commissions per 12-hour window, with eligible previously published coverage available to complete sections.
 
-**Step 2a: Generate a GitHub PAT**
-1. Go to your GitHub account settings > Developer settings > Personal access tokens > Tokens (classic).
-2. Click **Generate new token (classic)**.
-3. Give it a note (e.g., "Red Letter Trigger").
-4. Under **Select scopes**, check the `repo` scope (Full control of private repositories).
-5. Generate the token and paste it into your `.env.local` as `GITHUB_PAT`.
+## Quick start
 
-**Step 2b: Configure the Worker Repository**
-1. Ensure the `news-aggregator-engine` repository has a GitHub Action configured to listen for the `repository_dispatch` event with types `["start-gathering"]`.
-2. The Action should read the `client_payload` and eventually send a `POST` request back to `NEXT_PUBLIC_APP_URL/api/webhooks/worker-results`.
+Use Docker with Compose and Node.js 22 for frontend development. Commands run from the repository root. For a fresh local environment, generate the database and publisher credentials once.
 
-### 3. Local Development (Ngrok Required)
+```sh
+docker build -f backend/Dockerfile -t red-letter-backend:local .
+(umask 077; set -C; docker run --rm red-letter-backend:local init-env > .env)
+docker compose -f compose.yaml -f compose.frontend.yaml up -d --build --wait
+```
 
-Because the GitHub Action needs a public URL to send the webhook response back to your local machine, you must use a tunneling service like [Ngrok](https://ngrok.com/).
+Open [the local reader](http://127.0.0.1:3000). Start a reviewed sample edition or configure the newsroom using the [development guide](docs/development.md).
 
-1. Start your local dev server:
-   ```bash
-   npm run dev
-   ```
-2. In a new terminal, start Ngrok on port 3000:
-   ```bash
-   ngrok http 3000
-   ```
-3. Update your `.env.local` with the Ngrok forwarding URL:
-   ```env
-   NEXT_PUBLIC_APP_URL=https://your-ngrok-url.app
-   ```
+## Production
 
-### 4. Triggering the Workflow
+The Azure VM runs PostgreSQL, the two API roles, the worker, scheduler, embedding runtime and Next.js within one Docker container. Caddy provides HTTPS. Each merge/push to `prod` runs checks and packages a versioned release. A systemd timer on the VM verifies and activates releases. The [operations guide](docs/operations.md) includes SSH access, release inspection and configuration.
 
-1. Navigate to `/admin` in your browser.
-2. Click **Trigger Worker**.
-3. The frontend will send a request to GitHub to start the Action.
-4. Once the Action finishes scraping, it will POST the data back to `/api/webhooks/worker-results`.
-5. The frontend will synthesize the article using Gemini and save it to Appwrite.
+The recommended model profile and private API-key commands are in [model setup](docs/model-setup.md).
 
----
+To install the OpenRouter credential from a private terminal after deployment, run the following command from the repository root.
 
-> [!NOTE]  
-> The Gemini API call currently uses `gemini-3.1-flash-lite` and respects a 15 RPM rate limit by implementing an artificial delay between cluster syntheses.
+```sh
+python3 ops/admin/setup-openrouter.py
+```
+
+## Repository
+
+```text
+backend/
+  src/              Rust services, newsroom, validation and administration
+  config/           Feed registries and local model configuration
+  contracts/        Reader and publisher OpenAPI schemas
+  migrations/       Ordered PostgreSQL schema history
+  embeddings/       CPU embedding runtime and pinned assets installer
+  checks/           Unit and integration fixtures
+frontend/           Next.js reader, components and static assets
+ops/                Deployment, Caddy, systemd and SSH console
+docs/               Architecture, setup, operations, source research and brand
+.github/workflows/  Continuous integration and production releases
+Dockerfile          Unified staging and production image
+compose*.yaml       Local, staging and production service definitions
+```
+
+## Documentation
+
+- [Architecture and data model](docs/architecture.md)
+- [Local development and verification](docs/development.md)
+- [OpenRouter and model credentials](docs/model-setup.md)
+- [Production and administration](docs/operations.md)
+- [Frontend and brand audit](docs/design.md)
+- [Source review](docs/source-review.md) and [publisher RSS research](docs/source-candidates.md)

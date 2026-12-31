@@ -1,0 +1,7 @@
+http://20.198.7.227 {
+	reverse_proxy 127.0.0.1:3000
+}
+
+redletter.page {
+	reverse_proxy 127.0.0.1:3000
+}

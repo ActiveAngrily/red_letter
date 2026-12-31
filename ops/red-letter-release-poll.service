@@ -1,0 +1,18 @@
+[Unit]
+Description=Check and deploy the latest Red Letter production release
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=redletter
+Group=redletter
+SupplementaryGroups=docker
+ExecStart=/home/redletter/.red-letter/current/deploy-release.sh
+TimeoutStartSec=15min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/redletter/.red-letter /tmp /var/run/docker.sock
