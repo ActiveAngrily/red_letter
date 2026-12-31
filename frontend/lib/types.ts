@@ -38,6 +38,7 @@ export interface Correction {
 }
 export interface Article extends ArticleCard {
   inlineMedia?: { afterParagraph: number; image: Image }[] | null;
+  paragraphCitations?: { paragraph: number; sourceIds: string[] }[];
   revision: number;
   updatedAt: string;
   bodyMarkdown: string;

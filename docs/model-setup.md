@@ -62,7 +62,7 @@ printf '%s\n' '{"action":"overview"}' |
   ssh -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page redletter-admin --json
 ```
 
-Inspect assignments, reviews and held editions in the Newsroom and Editions tabs. After verifying the first reviewed issue, enable automatic publishing if the system is still in shadow mode.
+Inspect assignments, reviews and held editions in the Newsroom and Editions tabs. Production uses automatic verified publication. If you have switched to shadow mode for testing, enable publication again with the following command.
 
 ```sh
 printf '%s\n' '{"action":"setting_set","key":"RED_LETTER_NEWSROOM_MODE","value":"publish"}' |

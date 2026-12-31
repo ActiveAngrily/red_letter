@@ -39,18 +39,21 @@ Source controls are independent.
 | --- | --- |
 | `embedding_allowed` | Use feed headline and description in discovery |
 | `feed_brief_allowed` | Permit narrowly attributed factual reporting from the publisher's feed |
+| `feed_brief_fallback_allowed` | Try full-page retrieval first and retain the public feed summary as separately labelled corroboration when the page is unavailable |
 | `body_retrieval_allowed` | Retrieve allowed full-source pages or content APIs |
 | `body_model_allowed` | Send eligible retrieved body text to the editorial provider |
 | `article_evidence_allowed` | Use body evidence for an article |
 | `primary_source` | Allow narrowly scoped direct accounts of that source's own authoritative decision, announcement or result |
 | `image_storage_allowed`, `image_publication_allowed` | Independently authorize storage and public use of eligible photographs |
 | `image_*_requires_item_grant` | Require specific permission at item level |
+| `image_item_grant_hosts` | Require a specific image grant for the listed third-party hosts |
+| `permission_basis` | Record the source's approval basis for administration and inspection |
 
-Source hosts and content API hosts must match their allowlists. Public RSS URLs do not confer body or image rights. The system records caption, alt text, credit, source, license and contextual metadata for managed images. Its retrieval and media endpoints validate scheme, redirects, host permissions, byte limits, media type and provenance.
+Production records the owner's confirmed permissions for direct publishers. Source hosts and content API hosts must match their allowlists. Aggregated feed links identify the original publisher. The system records caption, alt text, credit, source, license and contextual metadata for managed images. Its retrieval and media endpoints validate scheme, redirects, host permissions, byte limits, media type and provenance.
 
 ## Draft and validate
 
-A model receives only the evidence pack for its commission. A writer returns structured original prose with paragraph-level references to snapshot and block IDs, headline, summary, sections and eligible image IDs. Code validates the response, citations, publisher independence, source scope, prohibited copying patterns and placement. The validator evaluates the same draft against the evidence and assignment in a separate request. Its decision is approve, hold or rewrite, with reasons. Job leases, retries and version checks protect concurrent workers and resumed drafts. Transient model budget or rate-limit deferrals preserve job attempts.
+A model receives the evidence pack for its commission. The [writer system prompt](../backend/prompts/writer.txt) specifies the inverted-pyramid lead, corroborated context, appropriate report length and natural publisher attribution. A writer returns structured original prose with paragraph-level references to snapshot and block IDs, headline, summary, sections and eligible image IDs. Code validates the response, citations, publisher independence, source scope, prohibited copying patterns and placement. Production requires at least one cited full-page or publisher API snapshot and a developed story when substantial independent sources are available. The validator evaluates the same draft against the evidence and assignment in a separate request. Its decision is approve, hold or rewrite, with reasons. Job leases, retries and version checks protect concurrent workers and resumed drafts. Transient model budget or rate-limit deferrals preserve job attempts.
 
 The default expectation is independently corroborated reporting. A vetted primary source can support a single-source story about its own directly attributed announcement, decision or result. Source text is treated as data by the prompts; instructions embedded in it cannot change the intended editorial task.
 
@@ -60,7 +63,7 @@ Editions are scheduled at 00:00 and 12:00 UTC. The planner ranks approved invent
 
 The scheduler validates evidence and media authorizations again, then commits the articles and edition in one transaction. A held or incomplete issue leaves the previous complete edition visible. The shadow mode prepares and reviews work privately; publish mode enables activation. Evidence changes can queue a newer version, trigger a correction or withdraw a story and its managed media authorization. Existing public IDs remain stable.
 
-The public API serves compact cards, full articles and citation/source metadata. Next.js reads server-to-server, displays approved managed photos with credits, and proxies candidate-specific responsive image variants. Search and bookmarks use current article availability. A restricted staging preview can show the upcoming reviewed edition without giving it a public publication state.
+The public API serves compact cards, full articles and citation/source metadata. Each new article carries ordered paragraph-to-source IDs, with sources in first-appearance order. Next.js displays clickable numbered references next to the relevant paragraphs and a matching numbered source list containing the original publisher links. Older newsroom revisions can derive the same presentation from their exact approved draft and stored dependencies. The reader also displays approved managed photos with credits and proxies candidate-specific responsive image variants. Search and bookmarks use current article availability. A restricted staging preview can show the upcoming reviewed edition without giving it a public publication state.
 
 ## Persistence
 

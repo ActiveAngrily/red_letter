@@ -11,6 +11,7 @@ COPY --from=resolve /build/Cargo.lock /Cargo.lock
 FROM toolchain AS build
 COPY backend/Cargo.toml backend/Cargo.lock ./
 COPY backend/src ./src
+COPY backend/prompts ./prompts
 COPY backend/contracts ./contracts
 COPY backend/config/feeds ./config/feeds
 COPY backend/migrations ./migrations

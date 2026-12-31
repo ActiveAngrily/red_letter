@@ -62,6 +62,10 @@ const edition = z.object({
 const editionSection = z.object({ ...metadata, section, groups: z.array(group) });
 const article = card.extend({
   inlineMedia: z.array(z.object({ afterParagraph: z.number().int().positive(), image })).nullish(),
+  paragraphCitations: z.array(z.object({
+    paragraph: z.number().int().positive(),
+    sourceIds: z.array(id).min(1),
+  })).optional(),
   revision: z.number().int().positive(),
   updatedAt: date,
   bodyMarkdown: text,

@@ -576,15 +576,30 @@ async fn claim(pool: &PgPool) -> Result<Option<Job>> {
     );
     let row: Option<(String, String, String, i32, i32)> = sqlx::query_as(
         "WITH next AS (
-           SELECT key FROM newsroom_jobs WHERE
-           (state='pending' AND due_at <= now()) OR (state='running' AND lease_until < now())
-           ORDER BY priority DESC,due_at,key FOR UPDATE SKIP LOCKED LIMIT 1
+           SELECT j.key FROM newsroom_jobs j
+           JOIN newsroom_assignment_versions v ON v.assignment_id=j.assignment_id AND v.version=j.version
+           WHERE (j.state='pending' AND j.due_at <= now()) OR (j.state='running' AND j.lease_until < now())
+           ORDER BY CASE
+             WHEN NOT $2 OR j.kind='revalidate' OR v.kind='urgent' THEN 0
+             WHEN EXISTS (
+                SELECT 1 FROM unnest(v.sections) section
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM newsroom_assignment_versions ready
+                    JOIN newsroom_assignments a ON a.id=ready.assignment_id AND a.current_version=ready.version
+                    WHERE ready.edition_slot <= v.edition_slot
+                      AND ready.status IN ('ready','staged','published')
+                      AND section=ANY(ready.sections)
+                )
+             ) THEN 1 ELSE 2 END,
+             CASE WHEN $2 THEN j.attempts ELSE 0 END,
+             j.priority DESC,j.due_at,j.key FOR UPDATE OF j SKIP LOCKED LIMIT 1
          ) UPDATE newsroom_jobs j SET state='running',attempts=j.attempts+1,
            lease_token=$1,lease_until=now()+interval '3 minutes',updated_at=now()
          FROM next WHERE j.key=next.key
          RETURNING j.key,j.kind,j.assignment_id,j.version,j.attempts",
     )
     .bind(&token)
+    .bind(model::free_profile())
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(key, kind, assignment, version, attempts)| Job {
@@ -824,7 +839,24 @@ fn primary_pack<'a>(packs: &'a [Value], commission: &Value) -> Option<&'a Value>
     packs.iter().find(|p| p["reportId"] == report_id)
 }
 fn sufficient(packs: &[Value], commission: &Value) -> bool {
-    pack_independence(packs, commission) >= 2 || primary_pack(packs, commission).is_some()
+    (pack_independence(packs, commission) >= 2 || primary_pack(packs, commission).is_some())
+        && full_evidence_sufficient(packs)
+}
+fn full_evidence_sufficient(packs: &[Value]) -> bool {
+    setting("RED_LETTER_REQUIRE_FULL_ARTICLE_EVIDENCE").as_deref() != Some("true")
+        || packs.iter().any(full_page)
+}
+fn full_page(pack: &Value) -> bool {
+    matches!(pack["evidenceMode"].as_str(), Some("publisher_api" | "static_html"))
+}
+fn substantial_coverage(packs: &[Value], commission: &Value) -> bool {
+    let detailed: Vec<_> = packs.iter().filter(|pack| {
+        full_page(pack) && pack["blocks"].as_array().is_some_and(|blocks| {
+            blocks.iter().filter_map(|block| block["text"].as_str())
+                .map(|text| text.split_whitespace().count()).sum::<usize>() >= 250
+        })
+    }).cloned().collect();
+    pack_independence(&detailed, commission) >= 2
 }
 fn plain_paragraph(value: &Value) -> Result<String> {
     let s = text(value, 4000)?;
@@ -863,6 +895,8 @@ struct CheckedDraft {
     kind: String,
     paragraphs: Vec<String>,
     claims: HashMap<String, Vec<Value>>,
+    source_order: Vec<String>,
+    paragraph_citations: Vec<Value>,
     hero: Option<String>,
     inline: Vec<(usize, String)>,
 }
@@ -890,6 +924,8 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
     let mut body = Vec::new();
     let mut claims: HashMap<String, Vec<Value>> = HashMap::new();
     let mut cited = HashSet::new();
+    let mut source_order = Vec::new();
+    let mut paragraph_citations = Vec::new();
     for (index, p) in paragraphs.iter().enumerate() {
         let paragraph = plain_paragraph(&p["text"])?;
         let references = arr(&p["evidence"])?;
@@ -898,6 +934,7 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
             "Paragraph lacks bounded evidence"
         );
         let mut local = HashSet::new();
+        let mut source_ids = Vec::new();
         for reference in references {
             let snapshot = text(&reference["snapshotId"], 128)?;
             ensure!(local.insert(snapshot.clone()), "Repeated paragraph source");
@@ -919,7 +956,10 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
                 .entry(snapshot.clone())
                 .or_default()
                 .push(json!({"paragraph":index+1,"blockIds":blocks}));
-            cited.insert(snapshot);
+            source_ids.push(text(&pack["reportId"], 128)?);
+            if cited.insert(snapshot.clone()) {
+                source_order.push(snapshot);
+            }
         }
         for pack in packs {
             if let Some(blocks) = pack["blocks"].as_array() {
@@ -931,6 +971,7 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
             }
         }
         body.push(paragraph);
+        paragraph_citations.push(json!({"paragraph":index+1,"sourceIds":source_ids}));
     }
     let cited_packs: Vec<_> = packs
         .iter()
@@ -941,6 +982,18 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
         })
         .cloned()
         .collect();
+    if setting("RED_LETTER_REQUIRE_FULL_ARTICLE_EVIDENCE").as_deref() == Some("true")
+        && substantial_coverage(packs, commission)
+    {
+        ensure!(
+            body.len() >= 4 && body.iter().map(|p| p.split_whitespace().count()).sum::<usize>() >= 160,
+            "Substantial independent source material requires a developed report of at least four paragraphs and 160 words"
+        );
+    }
+    ensure!(
+        full_evidence_sufficient(&cited_packs),
+        "Article must cite full-page or publisher API evidence"
+    );
     if pack_independence(&cited_packs, commission) < 2 {
         let primary = primary_pack(&cited_packs, commission)
             .context("Cited evidence lacks independent sources")?;
@@ -996,6 +1049,8 @@ fn check_draft(draft: &Value, commission: &Value, packs: &[Value]) -> Result<Che
         kind,
         paragraphs: body,
         claims,
+        source_order,
+        paragraph_citations,
         hero,
         inline,
     })
@@ -1010,8 +1065,7 @@ async fn make_entry(
     prior: Option<&Value>,
     cutoff: DateTime<Utc>,
 ) -> Result<Value> {
-    let mut snapshots: Vec<_> = checked.claims.keys().cloned().collect();
-    snapshots.sort();
+    let snapshots = checked.source_order.clone();
     let mut sources = Vec::new();
     let mut evidence_at = DateTime::<Utc>::MIN_UTC;
     for snapshot in &snapshots {
@@ -1084,7 +1138,8 @@ async fn make_entry(
     let article = json!({"id":article_id,"revision":revision,"headline":checked.headline,
         "summary":checked.summary,"kind":checked.kind,"publishedAt":published_at,"updatedAt":now,
         "bodyMarkdown":checked.paragraphs.join("\n\n"),"sectionSlugs":checked.sections,
-        "publicationByline":"Red Letter","sources":sources,"image":hero,"inlineMedia":inline,"corrections":corrections});
+        "publicationByline":"Red Letter","sources":sources,"paragraphCitations":checked.paragraph_citations,
+        "image":hero,"inlineMedia":inline,"corrections":corrections});
     let article = Contract::new(true)?
         .normalize("Article", article)
         .map_err(|_| anyhow::anyhow!("Article contract rejected draft"))?;
@@ -1252,9 +1307,8 @@ async fn complete_entry(pool: &PgPool, job: &Job, commission: &Value, entry: &Va
     }
     Ok(())
 }
-// A missed cutoff is preserved in the old version. The next commission
-// obtains its own evidence and can never silently alter an earlier issue.
-async fn roll_forward_job(pool: &PgPool, job: &Job, reason: &str) -> Result<()> {
+// A replacement commission obtains fresh evidence without altering an earlier version.
+async fn roll_forward_job(pool: &PgPool, job: &Job, event_name: &str, reason: &str) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(EDITOR_LOCK)
@@ -1306,7 +1360,7 @@ async fn roll_forward_job(pool: &PgPool, job: &Job, reason: &str) -> Result<()> 
         &mut tx,
         Some(&job.assignment),
         Some(&job.key),
-        "cutoff_missed",
+        event_name,
         &json!({"nextVersion":next,
         "nextSlot":timestamp(cutoff),"reason":reason.chars().take(500).collect::<String>()}),
     )
@@ -1338,23 +1392,23 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
         let snapshot_ids = strings(&saved, 12)?;
         let mut packs = Vec::new();
         for snapshot in snapshot_ids {
-            packs.push(
-                retrieval::load_snapshot(pool, &snapshot)
-                    .await
-                    .context("Saved source is no longer eligible")?,
-            );
+            if !retrieval::evidence_allowed(pool, &snapshot).await? {
+                roll_forward_job(pool, job, "source_policy_refresh", "Saved evidence changed eligibility").await?;
+                return Ok(());
+            }
+            packs.push(retrieval::load_snapshot(pool, &snapshot).await?);
         }
-        ensure!(
-            !packs.is_empty() && sufficient(&packs, &commission),
-            "Saved evidence is incomplete"
-        );
+        if packs.is_empty() || !sufficient(&packs, &commission) {
+            roll_forward_job(pool, job, "evidence_refresh", "Saved evidence no longer meets reporting requirements").await?;
+            return Ok(());
+        }
         (packs, failures)
     } else {
         set_status(pool, job, "retrieving").await?;
         let (packs, failures) = match retrieve_reports(pool, job, &commission, cutoff).await {
             Ok(result) => result,
             Err(error) if cutoff <= Utc::now() => {
-                roll_forward_job(pool, job, &format!("{error:#}")).await?;
+                roll_forward_job(pool, job, "cutoff_missed", &format!("{error:#}")).await?;
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -1968,6 +2022,21 @@ async fn revalidate_job(pool: &PgPool, job: &Job) -> Result<()> {
                 return withdraw_revoked(pool, job, &article, revision).await;
             }
         } else {
+            // A policy upgrade can invalidate an older snapshot while leaving
+            // its publisher eligible for a fresh, more complete retrieval.
+            let mut still_eligible = false;
+            for snapshot in &snapshots {
+                let source: Option<(String, String)> = sqlx::query_as(
+                    "SELECT source_id,canonical_url FROM source_snapshots WHERE id=$1",
+                ).bind(snapshot).fetch_optional(pool).await?;
+                if source.is_some_and(|(source, url)| retrieval::source_eligible(&source, &url)) {
+                    still_eligible = true;
+                    break;
+                }
+            }
+            if still_eligible {
+                return roll_forward_job(pool, job, "source_policy_refresh", "Retrieve updated publisher evidence").await;
+            }
             set_status(pool, job, "held").await?;
         }
         let mut db = pool.acquire().await?;
@@ -2796,7 +2865,18 @@ mod tests {
             "paragraphs":[{"text":"First passage.","evidence":[{"snapshotId":"ss1","blockIds":["b1"]}]},
               {"text":"Second passage.","evidence":[{"snapshotId":"ss2","blockIds":["b2"]}]}],
             "heroImageId":null,"inlineImages":[]});
-        assert!(check_draft(&draft, &commission, &packs).is_ok());
+        let checked = check_draft(&draft, &commission, &packs).unwrap();
+        assert_eq!(checked.source_order, vec!["ss1", "ss2"]);
+        let mut reordered = draft.clone();
+        reordered["paragraphs"][0]["evidence"] = json!([
+            {"snapshotId":"ss2","blockIds":["b2"]},{"snapshotId":"ss1","blockIds":["b1"]}
+        ]);
+        let checked = check_draft(&reordered, &commission, &packs).unwrap();
+        assert_eq!(checked.source_order, vec!["ss2", "ss1"]);
+        assert_eq!(checked.paragraph_citations, vec![
+            json!({"paragraph":1,"sourceIds":["r2","r1"]}),
+            json!({"paragraph":2,"sourceIds":["r2"]}),
+        ]);
         let mut bad = draft.clone();
         bad["paragraphs"][1]["evidence"][0]["blockIds"] = json!(["unknown"]);
         assert!(check_draft(&bad, &commission, &packs).is_err());

@@ -51,12 +51,15 @@ export function Sources({
   return (
     <section className="sources" aria-label="Sources" id={id}>
       <h2>Sources</h2>
-      <ul>
-        {sources.map((source) => {
+      <ol className={id ? 'numbered-sources' : undefined}>
+        {sources.map((source, index) => {
           const url = safeUrl(source.url);
           return (
-            <li key={source.id}>
-              <span className="source-publisher">{source.publisher}</span>
+            <li key={source.id} id={id ? `${id}-${source.id}` : undefined}>
+              <span className="source-publisher">
+                {id && <span className="source-number">{`${index + 1}. `}</span>}
+                {source.publisher}
+              </span>
               {url ? (
                 <a className="source-title" href={url} aria-label={source.title ? undefined : 'Read original report from ' + source.publisher}>
                   {source.title || 'Read original report'}
@@ -70,7 +73,7 @@ export function Sources({
             </li>
           );
         })}
-      </ul>
+      </ol>
     </section>
   );
 }

@@ -8,6 +8,7 @@ import sharp from 'sharp';
 
 const date = '2026-12-06T12:00:00Z';
 const source = { id: 'src', publisher: 'Source', url: 'https://example.org/story' };
+const otherSource = { id: 'other', publisher: 'Second source', url: 'https://example.net/story' };
 const filename = `integration-${randomUUID()}.png`;
 const image = { url: `https://assets.example.org/media/${filename}`, alt: 'Fixture image' };
 const card = { id: 'good', headline: 'Fixture story', kind: 'news', publishedAt: date, image };
@@ -20,7 +21,7 @@ const article = {
   bodyMarkdown: 'Full **story**.',
   sectionSlugs: ['world'],
   publicationByline: 'Desk',
-  sources: [source],
+  sources: [otherSource, source],
   corrections: [],
   relatedLiveId: 'event',
 };
@@ -52,6 +53,10 @@ const original = await sharp({ create: { width: 512, height: 288, channels: 3, b
   .jpeg().toBuffer();
 let withdrawn = false;
 article.bodyMarkdown += '\n\nSecond paragraph.';
+article.paragraphCitations = [
+  { paragraph: 1, sourceIds: ['other', 'src'] },
+  { paragraph: 2, sourceIds: ['src'] },
+];
 article.inlineMedia = [
   {
     afterParagraph: 1,
@@ -276,6 +281,13 @@ try {
     assert.ok(body.indexOf('Full') < body.indexOf('Scene at the port'));
     assert.ok(body.indexOf('Scene at the port') < body.indexOf('Second paragraph'));
     assert.ok(body.includes('Desk credit') && body.includes(managed));
+  });
+  await test('paragraph citations link to numbered sources in first-use order', async () => {
+    const { body } = await response('/article/good', 200);
+    assert.match(body, /href="#article-sources-other"[^>]*>\[1\]/);
+    assert.match(body, /href="#article-sources-src"[^>]*>\[2\]/);
+    assert.ok(body.indexOf('id="article-sources-other"') < body.indexOf('id="article-sources-src"'));
+    assert.equal((body.match(/href="#article-sources-src"/g) || []).length, 2);
   });
   await test('only bound media requests are proxied and revocations take effect immediately', async () => {
     const r = await fetch(base + managed);

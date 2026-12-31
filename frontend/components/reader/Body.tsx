@@ -7,12 +7,29 @@ import { safeUrl } from './shared';
 export default function Body({ article }: { article: Article }) {
   const components: Components = {
     p: ({ node, children }) => {
+      const index = node?.properties['data-position'];
       const placement = article.inlineMedia?.find(
-        (item) => item.afterParagraph === node?.properties['data-position'],
+        (item) => item.afterParagraph === index,
       );
+      const citations = article.paragraphCitations?.find((item) => item.paragraph === index);
       return (
         <>
-          <p>{children}</p>
+          <p>
+            {children}
+            {citations && (
+              <sup className="inline-citations">
+                {citations.sourceIds.map((id) => {
+                  const position = article.sources.findIndex((source) => source.id === id);
+                  if (position < 0) return null;
+                  return (
+                    <a key={id} href={`#article-sources-${id}`} aria-label={`Source ${position + 1}, ${article.sources[position].publisher}`}>
+                      {`[${position + 1}]`}
+                    </a>
+                  );
+                })}
+              </sup>
+            )}
+          </p>
           {placement && <ImageFigure image={placement.image} />}
         </>
       );

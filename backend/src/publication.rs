@@ -242,6 +242,46 @@ fn paragraph_count(markdown: &str) -> u64 {
     count
 }
 
+pub(crate) fn attach_legacy_citations(article: &mut Value, refs: &[(i64, i64, String)]) {
+    if article.get("paragraphCitations").is_some() || refs.is_empty() {
+        return;
+    }
+    let Some(sources) = article["sources"].as_array() else { return };
+    let mut ordered = Vec::new();
+    let mut citations: Vec<Value> = Vec::new();
+    for (paragraph, position, source_id) in refs {
+        if *paragraph <= 0 || *position <= 0 {
+            return;
+        }
+        let Some(source) = sources.iter().find(|s| s["id"].as_str() == Some(source_id)) else {
+            return;
+        };
+        if !ordered.iter().any(|s: &Value| s["id"] == source["id"]) {
+            ordered.push(source.clone());
+        }
+        if *paragraph as usize == citations.len() + 1 && *position == 1 {
+            citations.push(json!({"paragraph":paragraph,"sourceIds":[source_id]}));
+        } else if *paragraph as usize == citations.len() {
+            let ids = citations.last_mut().unwrap()["sourceIds"].as_array_mut().unwrap();
+            if *position as usize != ids.len() + 1 {
+                return;
+            }
+            ids.push(json!(source_id));
+        } else {
+            return;
+        }
+    }
+    if ordered.len() != sources.len() {
+        return;
+    }
+    let mut projected = article.clone();
+    projected["sources"] = json!(ordered);
+    projected["paragraphCitations"] = json!(citations);
+    if validate(Command::Article, &projected).is_ok() {
+        *article = projected;
+    }
+}
+
 fn validate(command: Command, data: &Value) -> ApiResult<()> {
     match command {
         Command::Article => {
@@ -253,6 +293,41 @@ fn validate(command: Command, data: &Value) -> ApiResult<()> {
             }
             for correction in corrections {
                 if !(start..=end).contains(&utc(&correction["publishedAt"])?) {
+                    return Err(Problem::invalid());
+                }
+            }
+            if let Some(citations) = data["paragraphCitations"].as_array() {
+                let paragraphs =
+                    paragraph_count(data["bodyMarkdown"].as_str().ok_or_else(Problem::invalid)?);
+                let sources = list(&data["sources"])?;
+                let source_ids: Vec<_> = sources
+                    .iter()
+                    .filter_map(|source| source["id"].as_str())
+                    .collect();
+                let mut seen = HashSet::new();
+                let mut order = Vec::new();
+                if !unique_ids(sources) || citations.len() as u64 != paragraphs {
+                    return Err(Problem::invalid());
+                }
+                for (index, citation) in citations.iter().enumerate() {
+                    if citation["paragraph"].as_u64() != Some(index as u64 + 1) {
+                        return Err(Problem::invalid());
+                    }
+                    let references = list(&citation["sourceIds"])?;
+                    if references.is_empty() || !unique_strings(&citation["sourceIds"]) {
+                        return Err(Problem::invalid());
+                    }
+                    for reference in references {
+                        let id = reference.as_str().ok_or_else(Problem::invalid)?;
+                        if !source_ids.contains(&id) {
+                            return Err(Problem::invalid());
+                        }
+                        if seen.insert(id) {
+                            order.push(id);
+                        }
+                    }
+                }
+                if order != source_ids {
                     return Err(Problem::invalid());
                 }
             }
@@ -1223,7 +1298,19 @@ pub(crate) async fn read_staged_preview(
         }
         match prepare_entry(&mut db, &entry, now, AssignmentUse::Edition).await {
             Ok(_) => {
-                let mut article = entry.article;
+                let mut article = entry.article.clone();
+                if matches!(selection, PreviewSelection::Article(_))
+                    && article.get("paragraphCitations").is_none()
+                {
+                    let refs = sqlx::query_as(
+                        "SELECT c.paragraph,c.position,c.source_id
+                         FROM reviewed_draft_citations c JOIN newsroom_drafts d ON d.id=c.draft_id
+                         WHERE d.assignment_id=$1 AND d.version=$2 AND d.entry=$3
+                         ORDER BY c.paragraph,c.position",
+                    ).bind(&entry.assignment).bind(entry.assignment_version).bind(entry.json())
+                    .fetch_all(&mut *db).await?;
+                    attach_legacy_citations(&mut article, &refs);
+                }
                 article["isPreview"] = json!(true);
                 approved.push(PreviewEntry { article, snapshots: entry.evidence.snapshots });
             }
@@ -1677,6 +1764,31 @@ mod tests {
             "sectionSlugs":["world"], "publicationByline":"Red Letter",
             "sources":[{"id":"source-1","publisher":"Example","url":"https://example.org/story"}]
         })
+    }
+
+    #[test]
+    fn article_citations_follow_paragraph_and_source_order() {
+        let contract = Contract::new(true).unwrap();
+        let mut article = article_fixture();
+        article["sources"].as_array_mut().unwrap().push(json!({
+            "id":"source-2","publisher":"Other","url":"https://example.net/story"
+        }));
+        let mut article = contract.normalize("Article", article).unwrap();
+        let original = article.clone();
+        attach_legacy_citations(&mut article, &[
+            (1,1,"source-2".into()), (1,2,"source-1".into()), (2,1,"source-1".into()),
+        ]);
+        assert_eq!(article["sources"][0]["id"], "source-2");
+        assert_eq!(article["paragraphCitations"], json!([
+            {"paragraph":1,"sourceIds":["source-2","source-1"]},
+            {"paragraph":2,"sourceIds":["source-1"]}
+        ]));
+        assert!(validate(Command::Article, &article).is_ok());
+        article["paragraphCitations"][0]["sourceIds"] = json!(["source-1","source-2"]);
+        assert!(validate(Command::Article, &article).is_err());
+        let mut incomplete = original.clone();
+        attach_legacy_citations(&mut incomplete, &[(1,1,"source-2".into())]);
+        assert_eq!(incomplete, original);
     }
 
     #[test]

@@ -302,6 +302,7 @@ fn definitions() -> Vec<Value> {
     }
     items.push(json!({"key":"RED_LETTER_CLUSTER_SIMILARITY","group":"Discovery","type":"number","default":0.84,"min":0.70,"max":0.99,"description":"Minimum semantic similarity for clustering"}));
     items.push(json!({"key":"RED_LETTER_FEED_FIXED_INTERVAL","group":"Discovery","type":"boolean","default":false,"description":"Use the configured interval for successful RSS requests"}));
+    items.push(json!({"key":"RED_LETTER_REQUIRE_FULL_ARTICLE_EVIDENCE","group":"Writer","type":"boolean","default":false,"description":"Require at least one full-page or publisher API source in every newsroom article"}));
     items.push(json!({"key":"RED_LETTER_POLL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause automatic RSS polling"}));
     items.push(json!({"key":"RED_LETTER_MODEL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause editorial and remote embedding model calls"}));
     items.push(json!({"key":"RED_LETTER_EDITOR_REVIEW_REVISION","group":"Editor","type":"text","default":"initial","description":"Change to trigger reconsideration under a new editorial revision"}));
@@ -316,7 +317,9 @@ fn definitions() -> Vec<Value> {
             items.push(json!({"key":format!("RED_LETTER_{role}_{suffix}"),"group":"Models","type":kind,"default":null,"description":format!("{role}: {desc}")}));
         }
         if matches!(*role, "EDITOR" | "WRITER" | "VALIDATOR" | "EDITION") {
-            items.push(json!({"key":format!("RED_LETTER_{role}_INSTRUCTIONS"),"group":"Prompts","type":"text","default":"","description":format!("Additional {role} instructions; built-in validation still applies")}));
+            let mut item = json!({"key":format!("RED_LETTER_{role}_INSTRUCTIONS"),"group":"Prompts","type":"text","default":"","description":format!("Additional {role} instructions; built-in validation still applies")});
+            item["systemPrompt"] = json!(model::role_prompt(&role.to_lowercase()));
+            items.push(item);
         }
     }
     items.push(json!({"key":"RED_LETTER_EMBEDDING_VERSION","group":"Models","type":"text","default":null,"description":"Change when embedding dimensions or model version change"}));
@@ -728,7 +731,20 @@ async fn overview(pool: &PgPool) -> Result<Value> {
     let feeds = list_feeds(pool).await?;
     let entries = feeds.as_array().unwrap();
     status["counts"] = counts;
-    status["feeds"] = json!({"registered":entries.len(),"active":entries.iter().filter(|e|e["enabled"]==true).count(),"healthy":entries.iter().filter(|e|e["enabled"]==true&&e["health"]["state"]=="ok").count(),"errors":entries.iter().filter(|e|e["enabled"]==true&&e["health"]["state"]=="error").count()});
+    let active: Vec<_> = entries.iter().filter(|e| e["enabled"] == true).collect();
+    let full = active.iter().filter(|e| {
+        e["body_retrieval_allowed"] == true && e["body_model_allowed"] == true
+            && e["article_evidence_allowed"] == true
+    }).count();
+    let brief = active.iter().filter(|e| e["feed_brief_allowed"] == true).count();
+    status["feeds"] = json!({
+        "registered":entries.len(), "active":active.len(),
+        "healthy":active.iter().filter(|e|e["health"]["state"]=="ok").count(),
+        "errors":active.iter().filter(|e|e["health"]["state"]=="error").count(),
+        "ownerApproved":active.iter().filter(|e| e["permission_basis"]=="owner_confirmed").count(),
+        "fullEvidence":full,"briefOnly":brief,"discoveryOnly":active.len()-full-brief,
+        "imagePublication":active.iter().filter(|e|e["image_publication_allowed"]==true).count()
+    });
     let config = settings(pool).await?;
     status["mode"] = config
         .as_array()

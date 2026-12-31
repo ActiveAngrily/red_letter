@@ -56,6 +56,7 @@ struct Policy {
     article_hosts: Vec<String>,
     image_hosts: Vec<String>,
     brief: bool,
+    brief_fallback: bool,
     body_retrieval: bool,
     body_model: bool,
     article_evidence: bool,
@@ -63,6 +64,7 @@ struct Policy {
     image_publication: bool,
     image_storage_requires_item_grant: bool,
     image_requires_item_grant: bool,
+    image_item_grant_hosts: Vec<String>,
     version: String,
     rate_seconds: u64,
     max_age_seconds: i64,
@@ -175,7 +177,25 @@ fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
     if let Some(value) = entry.get("image_storage_requires_item_grant") {
         policy_fields["image_storage_requires_item_grant"] = value.clone();
     }
+    let image_item_grant_hosts = hosts("image_item_grant_hosts")?;
+    let image_hosts = hosts("image_hosts")?;
+    ensure!(
+        image_item_grant_hosts.iter().all(|host| image_hosts.contains(host)),
+        "Per-item image hosts must also be listed in image_hosts"
+    );
+    if !image_item_grant_hosts.is_empty() {
+        policy_fields["image_item_grant_hosts"] = json!(image_item_grant_hosts);
+    }
     let brief = flag("feed_brief_allowed")?;
+    let brief_fallback = flag("feed_brief_fallback_allowed")?;
+    if brief_fallback {
+        ensure!(
+            !brief && !flag("primary_source")? && flag("body_retrieval_allowed")?
+                && flag("body_model_allowed")? && flag("article_evidence_allowed")?,
+            "Feed fallback requires a cleared non-primary publisher with full retrieval enabled"
+        );
+        policy_fields["feed_brief_fallback_allowed"] = json!(true);
+    }
     if brief {
         ensure!(!flag("body_retrieval_allowed")? && !flag("primary_source")?,
             "Feed briefs must be corroborated and isolated from page retrieval");
@@ -210,9 +230,10 @@ fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
     }
     Ok(Policy {
         brief,
+        brief_fallback,
         id: source_id.to_owned(),
         article_hosts: hosts("article_hosts")?,
-        image_hosts: hosts("image_hosts")?,
+        image_hosts,
         body_retrieval: flag("body_retrieval_allowed")?,
         body_model: flag("body_model_allowed")?,
         article_evidence: flag("article_evidence_allowed")?,
@@ -220,6 +241,7 @@ fn policy_from(registry: &Value, source_id: &str) -> Result<Policy> {
         image_publication: flag("image_publication_allowed")?,
         image_storage_requires_item_grant: flag("image_storage_requires_item_grant")?,
         image_requires_item_grant: flag("image_publication_requires_item_grant")?,
+        image_item_grant_hosts,
         version: hash(policy_fields.to_string()),
         rate_seconds: rate,
         max_age_seconds: age,
@@ -1745,11 +1767,13 @@ fn item_rights(
     }
     let host_ok = validate_url(&picture.url, &policy.image_hosts).is_ok();
     storage &= host_ok;
-    if policy.image_storage_requires_item_grant {
+    let requires_item_grant = picture.url.host_str()
+        .is_some_and(|host| policy.image_item_grant_hosts.iter().any(|h| h == host));
+    if policy.image_storage_requires_item_grant || requires_item_grant {
         storage &= override_item.is_some_and(|v| v["storage_allowed"] == true);
     }
     publication &= storage;
-    if policy.image_requires_item_grant {
+    if policy.image_requires_item_grant || requires_item_grant {
         publication &= override_item.is_some_and(|v| v["publication_allowed"] == true);
     }
     let credit = override_item
@@ -2194,28 +2218,46 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
             return snapshot_pack(pool, &id, &policy).await;
         }
     }
-    // Freeze the complete RSS item as its own evidence type. Never request an
-    // article body, follow a redirect or treat a publisher teaser as a full page.
-    let (extracted, fetched_url, method, http) = if policy.brief {
-        let summary = report.summary.as_deref().unwrap_or("").trim();
-        ensure!(sufficient_dispatch(&report.title, Some(summary)),
-                "Insufficient publisher dispatch");
-        let extracted = Extracted {
-            title: report.title.clone(), author: None, language: None, canonical: None,
-            published: report.published, modified: None, pictures: reference_pictures(&registry, &policy, &original),
-            blocks: vec![
-                Block {kind: "feed_headline".into(), text: report.title.clone()},
-                Block {kind: "feed_summary".into(), text: summary.to_owned()},
-            ],
-        };
-        (extracted, original.clone(), "publisher_feed".to_owned(), json!({"scope":"publisher_feed"}))
+    let page = if policy.brief {
+        None
     } else {
-        tokio::time::timeout(
-        Duration::from_secs(120),
-        fetch_extract(pool, &policy, &original, &report.title),
-    )
-    .await
-    .map_err(|_| failure("timeout"))??
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                fetch_extract(pool, &policy, &original, &report.title),
+            )
+            .await
+            .map_err(|_| failure("timeout"))
+            .and_then(|result| result),
+        )
+    };
+    // A public feed can corroborate a report when the article is unavailable.
+    // Its evidence remains a separate, accurately labelled snapshot.
+    let (mut extracted, fetched_url, method, http) = match page {
+        Some(Ok(page)) => page,
+        Some(Err(error)) if !policy.brief_fallback
+            || !sufficient_dispatch(&report.title, report.summary.as_deref())
+            || error.downcast_ref::<RetrievalError>().is_none_or(|e| matches!(
+                e.0, "article_mismatch" | "unsafe_url" | "unsafe_address" |
+                    "unapproved_host" | "invalid_redirect" | "policy_denied"
+            )) => return Err(error),
+        fallback => {
+            let unavailable = fallback.and_then(|result| result.err())
+                .and_then(|error| error.downcast_ref::<RetrievalError>().map(|e| e.0));
+            let summary = report.summary.as_deref().unwrap_or("").trim();
+            ensure!(sufficient_dispatch(&report.title, Some(summary)),
+                "Insufficient publisher dispatch");
+            let extracted = Extracted {
+                title: report.title.clone(), author: None, language: None, canonical: None,
+                published: report.published, modified: None, pictures: reference_pictures(&registry, &policy, &original),
+                blocks: vec![
+                    Block {kind: "feed_headline".into(), text: report.title.clone()},
+                    Block {kind: "feed_summary".into(), text: summary.to_owned()},
+                ],
+            };
+            (extracted, original.clone(), "publisher_feed".to_owned(),
+                json!({"scope":"publisher_feed","pageUnavailable":unavailable}))
+        }
     };
     let canonical = extracted.canonical.clone().unwrap_or_else(|| {
         if method == "publisher_api" {
@@ -2225,6 +2267,13 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
         }
     });
     validate_url(&canonical, &policy.article_hosts)?;
+    if method != "publisher_feed" {
+        for picture in reference_pictures(&registry, &policy, &canonical) {
+            if extracted.pictures.len() < MAX_IMAGES && !extracted.pictures.iter().any(|p| p.url == picture.url) {
+                extracted.pictures.push(picture);
+            }
+        }
+    }
     let blocks: Vec<Value> = extracted
         .blocks
         .iter()

@@ -1031,7 +1031,7 @@ main > .meta { margin: 8px 0 20px; }
   font-size: 1.45rem;
 }
 
-.sources ul {
+.sources ol {
   padding: 0;
   list-style: none;
 }
@@ -1041,6 +1041,34 @@ main > .meta { margin: 8px 0 20px; }
   padding-block: 12px;
   min-width: 0;
   overflow-wrap: anywhere;
+  scroll-margin-top: calc(var(--nav-height) + 16px);
+}
+
+.sources li:target {
+  border-top-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.inline-citations {
+  margin-inline-start: 0.22em;
+  white-space: nowrap;
+  font: 600 0.68em/1 var(--sans);
+  vertical-align: super;
+}
+
+.inline-citations a {
+  margin-inline-start: 0.14em;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.inline-citations a:hover,
+.inline-citations a:focus-visible {
+  text-decoration: underline;
+}
+
+.source-number {
+  color: var(--accent);
 }
 
 .source-publisher {

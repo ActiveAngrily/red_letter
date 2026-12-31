@@ -55,6 +55,7 @@ FEED_FLAGS = [
     "public_reuse",
     "primary_source",
     "feed_brief_allowed",
+    "feed_brief_fallback_allowed",
     "body_retrieval_allowed",
     "body_model_allowed",
     "article_evidence_allowed",
@@ -138,15 +139,15 @@ def row_summary(row):
 
 def field_summary(entry):
     health = entry.get("health") or {}
+    evidence = (
+        "full+rss" if entry.get("feed_brief_fallback_allowed") else "full"
+    ) if all(entry.get(key) for key in (
+        "body_retrieval_allowed", "body_model_allowed", "article_evidence_allowed"
+    )) else "brief" if entry.get("feed_brief_allowed") else "discovery"
     rights = [
-        "embed" if entry.get("embedding_allowed", True) else "",
-        "brief" if entry.get("feed_brief_allowed") else "",
-        (
-            "body"
-            if entry.get("body_retrieval_allowed") and entry.get("body_model_allowed")
-            else ""
-        ),
-        "image" if entry.get("image_publication_allowed") else "",
+        evidence,
+        "approved" if entry.get("permission_basis") == "owner_confirmed" else "",
+        "img" if entry.get("image_publication_allowed") else "",
     ]
     return "{:<26} {:<9} {:<5} {}".format(
         entry.get("id", ""),
@@ -432,7 +433,7 @@ class Console:
             self.color(4),
         )
         help_text = {
-            "Feeds": "n add  e edit  f enable/disable  t test  p poll  a poll all  x reset",
+            "Feeds": "n add  e edit  b approve publisher  f toggle  t test  p poll  a poll all  x reset",
             "Settings": "e edit   n custom   x reset to default",
             "Models": "o OpenRouter setup   v verify key   e edit value   x reset",
             "Access": "n issue token   x revoke",
@@ -609,6 +610,54 @@ class Console:
             self.status = "Feed added"
             self.load()
 
+    def approve_feed(self):
+        row = self.chosen()
+        if row.get("independence_group") == "aggregator":
+            raise RuntimeError("Add the original publisher as its own feed to approve article evidence.")
+        entry = {
+            k: v for k, v in row.items() if k not in ("health", "override", "enabled")
+        }
+        raw = self.input(
+            "Cleared article hosts (exact HTTPS hostnames as a JSON array)",
+            json.dumps(entry.get("article_hosts", [])),
+        )
+        if raw is None:
+            return
+        hosts = json.loads(raw)
+        if not isinstance(hosts, list) or not hosts:
+            raise RuntimeError("At least one exact article host is required.")
+        raw = self.input(
+            "Cleared image hosts (JSON array, include existing per-item hosts)",
+            json.dumps(entry.get("image_hosts") or hosts),
+        )
+        if raw is None:
+            return
+        images = json.loads(raw)
+        if not isinstance(images, list):
+            raise RuntimeError("Image hosts must be a JSON array.")
+        fallback = bool(entry.get("feed_brief_allowed") or entry.get("feed_brief_fallback_allowed"))
+        entry.update({
+            "article_hosts": hosts,
+            "image_hosts": images,
+            "embedding_allowed": True,
+            "synthesis_allowed": True,
+            "public_reuse": True,
+            "body_retrieval_allowed": True,
+            "body_model_allowed": True,
+            "article_evidence_allowed": True,
+            "feed_brief_allowed": False,
+            "feed_brief_fallback_allowed": fallback and not entry.get("primary_source", False),
+            "image_storage_allowed": bool(images),
+            "image_publication_allowed": bool(images),
+            "permission_basis": "owner_confirmed",
+            "permission_note": "Publisher permissions confirmed in the newsroom console.",
+        })
+        if self.confirm("Record the confirmed publisher permissions for " + row["id"]):
+            self.request("feed_save", id=row["id"], entry=entry, enabled=row["enabled"])
+            self.status = "Approved full-page evidence and configured image hosts."
+            self.details = None
+            self.load()
+
     def choose_table(self):
         tables = TABLE_GROUPS.get(TABS[self.tab]) or self.request("tables")
         self.result({str(i + 1): t for i, t in enumerate(tables)})
@@ -704,6 +753,8 @@ class Console:
             self.edit_setting()
         elif key == "e" and name == "Feeds":
             self.edit_feed()
+        elif key == "b" and name == "Feeds":
+            self.approve_feed()
         elif key == "n" and name == "Feeds":
             self.add_feed()
         elif key == "n" and name == "Settings":
