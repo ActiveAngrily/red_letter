@@ -51,9 +51,12 @@ fn text(value: &Value, max: usize) -> Result<String> {
     Ok(s.to_owned())
 }
 fn strings(value: &Value, max: usize) -> Result<Vec<String>> {
+    unique_texts(value, max, 200)
+}
+fn unique_texts(value: &Value, max: usize, max_chars: usize) -> Result<Vec<String>> {
     let a = arr(value)?;
     ensure!(a.len() <= max, "Too many values");
-    let out: Vec<_> = a.iter().map(|v| text(v, 200)).collect::<Result<_>>()?;
+    let out: Vec<_> = a.iter().map(|v| text(v, max_chars)).collect::<Result<_>>()?;
     ensure!(
         out.iter().collect::<HashSet<_>>().len() == out.len(),
         "Repeated values"
@@ -1190,7 +1193,7 @@ async fn save_review(pool: &PgPool, job: &Job, draft: &str, review: &Value) -> R
         matches!(decision.as_str(), "approve" | "hold" | "rewrite"),
         "Invalid review decision"
     );
-    let reasons = strings(&review["reasons"], 30)?;
+    let reasons = unique_texts(&review["reasons"], 30, 2000)?;
     ensure!(
         decision == "approve" || !reasons.is_empty(),
         "Review needs reasons"
@@ -2698,6 +2701,16 @@ pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn editorial_reasons_have_a_separate_limit_from_evidence_ids() {
+        let review = json!(["Source attribution was checked. ".repeat(20)]);
+        assert!(unique_texts(&review, 30, 2000).is_ok());
+        assert!(strings(&review, 30).is_err());
+        assert!(unique_texts(&json!(["x".repeat(2001)]), 30, 2000).is_err());
+        assert!(unique_texts(&json!([" "]), 30, 2000).is_err());
+        assert!(unique_texts(&json!(["same", "same"]), 30, 2000).is_err());
+    }
+
     fn report(id: &str, source: &str, group: &str, syndication: Option<&str>) -> Value {
         json!({"id":id,"sourceId":source,"independenceGroup":group,"syndicationGroup":syndication})
     }
