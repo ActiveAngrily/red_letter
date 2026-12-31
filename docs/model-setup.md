@@ -35,6 +35,14 @@ The [provider notice](https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:fr
 
 3. Press `4` for Models, then `o` for OpenRouter setup. Paste the key into the masked prompt and confirm. Press `v` to verify the credential using the provider's key metadata endpoint.
 
+For one command that checks your SSH access, prompts privately, saves the key and verifies its metadata, run this from the repository root.
+
+```sh
+python3 ops/admin/setup-openrouter.py
+```
+
+The helper compares the server’s Ed25519 fingerprint with the production host key recorded during installation. Use `-i path/to/private-key` to supply another authorized identity. Use `--verify` to check the saved credential later.
+
 The following equivalent commands work without the terminal interface. The key is read without echo and sent in a JSON request through SSH standard input.
 
 ```sh

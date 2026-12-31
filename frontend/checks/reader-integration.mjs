@@ -192,6 +192,23 @@ try {
       frontpageGroups = groups;
     }
   });
+  await test('repeated placements, headlines and midnight metadata are suppressed', async () => {
+    const original = { ...card, headline: 'Election results announced', publishedAt: date.slice(0, 10) + 'T00:00:00Z' };
+    const alias = { ...original, id: 'repeat', headline: 'Election results announced!' };
+    const duplicate = { id: 'covered', headline: 'Election results announced', summary: 'Briefing repeat',
+      target: { kind: 'article', id: original.id } };
+    frontpageGroups = [{ id: 'lead', articles: [original] }, { id: 'also', articles: [original, alias] }];
+    briefing.items.push(duplicate);
+    try {
+      const { body } = await response('/', 200);
+      assert.equal([...body.matchAll(/data-story-id="/g)].length, 1);
+      assert.doesNotMatch(body, /00:00 UTC|<p>Briefing repeat<\/p>/);
+      assert.match(body, /Briefing live link/);
+    } finally {
+      frontpageGroups = groups;
+      briefing.items.pop();
+    }
+  });
   await test('article source, body, and live link', async () => {
     const { body } = await response('/article/good', 200, /Full/);
     assert.match(body, /https:\/\/example.org\/story/);

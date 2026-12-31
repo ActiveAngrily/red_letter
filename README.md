@@ -78,6 +78,12 @@ The Azure VM runs PostgreSQL, the two API roles, the worker, scheduler, embeddin
 
 The recommended model profile and private API-key commands are in [model setup](docs/model-setup.md).
 
+To install the OpenRouter credential from a private terminal after deployment, run the following command from the repository root.
+
+```sh
+python3 ops/admin/setup-openrouter.py
+```
+
 ## Repository
 
 ```text
