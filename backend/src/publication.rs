@@ -433,33 +433,34 @@ fn validate_desk_coverage(data: &Value, now: DateTime<Utc>) -> ApiResult<()> {
 // A new identifier alone is insufficient when an approved draft covers a
 // recently published story. Existing identifiers never count as new, even
 // when the proposed draft is a revision or the public article was withdrawn.
-fn distinct_new_coverage(candidates: &[&Value], published: &[(String, Value, bool)]) -> bool {
+fn fresh_ids(candidates: &[&Value], published: &[(String, Value, bool)]) -> HashSet<String> {
     let existing_ids: HashSet<_> = published.iter().map(|(id, _, _)| id.as_str()).collect();
     let recent: Vec<_> = published
         .iter()
         .filter(|(_, _, recent)| *recent)
         .map(|(_, article, _)| Coverage::new(article))
         .collect();
-    candidates.iter().any(|article| {
-        if !article["id"]
-            .as_str()
-            .is_some_and(|id| !existing_ids.contains(id))
-        {
-            return false;
-        }
-        let signature = Coverage::new(article);
-        !recent.iter().any(|other| signature.same_as(other))
-    })
+    candidates
+        .iter()
+        .filter_map(|article| {
+            let id = article["id"].as_str()?;
+            if existing_ids.contains(id) {
+                return None;
+            }
+            let signature = Coverage::new(article);
+            (!recent.iter().any(|other| signature.same_as(other))).then(|| id.to_owned())
+        })
+        .collect()
 }
 
-pub(crate) async fn has_new_coverage(
+pub(crate) async fn fresh_article_ids(
     db: &mut PgConnection,
     candidates: &[&Value],
     now: DateTime<Utc>,
-) -> ApiResult<bool> {
+) -> ApiResult<HashSet<String>> {
     let ids: Vec<_> = candidates.iter().filter_map(|a| a["id"].as_str()).collect();
     if ids.is_empty() {
-        return Ok(false);
+        return Ok(HashSet::new());
     }
     let published: Vec<(String, Value, bool)> = sqlx::query_as(
         "SELECT id, content, withdrawal IS NULL AND
@@ -471,7 +472,20 @@ pub(crate) async fn has_new_coverage(
     .bind(now)
     .fetch_all(db)
     .await?;
-    Ok(distinct_new_coverage(candidates, &published))
+    Ok(fresh_ids(candidates, &published))
+}
+
+pub(crate) async fn has_new_coverage(
+    db: &mut PgConnection,
+    candidates: &[&Value],
+    now: DateTime<Utc>,
+) -> ApiResult<bool> {
+    Ok(!fresh_article_ids(db, candidates, now).await?.is_empty())
+}
+
+#[cfg(test)]
+fn distinct_new_coverage(candidates: &[&Value], published: &[(String, Value, bool)]) -> bool {
+    !fresh_ids(candidates, published).is_empty()
 }
 
 async fn exists(db: &mut PgConnection, query: &str, id: &str) -> ApiResult<bool> {
@@ -1380,9 +1394,10 @@ async fn preview_bundle(
     // Recheck under the publisher lock, including on activation. An article
     // may have been published since the newsroom prepared the plan.
     let candidates: Vec<_> = prepared.iter().map(|entry| &entry.article).collect();
-    if !has_new_coverage(db, &candidates, now).await? {
+    let fresh = fresh_article_ids(db, &candidates, now).await?;
+    if fresh.is_empty() || !referenced.is_subset(&fresh) {
         return Err(Problem::conflict(
-            "An edition needs a newly approved distinct private article.",
+            "Every newsroom edition reference must be fresh, approved coverage.",
         ));
     }
     validate_references(db, edition, &overlay, cutoff).await?;
@@ -2339,6 +2354,10 @@ mod tests {
         let duplicate = json!({"id":"copy","headline":"Court approves national election challenge","kind":"news"});
         let new = json!({"id":"new","headline":"Researchers map ocean temperatures near Antarctica","kind":"news"});
         let published = vec![("old".into(), old.clone(), true)];
+        assert_eq!(
+            fresh_ids(&[&old, &duplicate, &new], &published),
+            HashSet::from(["new".to_owned()])
+        );
         assert!(!distinct_new_coverage(&[], &published));
         assert!(!distinct_new_coverage(&[&old, &duplicate], &published));
         assert!(distinct_new_coverage(&[&duplicate, &new], &published));

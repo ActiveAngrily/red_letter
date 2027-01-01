@@ -90,11 +90,20 @@ The active profile is `gemini-free`. Gemini 3.8 Flash handles commissioning,
 with Gemini 3.5 Flash-Lite for writing and review and bounded Gemini fallbacks.
 See [model setup](model-setup.md) for quota safeguards and credential rotation.
 
-Production registers 336 endpoints, including 58 discovery-only endpoints.
+Production registers 353 endpoints, including 63 discovery-only endpoints.
 Successful polling is spaced at 15-minute intervals, with failure backoff and
 Retry-After respected. Check `edition explain` and `analytics status` for
 missing desks, waiting evidence, reviews and quota deferrals. The target of 100
-stories depends on eligible sources and successful review.
+fresh stories counts distinct, approved coverage. The planner excludes published
+IDs and recent overlapping stories before building the layout. A shortage
+can trigger up to five replacement commissions for measured review losses,
+within the configured model budget. Check `approvedNew` and `shortfall`
+in `edition explain` to track progress.
+
+A manual launch within six hours of the next slot uses that reporting
+window. If the following slot is short of the target, the scheduler keeps
+the early edition live and the editor commissions for the next full shift.
+The `early_edition_already_published` reason records the hold in Pager.
 
 The registry includes additional desk-specific feeds from approved publishers
 and discovery feeds from PBS NewsHour, Euronews, India Today, News18 and Firstpost.

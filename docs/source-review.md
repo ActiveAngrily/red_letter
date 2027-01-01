@@ -1,6 +1,6 @@
 # Source review
 
-This is the historical source-by-source review for the bundled 113-endpoint default discovery registry. The production registry contains 336 independently configured endpoints. The owner's confirmation of publisher permissions is recorded for 278 direct publisher endpoints. Consult the live console or the [production registry](../backend/config/feeds/production.json) for the current polling, retrieval and image permissions.
+This is the historical source-by-source review for the bundled 113-endpoint default discovery registry. The production registry contains 353 independently configured endpoints. The owner's confirmation of publisher permissions is recorded for 290 direct publisher endpoints. Consult the live console or the [production registry](../backend/config/feeds/production.json) for the current polling, retrieval and image permissions.
 
 The historical synthesis and public reuse columns below record the earlier review of feed terms. Current full-body retrieval, feed-brief writing and image publication are controlled by the more specific flags described in [architecture](architecture.md). A listed feed is a discovery candidate until the relevant grants are recorded.
 

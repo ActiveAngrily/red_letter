@@ -483,12 +483,34 @@ fn balanced_editor_candidates(
     selected
 }
 
+fn replacement_ceiling(requested: usize, deficit: i64) -> usize {
+    model::commission_target(requested.saturating_add(deficit.clamp(0, 5) as usize))
+}
+
+// A manual launch late in a slot already used the upcoming reporting window.
+// Leave the published issue visible while the next full shift gathers evidence.
+async fn consumed_by_launch(pool: &PgPool, at: DateTime<Utc>) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM editions e JOIN newsroom_edition_plans p ON p.slot=e.scheduled_at
+         WHERE e.scheduled_at=$1::timestamptz - interval '12 hours' AND e.published_at > $1::timestamptz - interval '6 hours'
+           AND p.detail->>'launchCutoff' IS NOT NULL)",
+    )
+    .bind(at)
+    .fetch_one(pool)
+    .await?)
+}
+
 async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     let now = Utc::now();
     let edition_slot = if current || launch {
         slot(now)
     } else {
         next_slot(now)
+    };
+    let edition_slot = if !current && !launch && consumed_by_launch(pool, edition_slot).await? {
+        next_slot(edition_slot)
+    } else {
+        edition_slot
     };
     let cutoff = if launch { now } else { edition_slot };
     // Launch work may retrieve sources until the end of this slot. Staging
@@ -501,12 +523,29 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
         1000,
     );
     let target = model::commission_target(requested);
+    // A plan can have fewer distinct stories than approved assignments.
+    // Replace only measured losses, within the existing provider ceiling.
+    let deficit: Option<i64> = sqlx::query_scalar(
+        "SELECT greatest(0, (detail->'capacity'->>'reviewedAssignments')::bigint -
+                            (detail->'capacity'->>'approvedNew')::bigint)
+         FROM newsroom_edition_plans WHERE slot=$1 AND state IN ('held','staged')
+           AND updated_at > now()-interval '10 minutes'
+           AND detail->'capacity'->>'requested'=$2
+           AND detail->'capacity' ? 'reviewedAssignments'
+           AND (detail->'capacity'->>'approvedNew')::bigint < $3",
+    )
+    .bind(edition_slot)
+    .bind(requested.to_string())
+    .bind(target as i64)
+    .fetch_optional(pool)
+    .await?;
+    let target = replacement_ceiling(requested, deficit.unwrap_or(0));
     // Recovery is independent of a new model decision or current API quota.
     recover_evidence_holds(pool, edition_slot, target).await?;
     let occupied: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
          ON a.id=v.assignment_id AND a.current_version=v.version
-         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') AND v.kind <> 'urgent'",
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded','published') AND v.kind <> 'urgent'",
     )
     .bind(edition_slot)
     .fetch_one(pool)
@@ -548,15 +587,17 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     let counts: Vec<(String,i64)> = sqlx::query_as(
         "SELECT s,count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
          ON a.id=v.assignment_id AND a.current_version=v.version CROSS JOIN LATERAL unnest(v.sections) s
-         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') GROUP BY s"
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded','published') GROUP BY s"
     ).bind(edition_slot).fetch_all(pool).await?;
     let counts: HashMap<_, _> = counts.into_iter().collect();
     let sources = retrieval::evidence_sources()?;
     let raw = discovery::clusters_for_editor(pool, 500, &sources, &considered).await?;
     let limit = number("RED_LETTER_EDITOR_BATCH", 40, 1, 100)
         .min((remaining + urgent_remaining).saturating_mul(3).max(1));
+    let history = body_history(pool).await?;
     let mut available = Vec::new();
     let mut represented = HashSet::new();
+    let mut promising = 0usize;
     for c in raw {
         let cluster = c["id"].as_str().unwrap_or("");
         let snapshot = c["snapshotId"].as_str().unwrap_or("");
@@ -578,8 +619,11 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
         if let Some(section) = c["section"].as_str() {
             represented.insert(section.to_owned());
         }
+        if evidence_priority(&c, &history) < 2 {
+            promising += 1;
+        }
         available.push((multiple, c));
-        if available.len() >= limit.saturating_mul(8)
+        if promising >= limit.saturating_mul(8)
             && SECS.iter().all(|section| {
                 counts.get(*section).copied().unwrap_or(0) > 0 || represented.contains(*section)
             })
@@ -587,11 +631,20 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
             break;
         }
     }
-    // Keep desk balancing and independent corroboration ahead of this tie-break.
-    // Unknown publishers still get a chance before repeatedly brief-only mixes.
-    let history = body_history(pool).await?;
-    available.sort_by_cached_key(|(_, candidate)| evidence_priority(candidate, &history));
+    // Desk balance and corroboration still apply within each tier.
+    available.sort_by_cached_key(|(_, c)| evidence_priority(c, &history));
+    let split = available.partition_point(|(_, c)| evidence_priority(c, &history) < 2);
+    let briefs = available.split_off(split);
     let mut candidates = balanced_editor_candidates(available, &counts, limit);
+    if candidates.len() < limit {
+        let mut offered = counts.clone();
+        for c in &candidates {
+            if let Some(section) = c["section"].as_str() {
+                *offered.entry(section.to_owned()).or_default() += 1;
+            }
+        }
+        candidates.extend(balanced_editor_candidates(briefs, &offered, limit - candidates.len()));
+    }
     for candidate in &mut candidates {
         if let Some(reports) = candidate["reports"].as_array_mut() {
             for report in reports {
@@ -658,7 +711,7 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     let occupied: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
          ON a.id=v.assignment_id AND a.current_version=v.version
-         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded') AND v.kind <> 'urgent'",
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded','published') AND v.kind <> 'urgent'",
     )
     .bind(edition_slot)
     .fetch_one(&mut *tx)
@@ -2951,43 +3004,12 @@ async fn inventory(
             priority,
         });
     }
-    // Previously published, still eligible stories may fill a section.
-    let public: Vec<(Value, DateTime<Utc>, Vec<String>, Vec<String>)> = sqlx::query_as(
-        "SELECT a.content,e.evidence_at,e.snapshot_ids,e.image_candidate_ids FROM articles a
-         JOIN article_revision_evidence e ON e.article_id=a.id AND e.revision=a.revision
-         WHERE a.withdrawal IS NULL AND e.evidence_at <= $1
-           AND (a.content->>'updatedAt')::timestamptz > $1-interval '3 days'
-         ORDER BY (a.content->>'updatedAt')::timestamptz DESC,a.id LIMIT 500",
-    )
-    .bind(cutoff)
-    .fetch_all(pool)
-    .await?;
-    let keys: Vec<_> = public
-        .iter()
-        .filter_map(|(article, _, _, _)| article["id"].as_str().map(str::to_owned))
-        .collect();
+    let candidates = out.iter().map(|item| &item.article).collect::<Vec<_>>();
     let mut db = pool.acquire().await?;
-    let readable = crate::reader::articles(&mut db, &keys)
+    let fresh = publication::fresh_article_ids(&mut db, &candidates, Utc::now())
         .await
-        .map_err(|e| anyhow::anyhow!("Public inventory unavailable: {}", e.1["message"]))?;
-    drop(db);
-    for (article, evidence_at, _, _) in public {
-        let article_id = text(&article["id"], 128)?;
-        if used.contains(&article_id) {
-            continue;
-        }
-        let Some(article) = readable.get(&article_id).cloned() else {
-            continue;
-        };
-        used.insert(article_id);
-        out.push(InventoryItem {
-            article,
-            entry: None,
-            assignment: None,
-            evidence_at,
-            priority: 0,
-        });
-    }
+        .map_err(|e| anyhow::anyhow!("Fresh coverage check: {}", e.1["message"]))?;
+    out.retain(|item| item.article["id"].as_str().is_some_and(|id| fresh.contains(id)));
     Ok(out)
 }
 fn check_layout(
@@ -3221,18 +3243,18 @@ async fn stage_at(
         1000,
     );
     let unique = distinct_inventory(inventory.iter());
-    let new = unique.iter().filter(|item| item.entry.is_some()).count();
-    let commissioned: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM newsroom_assignment_versions v
+    let new = unique.len();
+    let (commissioned, reviewed): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE v.status IN ('ready','staged')) FROM newsroom_assignment_versions v
          JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
-         WHERE v.edition_slot=$1 AND v.kind <> 'urgent' AND v.status NOT IN ('held','superseded')",
+         WHERE v.edition_slot=$1 AND v.kind <> 'urgent' AND v.status NOT IN ('held','superseded','published')",
     )
     .bind(edition_slot)
     .fetch_one(pool)
     .await?;
     let capacity = json!({"requested":requested,"commissionCeiling":model::commission_target(requested),
-        "commissioned":commissioned,"approvedNew":new,"carried":unique.len()-new,"distinctApproved":unique.len(),
-        "shortfall":requested.saturating_sub(unique.len()),
+        "commissioned":commissioned,"reviewedAssignments":reviewed,"approvedNew":new,"carried":0,"distinctApproved":unique.len(),
+        "shortfall":requested.saturating_sub(new),
         "desks":SECS.iter().map(|section| json!({"section":section,"approved":unique.iter().filter(|item|
             item.article["sectionSlugs"].as_array().is_some_and(|a| a.iter().any(|s| s == section))
         ).count()})).collect::<Vec<_>>()});
@@ -3258,9 +3280,13 @@ async fn stage_at(
         .await
         .map_err(|e| anyhow::anyhow!("Coverage validation: {}", e.1["message"]))?;
     drop(db);
-    let allow_partial = edition_slot == slot(Utc::now()) && new_coverage;
-    if !new_coverage || (!missing.is_empty() && !allow_partial) {
-        let reason = if new_coverage {
+    let early_release = launch_cutoff.is_none() && new < requested
+        && consumed_by_launch(pool, edition_slot).await?;
+    let allow_partial = edition_slot == slot(Utc::now()) && new_coverage && !early_release;
+    if early_release || !new_coverage || (!missing.is_empty() && !allow_partial) {
+        let reason = if early_release {
+            "early_edition_already_published"
+        } else if new_coverage {
             "missing_eligible_sections"
         } else {
             "no_new_distinct_private_coverage"
@@ -3276,7 +3302,7 @@ async fn stage_at(
         if published {
             return Ok(json!({"state":"published","editionSlot":timestamp(edition_slot)}));
         }
-        if publication::staged_bundle_valid_in(&mut tx, edition_slot)
+        if !early_release && publication::staged_bundle_valid_in(&mut tx, edition_slot)
             .await
             .map_err(|e| anyhow::anyhow!("Stage validation: {}", e.1["message"]))?
         {
@@ -3314,7 +3340,7 @@ async fn stage_at(
     let fingerprint = format!(
         "{:x}",
         Sha256::digest(
-            json!({"layoutVersion":2,"inventory":fingerprint_data})
+            json!({"layoutVersion":3,"inventory":fingerprint_data})
                 .to_string()
                 .as_bytes()
         )
@@ -3369,6 +3395,14 @@ async fn stage_at(
         }
     };
     let mut references = check_layout(&groups, &inventory, allow_partial)?;
+    // A valid layout can omit approved stories. Fill the front page from the
+    // validated inventory when the model leaves usable slots empty.
+    let front_count: usize = groups["frontpage"].as_array().into_iter().flatten()
+        .filter_map(|g| g["articleIds"].as_array()).map(Vec::len).sum();
+    if front_count < requested.min(new).min(100) {
+        groups["frontpage"] = fallback_layout(&inventory)["frontpage"].take();
+        references = check_layout(&groups, &inventory, allow_partial)?;
+    }
     let selected_private: Vec<_> = inventory
         .iter()
         .filter(|item| {
@@ -3797,6 +3831,14 @@ pub async fn run(pool: &PgPool, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_work_is_bounded_and_respects_the_model_ceiling() {
+        assert_eq!(replacement_ceiling(100, 0), model::commission_target(100));
+        assert_eq!(replacement_ceiling(100, -1), model::commission_target(100));
+        assert_eq!(replacement_ceiling(100, 3), model::commission_target(103));
+        assert_eq!(replacement_ceiling(100, 100), model::commission_target(105));
+    }
+
     #[test]
     fn editorial_reasons_have_a_separate_limit_from_evidence_ids() {
         let review = json!(["Source attribution was checked. ".repeat(20)]);

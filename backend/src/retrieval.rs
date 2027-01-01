@@ -28,7 +28,8 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 const EXTRACT_VERSION: &str = "reader-dom-2";
-pub(crate) const SCOPED_VERSION: &str = "reader-dom-3";
+const PREVIOUS_SCOPED_VERSION: &str = "reader-dom-3";
+pub(crate) const SCOPED_VERSION: &str = "reader-dom-4";
 
 fn publisher_body(host: Option<&str>) -> Option<&'static str> {
     match host {
@@ -1539,8 +1540,30 @@ fn extract_html(html: &str, base: &Url, report_title: &str) -> Result<Extracted>
         let scope = selector(body);
         let mut roots = doc.select(&scope);
         if let Some(root) = roots.next() {
-            let blocks = extract_blocks(root);
-            if roots.next().is_some() || !quality(&blocks)
+            let mut blocks = extract_blocks(root);
+            // Hindustan Times sometimes splits one story around an ad. Only
+            // join sibling fragments when the publisher supplies a word count.
+            let rest: Vec<_> = roots.collect();
+            if !rest.is_empty() {
+                let expected = structured["wordCount"].as_u64().unwrap_or(0);
+                if base.host_str() != Some("www.hindustantimes.com") || expected == 0
+                    || rest.len() > 5 || rest.iter().any(|r| r.parent() != root.parent())
+                {
+                    return Err(failure("incomplete"));
+                }
+                for fragment in &rest {
+                    let more = extract_blocks(*fragment);
+                    if more.is_empty() || more.iter().any(|b| blocks.iter().any(|old| old.text == b.text)) {
+                        return Err(failure("incomplete"));
+                    }
+                    blocks.extend(more);
+                }
+                let words: usize = blocks.iter().map(|b| b.text.split_whitespace().count()).sum();
+                if words as f64 > expected as f64 * 1.25 {
+                    return Err(failure("incomplete"));
+                }
+            }
+            if !quality(&blocks)
                 || root.ancestors().filter_map(ElementRef::wrap).any(|ancestor| {
                     attr(ancestor, "hidden").is_some() || attr(ancestor, "aria-hidden") == Some("true")
                         || matches!(ancestor.value().name(), "template" | "noscript" | "aside" | "nav" | "footer")
@@ -2557,9 +2580,9 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
 pub async fn load_snapshot(pool: &PgPool, snapshot_id: &str) -> Result<Value> {
     let row = sqlx::query(
         "SELECT source_id,canonical_url,policy_version,text_authorization_version,body_model_allowed,images_discovered
-        FROM source_snapshots WHERE id=$1 AND completeness='complete' AND extraction_version IN ($2,$3) AND images_discovered",
+        FROM source_snapshots WHERE id=$1 AND completeness='complete' AND extraction_version IN ($2,$3,$4) AND images_discovered",
     )
-    .bind(snapshot_id).bind(EXTRACT_VERSION).bind(SCOPED_VERSION)
+    .bind(snapshot_id).bind(EXTRACT_VERSION).bind(SCOPED_VERSION).bind(PREVIOUS_SCOPED_VERSION)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| failure("unknown_snapshot"))?;
@@ -3448,6 +3471,29 @@ mod tests {
             Url::parse("https://www.pib.gov.in/PressReleaseIframePage.aspx?PRID=2356883&lang=1")
                 .unwrap();
         assert!(pib_release_id(&hindi).is_none());
+    }
+
+    #[test]
+    fn split_story_needs_visible_siblings_and_matching_word_count() {
+        let title = "Rail authority approves the northern railway route";
+        let url = Url::parse("https://www.hindustantimes.com/news/rail").unwrap();
+        let first = "Rail officials confirmed that construction of the route starts in May. ".repeat(6);
+        let second = "Funding was approved by the board at the meeting on Friday. ".repeat(6);
+        let expected = first.split_whitespace().count() + second.split_whitespace().count();
+        let html = format!(r#"<h1>{title}</h1><script type="application/ld+json">{{"@type":"NewsArticle","headline":"{title}","wordCount":{expected}}}</script>
+            <div class="articleDetail"><div class="taboola-readmore"><div class="listElements">
+            <div class="artContent"><p>{first}</p></div><aside>Widget</aside>
+            <div class="artContent"><p>{second}</p></div></div></div></div>"#);
+        assert_eq!(extract_html(&html, &url, title).unwrap().blocks.len(), 2);
+        for bad in [
+            html.replace(&second, &first),
+            html.replace("<aside>", "</div><div class='listElements'><aside>"),
+            html.replace(&format!(":{expected}"), ":900"),
+            html.replace(&format!(":{expected}"), ":12"),
+            html.replace(&format!("<p>{second}"), &format!("<p hidden>{second}")),
+        ] {
+            assert!(extract_html(&bad, &url, title).is_err());
+        }
     }
 
     #[test]

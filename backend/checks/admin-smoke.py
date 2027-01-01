@@ -97,7 +97,7 @@ def test_evidence_recovery():
                     body_hash,version_hash,report_metadata_hash,policy_version,
                     body_model_allowed,article_evidence_allowed,completeness)
                 SELECT 'ss-'||id,id,source_id,publisher,url,url,url,feed_reports.headline,'publisher_feed',
-                    CASE WHEN i=3 AND source_id='hindustantimes-india' THEN 'reader-dom-3' ELSE 'reader-dom-2' END,
+                    CASE WHEN i=3 AND source_id='hindustantimes-india' THEN 'reader-dom-4' ELSE 'reader-dom-2' END,
                     '{"pageUnavailable":"incomplete"}','[]','body','version','metadata','policy',true,true,'complete'
                 FROM feed_reports WHERE id IN (suffix||'-ht',suffix||'-guardian');
                 INSERT INTO discovery_clusters(id,anchor_report_id,last_activity_at,headline,section)
@@ -190,9 +190,9 @@ def main():
         overview = call("overview")["feeds"]
         registered = len(json.loads((ROOT / "backend/config/feeds/production.json").read_text()))
         assert overview["registered"] == registered
-        assert overview["fullEvidence"] == 278
-        assert overview["ownerApproved"] == 278
-        assert overview["discoveryOnly"] == 58
+        assert overview["fullEvidence"] == 290
+        assert overview["ownerApproved"] == 290
+        assert overview["discoveryOnly"] == 63
         assert "inverted pyramid" in next(
             x for x in call("settings") if x["key"] == "RED_LETTER_WRITER_INSTRUCTIONS"
         )["systemPrompt"]

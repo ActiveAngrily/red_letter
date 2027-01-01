@@ -163,7 +163,7 @@ plans AS (
 ),
 recent_plans AS (
     SELECT slot,state,updated_at,
-           CASE WHEN detail->>'reason' IN ('missing_eligible_sections','no_new_distinct_private_coverage') THEN detail->>'reason'
+           CASE WHEN detail->>'reason' IN ('missing_eligible_sections','no_new_distinct_private_coverage','early_edition_already_published') THEN detail->>'reason'
                 WHEN detail ? 'reason' THEN 'other' END AS reason,
            (SELECT coalesce(jsonb_agg(desk),'[]') FROM
               (SELECT desk FROM unnest(ARRAY['world','india','politics','business','tech','sports','culture']) desk
@@ -171,7 +171,7 @@ recent_plans AS (
            (SELECT coalesce(jsonb_object_agg(key,value),'{}')
               FROM jsonb_each(CASE WHEN jsonb_typeof(detail->'capacity')='object'
                   THEN detail->'capacity' ELSE '{}' END)
-              WHERE key IN ('requested','commissionCeiling','commissioned','approvedNew','carried','distinctApproved','shortfall')
+              WHERE key IN ('requested','commissionCeiling','commissioned','reviewedAssignments','approvedNew','carried','distinctApproved','shortfall')
                   AND jsonb_typeof(value)='number') AS capacity
     FROM newsroom_edition_plans ORDER BY slot DESC LIMIT 14
 ),

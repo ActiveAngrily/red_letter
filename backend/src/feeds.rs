@@ -384,7 +384,7 @@ async fn public_feed_client(source: &Source) -> Result<Client> {
     Ok(Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Red Letter RSS reader")
+        .user_agent("Red Letter RSS reader (+https://redletter.page)")
         .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(15))
         .resolve_to_addrs(host, &addresses)
