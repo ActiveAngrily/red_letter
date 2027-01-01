@@ -93,7 +93,7 @@ Open the **Settings** view and use `/` to find each setting. Select it, press `e
 | `RED_LETTER_MODEL_PAUSED` | `false` |
 | `RED_LETTER_FEED_FIXED_INTERVAL` | `true` |
 | `RED_LETTER_REQUIRE_FULL_ARTICLE_EVIDENCE` | `true` |
-| `RED_LETTER_MODEL_PROFILE` (Models view) | `openrouter-nemotron-free` |
+| `RED_LETTER_MODEL_PROFILE` (Models view) | `openrouter-gemini-free` |
 
 The **Overview** shows source health and permission counts. Open **Feeds**, search for a publisher and press Enter to inspect its approval basis, authorized article and image hosts and last polling state. Use `b` to approve a newly cleared direct publisher and enter its exact hosts, or `e` to modify an individual permission or polling interval. The `full+rss` label indicates a full-page source with a corroborative RSS fallback. `p` marks the selected feed due for the next scan. `a` polls all enabled feeds immediately.
 

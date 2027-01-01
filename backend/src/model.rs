@@ -114,6 +114,15 @@ fn editor_window_exhausted(completed_or_running: i64, attempts: i64) -> bool {
     completed_or_running >= EDITOR_PER_WINDOW || attempts >= EDITOR_ATTEMPTS_PER_WINDOW
 }
 
+fn edition_window_limit(daily: usize, policy: Policy, profile: Option<&str>, role: &str) -> i64 {
+    let limit = (daily / 2).max(1);
+    if policy == Policy::OpenRouterFree && profile == Some(GEMINI_PROFILE) && role == "editor" {
+        limit.saturating_add(EDITOR_ATTEMPTS_PER_WINDOW as usize).min(daily) as i64
+    } else {
+        limit as i64
+    }
+}
+
 impl Model {
     fn load(role: &str) -> Result<Self> {
         crate::runtime_config::read_settings(|get| {
@@ -221,7 +230,9 @@ async fn reserve(pool: &PgPool, config: &Model, role: &str, assignment: Option<&
         return Err(deferred(3600, "Daily model call budget exhausted"));
     }
     if config.policy != Policy::Custom {
-        let window_limit = (config.daily / 2).max(1) as i64;
+        let window_limit = edition_window_limit(
+            config.daily, config.policy, config.lineage["profile"].as_str(), role,
+        );
         if window >= window_limit {
             return Err(deferred(1800, if config.policy == Policy::GeminiFree {
                 "Gemini edition-window budget exhausted"
@@ -423,6 +434,15 @@ mod tests {
         let original = |key: &str| (key == "RED_LETTER_MODEL_PROFILE").then(|| FREE_PROFILE.to_owned());
         assert_eq!(commission_target_for(&hybrid, 100), 100);
         assert_eq!(commission_target_for(&original, 100), 10);
+    }
+
+    #[test]
+    fn hybrid_editor_can_continue_after_old_writer_calls_used_the_window() {
+        assert_eq!(edition_window_limit(48, Policy::OpenRouterFree, Some(GEMINI_PROFILE), "editor"), 29);
+        assert_eq!(edition_window_limit(48, Policy::OpenRouterFree, Some(GEMINI_PROFILE), "edition"), 24);
+        assert_eq!(edition_window_limit(48, Policy::OpenRouterFree, Some(FREE_PROFILE), "editor"), 24);
+        assert_eq!(edition_window_limit(1, Policy::OpenRouterFree, Some(GEMINI_PROFILE), "editor"), 1);
+        assert_eq!(edition_window_limit(480, Policy::GeminiFree, Some(GEMINI_PROFILE), "writer"), 240);
     }
 
     #[test]

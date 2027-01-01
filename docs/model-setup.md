@@ -23,7 +23,7 @@ python3 -c 'import getpass,json; print(json.dumps({"action":"gemini_configure","
   ssh -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page redletter-admin --json
 ```
 
-The OpenRouter editor retains its own 48-attempt UTC daily allowance and editor limits. The combined profile can commission up to 100 articles per 12-hour edition at the default Gemini budget, but verified source availability, review decisions, retries and shared provider usage determine actual output.
+The OpenRouter editor retains its own 48-attempt UTC daily allowance and editor limits. The mixed profile allows up to five additional editor attempts beyond the normal half-day OpenRouter window, within the daily and editor limits. This keeps older writer and reviewer calls from blocking commissioning after a profile switch. The combined profile can commission up to 100 articles per 12-hour edition at the default Gemini budget, but verified source availability, review decisions, retries and shared provider usage determine actual output.
 
 ## OpenRouter-only profile
 
