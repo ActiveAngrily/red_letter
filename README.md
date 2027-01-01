@@ -51,14 +51,14 @@ flowchart TD
 | Layer | Implementation |
 | --- | --- |
 | Discovery | RSS polling, deduplication, versioned metadata, MiniLM-L6-v2 vectors, and event snapshots |
-| Editorial | OpenRouter Nemotron 3 Ultra free profile or configured local/custom endpoints, commissioning, writing, and review |
+| Editorial | Supports Nemotron commissioning with Gemini 3.5 Flash-Lite writing and review, an OpenRouter-only profile, or configured local/custom endpoints |
 | Evidence | Source snapshots, paragraph citations, captioned image candidates, permissions, and provenance |
 | Publication | Verified edition bundles, revisions, corrections, withdrawals, live coverage, and public REST contracts |
 | Reader | Next.js, React, TypeScript, Newsreader typography, and responsive editorial layouts |
 | Storage | PostgreSQL 17 with pgvector, separate database roles, persistent media volume |
 | Operations | SSH terminal administration, one application container, Caddy HTTPS, and GitHub release-based deployments |
 
-Production polls 270 configured feeds at approximately hourly successful intervals. The planning target supports 100 stories per edition. The chosen free OpenRouter profile has a much smaller model-call budget and targets up to 10 new commissions per 12-hour window, with eligible previously published coverage available to complete sections.
+Production polls 270 configured feeds at approximately hourly successful intervals. The planning target supports 100 stories per edition. The combined free profile budgets OpenRouter editor calls and Gemini writer/reviewer calls separately; output still depends on provider availability, verified sources and review decisions. The OpenRouter-only profile targets up to 10 new commissions per 12-hour window.
 
 ## Quick start
 

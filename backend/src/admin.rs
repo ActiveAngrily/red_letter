@@ -271,6 +271,14 @@ fn definitions() -> Vec<Value> {
             "Daily editorial model call limit; embeddings are separate",
         ),
         (
+            "GEMINI_DAILY_CALLS",
+            "Models",
+            480,
+            1,
+            480,
+            "Daily Gemini writer and reviewer calls, below the free-tier allowance",
+        ),
+        (
             "MODEL_TIMEOUT_SECONDS",
             "Models",
             90,
@@ -282,7 +290,7 @@ fn definitions() -> Vec<Value> {
         items.push(json!({"key":format!("RED_LETTER_{key}"),"group":group,"type":"integer","default":default,"min":min,"max":max,"description":description}));
     }
     for (key, group, default, options, description) in [
-        ("MODEL_PROFILE", "Models", "custom", vec!["custom", model::FREE_PROFILE], "Provider profile for all editorial roles"),
+        ("MODEL_PROFILE", "Models", "custom", vec!["custom", model::FREE_PROFILE, model::GEMINI_PROFILE], "Provider profile for editorial roles"),
         (
             "NEWSROOM_MODE",
             "Publication",
@@ -307,6 +315,7 @@ fn definitions() -> Vec<Value> {
     items.push(json!({"key":"RED_LETTER_MODEL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause editorial and remote embedding model calls"}));
     items.push(json!({"key":"RED_LETTER_EDITOR_REVIEW_REVISION","group":"Editor","type":"text","default":"initial","description":"Change to trigger reconsideration under a new editorial revision"}));
     items.push(json!({"key":model::OPENROUTER_KEY,"group":"Models","type":"secret","default":null,"description":"OpenRouter API key for the free Nemotron profile (masked)"}));
+    items.push(json!({"key":model::GEMINI_KEY,"group":"Models","type":"secret","default":null,"description":"Gemini API key for the free writer and reviewer profile (masked)"}));
     items.push(json!({"key":"RED_LETTER_EMBEDDING_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause all embedding and clustering work"}));
     for role in ROLES {
         for (suffix, kind, desc) in [
@@ -586,6 +595,62 @@ async fn verify_openrouter(pool: &PgPool, who: &Identity) -> Result<Value> {
     Ok(json!({"verified":true,"model":model::NEMOTRON,"profile":runtime_config::setting("RED_LETTER_MODEL_PROFILE")}))
 }
 
+async fn check_gemini_key(key: &str) -> Result<()> {
+    let response = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15)).build()?
+        .get("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite")
+        .header("x-goog-api-key", key).send().await
+        .map_err(|error| error.without_url()).context("Gemini key verification failed")?;
+    ensure!(response.status().is_success(), "Gemini rejected model verification with HTTP {}", response.status());
+    Ok(())
+}
+
+async fn configure_gemini(pool: &PgPool, who: &Identity, request: &Value) -> Result<Value> {
+    who.allow(Role::Administrator)?;
+    let key = required(request, "key")?;
+    validate_setting(model::GEMINI_KEY, &json!(key))?;
+    ensure!(key.len() >= 20 && key.trim() == key && !key.chars().any(char::is_whitespace),
+        "Enter the Gemini API key from the free Google AI Studio project");
+    runtime_config::refresh(pool, true).await?;
+    ensure!(runtime_config::setting(model::OPENROUTER_KEY).is_some(),
+        "Configure the OpenRouter editor key before enabling Gemini");
+    check_gemini_key(key).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(LOCK).execute(&mut *tx).await?;
+    let existed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_secrets WHERE key=$1)")
+        .bind(model::GEMINI_KEY).fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO admin_secrets(key,value) VALUES($1,$2)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
+        .bind(model::GEMINI_KEY).bind(key).execute(&mut *tx).await?;
+    audit(&mut tx, who, "credential", model::GEMINI_KEY,
+        json!({"configured":existed}), json!({"configured":true})).await?;
+    for (setting, value) in [
+        ("RED_LETTER_MODEL_PROFILE", json!(model::GEMINI_PROFILE)),
+        ("RED_LETTER_MODEL_PAUSED", json!(false)),
+        ("RED_LETTER_LAYOUT_STRATEGY", json!("priority")),
+    ] {
+        let before: Option<Value> = sqlx::query_scalar("SELECT value FROM admin_settings WHERE key=$1")
+            .bind(setting).fetch_optional(&mut *tx).await?;
+        sqlx::query("INSERT INTO admin_settings(key,value) VALUES($1,$2)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
+            .bind(setting).bind(&value).execute(&mut *tx).await?;
+        audit(&mut tx, who, "setting_set", setting, before.unwrap_or(Value::Null), value).await?;
+    }
+    tx.commit().await?;
+    runtime_config::refresh(pool, true).await?;
+    Ok(json!({"configured":true,"writer":model::GEMINI_MODEL,"validator":model::GEMINI_MODEL,
+        "editor":model::NEMOTRON,"profile":model::GEMINI_PROFILE,
+        "commissionTarget":model::commission_target(100)}))
+}
+
+async fn verify_gemini(pool: &PgPool, who: &Identity) -> Result<Value> {
+    who.allow(Role::Administrator)?;
+    runtime_config::refresh(pool, true).await?;
+    let key = runtime_config::setting(model::GEMINI_KEY).context("Gemini key is not configured")?;
+    check_gemini_key(&key).await?;
+    Ok(json!({"verified":true,"model":model::GEMINI_MODEL,"profile":runtime_config::setting("RED_LETTER_MODEL_PROFILE")}))
+}
+
 async fn list_feeds(pool: &PgPool) -> Result<Value> {
     let mut db = pool.acquire().await?;
     let overrides = runtime_config::overrides(&mut db).await?;
@@ -836,6 +901,8 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
         }
         "openrouter_configure" => configure_openrouter(pool, who, req).await,
         "openrouter_verify" => verify_openrouter(pool, who).await,
+        "gemini_configure" => configure_gemini(pool, who, req).await,
+        "gemini_verify" => verify_gemini(pool, who).await,
         "feeds" => list_feeds(pool).await,
         "feed_save" | "feed_create" | "feed_enable" | "feed_disable" | "feed_reset" => {
             update_feed(pool, who, req, action).await

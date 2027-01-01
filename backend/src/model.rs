@@ -27,20 +27,40 @@ struct Model {
     endpoint: url::Url,
     model: String,
     key: Option<String>,
-    free: bool,
+    policy: Policy,
     lineage: Value,
     daily: usize,
     timeout: usize,
 }
 
 pub const FREE_PROFILE: &str = "openrouter-nemotron-free";
+pub const GEMINI_PROFILE: &str = "openrouter-gemini-free";
 pub const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const NEMOTRON: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
 pub const OPENROUTER_KEY: &str = "RED_LETTER_OPENROUTER_KEY";
+pub const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+pub const GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+pub const GEMINI_KEY: &str = "RED_LETTER_GEMINI_KEY";
 const FREE_DAILY: usize = 48;
 const FREE_MINUTE: i64 = 18;
+const GEMINI_DAILY: usize = 480;
+const GEMINI_MINUTE: i64 = 12;
 const EDITOR_PER_WINDOW: i64 = 3;
 const EDITOR_ATTEMPTS_PER_WINDOW: i64 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    OpenRouterFree,
+    GeminiFree,
+    Custom,
+}
+fn policy_for(profile: Option<&str>, role: &str) -> Policy {
+    match (profile, role) {
+        (Some(GEMINI_PROFILE), "writer" | "validator") => Policy::GeminiFree,
+        (Some(FREE_PROFILE | GEMINI_PROFILE), _) => Policy::OpenRouterFree,
+        _ => Policy::Custom,
+    }
+}
 
 #[derive(Debug)]
 pub struct Deferred {
@@ -64,24 +84,31 @@ fn daily_limit(get: &dyn Fn(&str) -> Option<String>, free: bool) -> usize {
     let limit = number(get, "RED_LETTER_MODEL_DAILY_CALLS", if free { FREE_DAILY } else { 10000 });
     limit.clamp(1, if free { FREE_DAILY } else { 1_000_000 })
 }
+fn gemini_daily_limit(get: &dyn Fn(&str) -> Option<String>) -> usize {
+    number(get, "RED_LETTER_GEMINI_DAILY_CALLS", GEMINI_DAILY).clamp(1, GEMINI_DAILY)
+}
 pub fn free_profile() -> bool {
-    setting("RED_LETTER_MODEL_PROFILE").as_deref() == Some(FREE_PROFILE)
+    matches!(setting("RED_LETTER_MODEL_PROFILE").as_deref(), Some(FREE_PROFILE | GEMINI_PROFILE))
 }
 pub fn ready() -> bool {
     crate::runtime_config::available() && crate::runtime_config::read_settings(|get| {
         get("RED_LETTER_MODEL_PAUSED").as_deref() != Some("true")
-            && (get("RED_LETTER_MODEL_PROFILE").as_deref() != Some(FREE_PROFILE)
-                || get(OPENROUTER_KEY).is_some())
+            && match get("RED_LETTER_MODEL_PROFILE").as_deref() {
+                Some(FREE_PROFILE) => get(OPENROUTER_KEY).is_some(),
+                Some(GEMINI_PROFILE) => get(OPENROUTER_KEY).is_some() && get(GEMINI_KEY).is_some(),
+                _ => true,
+            }
     })
 }
 pub fn commission_target(requested: usize) -> usize {
-    crate::runtime_config::read_settings(|get| {
-        if get("RED_LETTER_MODEL_PROFILE").as_deref() == Some(FREE_PROFILE) {
-            requested.min((daily_limit(get, true) / 2).saturating_sub(EDITOR_PER_WINDOW as usize) / 2)
-        } else {
-            requested
-        }
-    })
+    crate::runtime_config::read_settings(|get| commission_target_for(get, requested))
+}
+fn commission_target_for(get: &dyn Fn(&str) -> Option<String>, requested: usize) -> usize {
+    match get("RED_LETTER_MODEL_PROFILE").as_deref() {
+        Some(FREE_PROFILE) => requested.min((daily_limit(get, true) / 2).saturating_sub(EDITOR_PER_WINDOW as usize) / 2),
+        Some(GEMINI_PROFILE) => requested.min(gemini_daily_limit(get) / 4),
+        _ => requested,
+    }
 }
 fn editor_window_exhausted(completed_or_running: i64, attempts: i64) -> bool {
     completed_or_running >= EDITOR_PER_WINDOW || attempts >= EDITOR_ATTEMPTS_PER_WINDOW
@@ -93,11 +120,16 @@ impl Model {
             if get("RED_LETTER_MODEL_PAUSED").as_deref() == Some("true") {
                 return Err(deferred(60, "Model calls are paused"));
             }
-            let free = get("RED_LETTER_MODEL_PROFILE").as_deref() == Some(FREE_PROFILE);
-            let (endpoint, model, key) = if free {
+            let profile = get("RED_LETTER_MODEL_PROFILE");
+            let policy = policy_for(profile.as_deref(), role);
+            let (endpoint, model, key) = if policy == Policy::OpenRouterFree {
                 let key = get(OPENROUTER_KEY)
                     .ok_or_else(|| deferred(300, "OpenRouter API key is unconfigured"))?;
                 (OPENROUTER_URL.to_owned(), NEMOTRON.to_owned(), Some(key))
+            } else if policy == Policy::GeminiFree {
+                let key = get(GEMINI_KEY)
+                    .ok_or_else(|| deferred(300, "Gemini API key is unconfigured"))?;
+                (GEMINI_URL.to_owned(), GEMINI_MODEL.to_owned(), Some(key))
             } else {
                 let prefix = format!("RED_LETTER_{}", role.to_uppercase());
                 let shared_url = get("RED_LETTER_SYNTHESIS_URL");
@@ -118,11 +150,15 @@ impl Model {
             ensure!(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && key.is_none() && (local || allow_http)),
                 "Model endpoint requires HTTPS or explicitly allowed keyless local HTTP");
             let lineage = json!({"provider":endpoint.origin().ascii_serialization(),"path":endpoint.path(),
-                "model":model,"role":role,"promptVersion":"4","profile":if free { FREE_PROFILE } else { "custom" }});
+                "model":model,"role":role,"promptVersion":"4","profile":profile.as_deref().unwrap_or("custom")});
             Ok(Self {
-                endpoint, model, key, free, lineage,
-                daily: daily_limit(get, free),
-                timeout: number(get, "RED_LETTER_MODEL_TIMEOUT_SECONDS", if free { 180 } else { 90 }).clamp(5, 300),
+                endpoint, model, key, policy, lineage,
+                daily: match policy {
+                    Policy::OpenRouterFree => daily_limit(get, true),
+                    Policy::GeminiFree => gemini_daily_limit(get),
+                    Policy::Custom => daily_limit(get, false),
+                },
+                timeout: number(get, "RED_LETTER_MODEL_TIMEOUT_SECONDS", if policy == Policy::Custom { 90 } else { 180 }).clamp(5, 300),
             })
         })
     }
@@ -130,7 +166,7 @@ impl Model {
     fn body(&self, role: &str, prompt: &str, input: &str) -> Value {
         let mut body = json!({"model":self.model,"temperature":0,"messages":[
             {"role":"system","content":prompt},{"role":"user","content":input}]});
-        if self.free {
+        if self.policy == Policy::OpenRouterFree {
             // The free NVIDIA route does not advertise JSON mode.
             body["messages"][0]["content"] = json!(format!("{prompt} Return a single syntactically valid JSON object. Do not include markdown or analysis in the answer."));
             body["provider"] = json!({"allow_fallbacks":false,"max_price":{"prompt":0,"completion":0}});
@@ -143,6 +179,15 @@ impl Model {
             }
         } else {
             body["response_format"] = json!({"type":"json_object"});
+            if self.policy == Policy::GeminiFree {
+                body["max_completion_tokens"] = json!(match role {
+                    "writer" => 16384, _ => 12288,
+                });
+                body["reasoning_effort"] = json!(if role == "validator" { "high" } else { "medium" });
+                if role == "writer" {
+                    body["temperature"] = json!(0.45);
+                }
+            }
         }
         body
     }
@@ -151,28 +196,43 @@ impl Model {
 async fn reserve(pool: &PgPool, config: &Model, role: &str, assignment: Option<&str>, audit: &Value) -> Result<i64> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(MODEL_LOCK).execute(&mut *tx).await?;
+    let (provider, model, rate_error) = match config.policy {
+        Policy::OpenRouterFree => ("https://openrouter.ai", "", "OpenRouter rate limited"),
+        Policy::GeminiFree => ("https://generativelanguage.googleapis.com", GEMINI_MODEL, "Gemini rate limited"),
+        Policy::Custom => ("", "", ""),
+    };
     let (daily, window, minute, editor, editor_attempts, throttled): (i64, i64, i64, i64, i64, bool) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE created_at >= date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'),
+        "SELECT count(*) FILTER (WHERE created_at >= CASE WHEN $1 = 'gemini'
+           THEN date_trunc('day',now() AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'America/Los_Angeles'
+           ELSE date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' END),
          count(*) FILTER (WHERE created_at >= date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')),
          count(*) FILTER (WHERE created_at > now()-interval '1 minute'),
          count(*) FILTER (WHERE role='editor' AND error IS NULL AND created_at >= date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')),
          count(*) FILTER (WHERE role='editor' AND created_at >= date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')),
-         COALESCE(bool_or(error='OpenRouter rate limited' AND created_at > now()-interval '2 minutes'),false)
-         FROM newsroom_model_calls WHERE created_at >= LEAST(date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC', now()-interval '2 minutes')"
-    ).fetch_one(&mut *tx).await?;
+         COALESCE(bool_or(error=$4 AND created_at > now()-interval '2 minutes'),false)
+         FROM newsroom_model_calls WHERE created_at >= LEAST(
+           date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
+           date_trunc('day',now() AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'America/Los_Angeles',
+           now()-interval '2 minutes')
+           AND ($1='custom' OR (lineage->>'provider'=$2 AND ($1<>'gemini' OR lineage->>'model'=$3)))"
+    ).bind(match config.policy { Policy::OpenRouterFree => "openrouter", Policy::GeminiFree => "gemini", Policy::Custom => "custom" })
+        .bind(provider).bind(model).bind(rate_error).fetch_one(&mut *tx).await?;
     if daily >= config.daily as i64 {
         return Err(deferred(3600, "Daily model call budget exhausted"));
     }
-    if config.free {
+    if config.policy != Policy::Custom {
         let window_limit = (config.daily / 2).max(1) as i64;
         if window >= window_limit {
-            return Err(deferred(1800, "OpenRouter edition-window budget exhausted"));
+            return Err(deferred(1800, if config.policy == Policy::GeminiFree {
+                "Gemini edition-window budget exhausted"
+            } else { "OpenRouter edition-window budget exhausted" }));
         }
-        if role == "editor" && editor_window_exhausted(editor, editor_attempts) {
+        if config.policy == Policy::OpenRouterFree && role == "editor" && editor_window_exhausted(editor, editor_attempts) {
             return Err(deferred(1800, "OpenRouter editor-window budget exhausted"));
         }
-        if minute >= FREE_MINUTE || throttled {
-            return Err(deferred(120, "OpenRouter rate limited"));
+        let per_minute = if config.policy == Policy::GeminiFree { GEMINI_MINUTE } else { FREE_MINUTE };
+        if minute >= per_minute || throttled {
+            return Err(deferred(120, if config.policy == Policy::GeminiFree { "Gemini rate limited" } else { "OpenRouter rate limited" }));
         }
     }
     let call: i64 = sqlx::query_scalar("INSERT INTO newsroom_model_calls(role,assignment_id,lineage,input,elapsed_ms) VALUES($1,$2,$3,$4,0) RETURNING id")
@@ -265,11 +325,11 @@ pub async fn call(
             .await
             .map_err(|e| e.without_url())
             .context("Model request failed")?;
-        if config.free && res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(deferred(120, "OpenRouter rate limited"));
+        if config.policy != Policy::Custom && res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(deferred(120, if config.policy == Policy::GeminiFree { "Gemini rate limited" } else { "OpenRouter rate limited" }));
         }
-        if config.free && res.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Err(deferred(120, "OpenRouter provider temporarily unavailable"));
+        if config.policy != Policy::Custom && res.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(deferred(120, if config.policy == Policy::GeminiFree { "Gemini provider temporarily unavailable" } else { "OpenRouter provider temporarily unavailable" }));
         }
         ensure!(
             res.status().is_success(),
@@ -316,7 +376,7 @@ mod tests {
     fn free_request_never_routes_to_paid_model() {
         let config = Model {
             endpoint: OPENROUTER_URL.parse().unwrap(), model: NEMOTRON.into(), key: Some("test-only".into()),
-            free: true, lineage: Value::Null, daily: FREE_DAILY, timeout: 180,
+            policy: Policy::OpenRouterFree, lineage: Value::Null, daily: FREE_DAILY, timeout: 180,
         };
         let body = config.body("writer", "prompt", "{}");
         assert_eq!(body["model"], NEMOTRON);
@@ -324,6 +384,45 @@ mod tests {
         assert_eq!(body["provider"]["max_price"], json!({"prompt":0,"completion":0}));
         assert!(body.get("response_format").is_none());
         assert_eq!(body["reasoning"]["exclude"], true);
+    }
+
+    #[test]
+    fn hybrid_profile_routes_only_writing_and_review_to_gemini() {
+        assert_eq!(policy_for(Some(GEMINI_PROFILE), "writer"), Policy::GeminiFree);
+        assert_eq!(policy_for(Some(GEMINI_PROFILE), "validator"), Policy::GeminiFree);
+        assert_eq!(policy_for(Some(GEMINI_PROFILE), "editor"), Policy::OpenRouterFree);
+        assert_eq!(policy_for(Some(GEMINI_PROFILE), "edition"), Policy::OpenRouterFree);
+        assert_eq!(policy_for(Some(FREE_PROFILE), "writer"), Policy::OpenRouterFree);
+        assert_eq!(policy_for(Some("custom"), "writer"), Policy::Custom);
+    }
+
+    #[test]
+    fn gemini_request_uses_the_fixed_model_and_json_without_paid_tools() {
+        let config = Model {
+            endpoint: GEMINI_URL.parse().unwrap(), model: GEMINI_MODEL.into(), key: Some("test-only".into()),
+            policy: Policy::GeminiFree, lineage: Value::Null, daily: GEMINI_DAILY, timeout: 180,
+        };
+        let writer = config.body("writer", "prompt", "{}");
+        assert_eq!(writer["model"], GEMINI_MODEL);
+        assert_eq!(writer["response_format"]["type"], "json_object");
+        assert_eq!(writer["reasoning_effort"], "medium");
+        assert!(writer.get("tools").is_none());
+        assert_eq!(config.body("validator", "prompt", "{}")["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn gemini_budget_is_bounded_below_the_free_daily_allowance() {
+        assert_eq!(gemini_daily_limit(&|_| None), 480);
+        assert_eq!(gemini_daily_limit(&|_| Some("9999".into())), 480);
+        assert_eq!(gemini_daily_limit(&|_| Some("240".into())), 240);
+    }
+
+    #[test]
+    fn hybrid_commissioning_uses_the_gemini_budget() {
+        let hybrid = |key: &str| (key == "RED_LETTER_MODEL_PROFILE").then(|| GEMINI_PROFILE.to_owned());
+        let original = |key: &str| (key == "RED_LETTER_MODEL_PROFILE").then(|| FREE_PROFILE.to_owned());
+        assert_eq!(commission_target_for(&hybrid, 100), 100);
+        assert_eq!(commission_target_for(&original, 100), 10);
     }
 
     #[test]

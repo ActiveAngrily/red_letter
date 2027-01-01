@@ -63,7 +63,7 @@ Press Tab to move between views, arrows to select a row, Enter for details, `/` 
 | Overview | Newsroom mode, counts, source health, jobs, editorial reviews and issue state |
 | Feeds | `e` edit, `n` add, `b` record publisher approval and full retrieval hosts, `f` enable/disable, `t` test, `p` schedule, `a` poll all, `x` reset |
 | Settings | `e` edit, `n` create a `custom.name` JSON parameter, `x` reset |
-| Models | `o` configure OpenRouter, `v` verify key, `e` edit model/prompt/credential, `x` reset |
+| Models | `g` configure Gemini, `V` verify Gemini, `o` configure OpenRouter, `v` verify OpenRouter, `e` edit model/prompt/credential, `x` reset |
 | Newsroom | Browse clusters, assignments, sources, jobs, drafts, reviews, and model calls; `j` retry eligible held job |
 | Editions | `a` stage current issue, `p` publish due complete issue in publish mode |
 | Images | Candidate, asset and article revision provenance |

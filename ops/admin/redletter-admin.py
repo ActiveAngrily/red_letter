@@ -435,7 +435,7 @@ class Console:
         help_text = {
             "Feeds": "n add  e edit  b approve publisher  f toggle  t test  p poll  a poll all  x reset",
             "Settings": "e edit   n custom   x reset to default",
-            "Models": "o OpenRouter setup   v verify key   e edit value   x reset",
+            "Models": "g Gemini setup  V verify Gemini  o OpenRouter  v verify OpenRouter  e edit  x reset",
             "Access": "n issue token   x revoke",
             "History": "x restore selected change",
             "Newsroom": "g choose table   j retry error job",
@@ -749,6 +749,17 @@ class Console:
         elif key == "v" and name == "Models":
             self.busy("Verifying OpenRouter key…")
             self.result(self.request("openrouter_verify"))
+        elif key == "g" and name == "Models":
+            credential = self.input("Gemini API key from the free project", secret=True)
+            if credential and self.confirm("Enable Gemini for writing and review"):
+                self.busy("Verifying Gemini key…")
+                self.request("gemini_configure", key=credential)
+                self.details = None
+                self.load()
+                self.status = "Gemini configured. Press V to verify the key."
+        elif key == "V" and name == "Models":
+            self.busy("Verifying Gemini key…")
+            self.result(self.request("gemini_verify"))
         elif key == "e" and name in ("Settings", "Models"):
             self.edit_setting()
         elif key == "e" and name == "Feeds":

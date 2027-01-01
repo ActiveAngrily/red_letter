@@ -158,6 +158,17 @@ def main():
         assert profile["commissionTarget"] == 10
         assert fake_openrouter_key not in json.dumps(call("settings"))
         assert fake_openrouter_key not in json.dumps(call("table", table="admin_audit"))
+        call("gemini_configure", key="too-short", expected=False)
+        fake_gemini_key = "fixture-gemini-credential-not-real"
+        call("setting_set", key="RED_LETTER_GEMINI_KEY", value=fake_gemini_key)
+        assert fake_gemini_key not in json.dumps(call("settings"))
+        assert fake_gemini_key not in json.dumps(call("table", table="admin_audit"))
+        call("setting_set", key="RED_LETTER_MODEL_PROFILE", value="openrouter-gemini-free")
+        assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PROFILE")["value"] == "openrouter-gemini-free"
+        call("setting_set", key="RED_LETTER_GEMINI_DAILY_CALLS", value=481, expected=False)
+        call("setting_set", key="RED_LETTER_GEMINI_DAILY_CALLS", value=240)
+        call("setting_reset", key="RED_LETTER_GEMINI_DAILY_CALLS")
+        call("setting_reset", key="RED_LETTER_GEMINI_KEY")
         call("setting_reset", key="RED_LETTER_OPENROUTER_KEY")
         call("setting_reset", key="RED_LETTER_MODEL_PROFILE")
         call("setting_reset", key="RED_LETTER_MODEL_PAUSED")

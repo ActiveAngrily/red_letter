@@ -1,8 +1,33 @@
-# OpenRouter and model configuration
+# Editorial model configuration
 
-## Production profile
+## Gemini writer and reviewer
 
-The bundled production profile is `openrouter-nemotron-free`. It uses [NVIDIA Nemotron 3 Ultra (free)](https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free) through OpenRouter's chat-completions endpoint.
+The `openrouter-gemini-free` profile keeps the existing free Nemotron editor and uses Google's `gemini-3.5-flash-lite` for both writing and independent review. Edition layout stays deterministic. The Gemini endpoint and model are fixed by the profile, and requests do not enable Google Search or other paid tools.
+
+Use a Google AI Studio project that is on the **free tier without billing enabled**. The selected project showed a limit of 500 Gemini requests per day and 15 per minute when configured; verify the current limits in [Google AI Studio](https://aistudio.google.com/rate-limit). The application limits Gemini to 480 attempts per Pacific day, 240 per UTC edition window and 12 per minute. `RED_LETTER_GEMINI_DAILY_CALLS` can lower the daily allowance; Google's own quota also applies to other clients of the same project. Calls that encounter rate limits are deferred. Google's free-tier terms allow submitted content to be used to improve its products.
+
+Gemini does not expose the project's billing status through its inference endpoint. Do not enable billing on the project while using this profile without reviewing costs and obtaining approval: a later paid-tier upgrade could make model requests chargeable. The local call budget is not a monetary spending limit.
+
+To configure the Gemini credential after the OpenRouter editor key, open the [Google AI Studio API keys page](https://aistudio.google.com/api-keys), copy a key belonging to the free project, and connect to the SSH console:
+
+```sh
+ssh -t -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page redletter-admin
+```
+
+Open **Models**, press `g`, paste the key into the masked prompt and confirm. The console validates the key against Google's model metadata before activating the profile. Press `V` to verify it later. The credential is stored in `admin_secrets` and is omitted from the settings and audit output. Changing profiles does not start or stop feed polling or change publication mode.
+
+For an equivalent non-interactive console invocation, read the key privately from the terminal rather than putting it in the command line:
+
+```sh
+python3 -c 'import getpass,json; print(json.dumps({"action":"gemini_configure","key":getpass.getpass("Gemini API key: ")}))' |
+  ssh -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page redletter-admin --json
+```
+
+The OpenRouter editor retains its own 48-attempt UTC daily allowance and editor limits. The combined profile can commission up to 100 articles per 12-hour edition at the default Gemini budget, but verified source availability, review decisions, retries and shared provider usage determine actual output.
+
+## OpenRouter-only profile
+
+The `openrouter-nemotron-free` profile uses [NVIDIA Nemotron 3 Ultra (free)](https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free) through OpenRouter's chat-completions endpoint for every editorial role.
 
 | Setting | Value |
 | --- | --- |
@@ -77,8 +102,10 @@ The Models tab also supports a `custom` profile for local or authorized hosted O
 
 | Variable | Purpose |
 | --- | --- |
-| `RED_LETTER_MODEL_PROFILE` | `openrouter-nemotron-free` or `custom` |
+| `RED_LETTER_MODEL_PROFILE` | `openrouter-gemini-free`, `openrouter-nemotron-free`, or `custom` |
 | `RED_LETTER_OPENROUTER_KEY` | Dedicated credential for the fixed OpenRouter profile |
+| `RED_LETTER_GEMINI_KEY` | Gemini writer and reviewer credential for the combined profile |
+| `RED_LETTER_GEMINI_DAILY_CALLS` | Gemini daily attempt ceiling; at most 480 |
 | `RED_LETTER_EDITOR_*`, `RED_LETTER_WRITER_*`, `RED_LETTER_VALIDATOR_*`, `RED_LETTER_EDITION_*` | Custom role's `URL`, `MODEL` and `KEY` |
 | `RED_LETTER_EMBEDDING_MODEL` | `local/minilm-l6-v2` in the unified image, or a remote model identifier |
 | `RED_LETTER_EMBEDDING_URL`, `RED_LETTER_EMBEDDING_KEY` | Custom embeddings endpoint and credential |
