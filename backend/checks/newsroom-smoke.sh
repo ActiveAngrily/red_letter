@@ -35,6 +35,8 @@ cleanup() {
     "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
     rm -rf "$scratch"
   else
+    "${compose[@]}" ps -a >&2 || true
+    "${compose[@]}" logs --no-color --tail 60 migrate reader publisher >&2 || true
     echo "Disposable smoke project: $project. Fixture directory: $scratch" >&2
     echo "Remove with: docker compose -p $project --profile news down --volumes" >&2
   fi
