@@ -1295,6 +1295,9 @@ mod tests {
         assert_eq!(classify_feed_error(&invalid_xml), "invalid_xml");
         assert_eq!(classify_feed_error(&redirect), "redirect");
         assert_eq!(classify_feed_error(&unrelated), "source_error");
+        assert_eq!(classify_feed_error(&anyhow::anyhow!("Feed host budget deferred")), "host_backoff");
+        assert_eq!(classify_feed_error(&anyhow::anyhow!("Feed DNS timeout")), "dns_timeout");
+        assert_eq!(classify_feed_error(&anyhow::anyhow!("Feed DNS resolved to a non-public address")), "unsafe_address");
     }
 
     #[test]

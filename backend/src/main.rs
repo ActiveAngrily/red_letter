@@ -326,6 +326,10 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "037_diagnostic_indexes.sql",
             include_str!("../migrations/037_diagnostic_indexes.sql"),
         ),
+        (
+            "038_feed_error_classifications.sql",
+            include_str!("../migrations/038_feed_error_classifications.sql"),
+        ),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")

@@ -7,12 +7,15 @@ WITH bounds AS (
 runs AS (
     SELECT id, stage, outcome, started_at, finished_at,
            CASE WHEN release_id ~ '^[0-9a-f]{40}$' THEN release_id END AS release,
+           CASE WHEN jsonb_typeof(counters->'operationalFailures')='number' AND (counters->>'operationalFailures') ~ '^[0-9]{1,6}$'
+                THEN (counters->>'operationalFailures')::int END AS operational_failures,
            CASE WHEN reason_code IN ('stage_failed','poll_failed','poll_running','daily_limit','edition_limit','minute_limit','provider_429','provider_unavailable','provider_auth','provider_backoff','paused','credential_unconfigured') THEN reason_code
                 WHEN reason_code IS NOT NULL THEN 'other' END AS reason
     FROM ops_stage_runs, bounds WHERE started_at >= since AND started_at < now()
 ),
 stages AS (
     SELECT stage, outcome, reason, count(*) AS runs, max(started_at) AS last_start,
+           sum(operational_failures) AS operational_failures,
            percentile_disc(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM finished_at-started_at)*1000) AS p95_ms
     FROM runs GROUP BY stage, outcome, reason
 ),
@@ -30,6 +33,18 @@ feeds AS (
            percentile_disc(0.95) WITHIN GROUP (ORDER BY greatest(0,extract(epoch FROM started_at-scheduled_at)))
                FILTER (WHERE scheduled_at IS NOT NULL) AS p95_schedule_lag_seconds
     FROM polls GROUP BY outcome, reason
+),
+feed_claim_events AS (
+    SELECT outcome,started_at AS event_at FROM feed_poll_attempts,bounds
+    WHERE outcome<>'expired' AND started_at>=since AND started_at<now()
+    UNION ALL
+    SELECT outcome,finished_at AS event_at FROM feed_poll_attempts,bounds
+    WHERE outcome='expired' AND finished_at>=since AND finished_at<now()
+),
+feed_claims AS (
+    SELECT outcome, count(*) AS attempts,max(event_at) AS latest
+    FROM feed_claim_events
+    GROUP BY outcome
 ),
 active_feeds AS (
     SELECT f.id AS source_id, h.state, h.consecutive_failures, h.succeeded_at,
@@ -228,6 +243,7 @@ activity AS (
     UNION ALL SELECT started_at, 'deferred_runs' FROM runs WHERE outcome='deferred'
     UNION ALL SELECT started_at, 'polls' FROM polls
     UNION ALL SELECT started_at, 'poll_errors' FROM polls WHERE outcome='error'
+    UNION ALL SELECT event_at, 'expired_feed_claims' FROM feed_claim_events WHERE outcome='expired'
     UNION ALL SELECT discovered_at, 'reports' FROM feed_reports,bounds WHERE discovered_at>=since AND discovered_at<now()
     UNION ALL SELECT created_at, 'embeddings' FROM report_embeddings,bounds WHERE created_at>=since AND created_at<now()
     UNION ALL SELECT created_at, 'clusters' FROM discovery_clusters,bounds WHERE created_at>=since AND created_at<now()
@@ -258,6 +274,7 @@ issues AS (
         CASE WHEN EXISTS (SELECT FROM runs WHERE outcome='failed') THEN 'stage_failures' END,
         CASE WHEN stale_runs>0 THEN 'stale_runs' END,
         CASE WHEN expired_feed+expired_newsroom+expired_admin+expired_discovery>0 THEN 'expired_leases' END,
+        CASE WHEN EXISTS (SELECT FROM feed_claims WHERE outcome='expired') THEN 'expired_feed_claims_seen' END,
         CASE WHEN EXISTS (SELECT FROM polls WHERE outcome='error') THEN 'feed_errors' END,
         CASE WHEN EXISTS (SELECT FROM recent WHERE lifecycle='failed') THEN 'model_failures' END,
         CASE WHEN EXISTS (SELECT FROM recent WHERE lifecycle='failed' AND reason='outcome_unknown') THEN 'model_outcome_unknown' END,
@@ -292,9 +309,10 @@ SELECT jsonb_build_object(
     'releases',coalesce((SELECT jsonb_agg(r ORDER BY latest DESC) FROM
        (SELECT release,count(*) AS runs,max(started_at) AS latest FROM runs GROUP BY release ORDER BY latest DESC LIMIT 20) r),'[]'),
     'feeds',coalesce((SELECT jsonb_agg(f ORDER BY outcome,reason) FROM feeds f),'[]'),
+    'feedClaims',coalesce((SELECT jsonb_agg(f ORDER BY outcome) FROM feed_claims f),'[]'),
     'feedProblems',coalesce((SELECT jsonb_agg(f) FROM feed_problems f),'[]'),
     'recentStageProblems',coalesce((SELECT jsonb_agg(t) FROM
-       (SELECT id,stage,outcome,reason,started_at,release FROM runs WHERE outcome IN ('failed','deferred')
+       (SELECT id,stage,outcome,reason,started_at,release,operational_failures FROM runs WHERE outcome IN ('failed','deferred')
         ORDER BY started_at DESC LIMIT 50) t),'[]'),
     'feedHealth',(SELECT jsonb_build_object('registered',count(*),
         'unpolled',count(*) FILTER (WHERE state IS NULL),

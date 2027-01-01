@@ -25,7 +25,7 @@ The exit status is 0 for a complete report, 2 for a partial report containing ho
 | Report fields | What to inspect |
 | --- | --- |
 | `stages`, `timeline`, `releases`, `recentStageProblems` | Run outcome, stage duration, release boundary, deferred and failed runs, throughput over time. Use a stage run ID with `analytics trace`. |
-| `feeds`, `feedHealth`, `feedProblems` | Poll results, successful 15-minute schedules, overdue endpoints, repeated failures and latency. Use `feed list` and `feed test` to investigate. |
+| `feeds`, `feedClaims`, `feedHealth`, `feedProblems` | Poll results, expired and reclaimed claim history, successful 15-minute schedules, overdue endpoints, repeated failures and latency. Use `feed list` and `feed test` to investigate. |
 | `jobs`, `attempts`, `jobReasons`, `heldJobs`, `leases` | Due and running work, failure budgets, stale leases and bounded reason categories. Use `job explain` for a held job. |
 | `evidence`, `reviews`, `inventory`, `editions`, `recentPlans`, `recentPublications`, `publication` | Retrieval outcomes, review decisions and evidence context, missing sections, edition capacity versus the target, publication times and distinct article counts. Use `edition explain` for the current plan. |
 | `models`, `modelDeferrals`, `httpStatuses`, `quotas` | Actual model attempts, lifecycle outcomes, fallbacks, token usage, HTTP responses and current application quota counters. |
@@ -33,6 +33,8 @@ The exit status is 0 for a complete report, 2 for a partial report containing ho
 | `server` | Active release, container health, restart count and OOM state, scheduled services, encrypted backup manifest status, recent release events, live ingress, available memory and disk headroom. |
 
 The top-level `issues` array highlights conditions to investigate. Evidence-related holds and short report windows without a published edition need context from the next scheduled slot. For quota issues, `modelDeferrals` counts prevented reservations and `httpStatuses` measures actual provider responses. Provider token limits and other applications sharing the project can affect quota independently of Pager's local counters.
+
+Expired feed claims are counted when a subsequent worker records the expiry. This makes reclaimed work visible even when the original claim started before the requested window.
 
 ## Week-long observation
 

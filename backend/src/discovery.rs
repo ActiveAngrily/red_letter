@@ -275,14 +275,23 @@ pub async fn poll(pool: &PgPool, force: bool) -> Result<Value> {
         Ok(value) => {
             let deferred = value["state"] == "poll_running";
             let feeds = value["feeds"].as_array().map_or(0, Vec::len);
+            let failures = value["operationalFailures"].as_u64().unwrap_or(0);
+            let (outcome, reason) = if deferred {
+                ("deferred", Some("poll_running"))
+            } else if failures > 0 {
+                ("failed", Some("poll_failed"))
+            } else {
+                ("succeeded", None)
+            };
             crate::analytics::finish(
                 pool,
                 &run_id,
-                if deferred { "deferred" } else { "succeeded" },
-                deferred.then_some("poll_running"),
-                json!({"feeds":feeds}),
+                outcome,
+                reason,
+                json!({"feeds":feeds,"operationalFailures":failures}),
             )
             .await?;
+            ensure!(failures == 0, "Feed polling completed with {failures} operational failures");
         }
         Err(_) => {
             let _ =
@@ -625,6 +634,7 @@ async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
     let mut groups = groups.into_values();
     let mut tasks = tokio::task::JoinSet::new();
     let mut outcomes = Vec::new();
+    let mut operational_failures = 0;
     loop {
         while tasks.len() < 6 {
             let Some(sources) = groups.next() else { break };
@@ -642,9 +652,19 @@ async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
             break;
         };
         match result {
-            Ok(Ok(mut rows)) => outcomes.append(&mut rows),
-            Ok(Err(error)) => eprintln!("Feed endpoint failed: {error:#}"),
-            Err(error) => eprintln!("Feed endpoint task failed: {error}"),
+            Ok(Ok(mut rows)) => {
+                operational_failures += rows.iter().filter(|row| matches!(
+                    row["status"].as_str(), Some("persist_error" | "lease_expired"))).count();
+                outcomes.append(&mut rows);
+            }
+            Ok(Err(error)) => {
+                operational_failures += 1;
+                eprintln!("Feed endpoint failed: {error:#}");
+            }
+            Err(error) => {
+                operational_failures += 1;
+                eprintln!("Feed endpoint task failed: {error}");
+            }
         }
     }
     outcomes.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -663,7 +683,7 @@ async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
             eprintln!("Feed correlation deferred: {error:#}");
         }
     }
-    Ok(json!({"state":"complete","runId":run_id,"feeds":outcomes}))
+    Ok(json!({"state":"complete","runId":run_id,"feeds":outcomes,"operationalFailures":operational_failures}))
 }
 
 async fn backfill_metadata(

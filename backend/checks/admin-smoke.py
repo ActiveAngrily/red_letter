@@ -176,7 +176,20 @@ def main():
                   INSERT INTO articles(id,revision,content) VALUES('fixture-article',1,'{}');
                   INSERT INTO editions(id,scheduled_at,published_at,groups)
                   VALUES('fixture-edition',now()-interval '5 minutes',now()-interval '1 minute',
-                    '{"frontpage":[{"articleIds":["fixture-article","fixture-unavailable"]}],"world":[{"articleIds":["fixture-article"]}]}');""")
+                    '{"frontpage":[{"articleIds":["fixture-article","fixture-unavailable"]}],"world":[{"articleIds":["fixture-article"]}]}');
+                  INSERT INTO feed_health(source_id,attempted_at,report_count,new_count,state,error_code)
+                  SELECT 'fixture-code-'||code,now(),0,0,'error',code FROM unnest(ARRAY[
+                      'timeout','http_5xx','http_4xx','http_error','redirect','request_error',
+                      'oversized','invalid_xml','invalid_feed','source_error','http_429',
+                      'host_backoff','dns_timeout','unsafe_address']) AS classes(code);
+                  INSERT INTO feed_poll_jobs(source_id,feed_url,due_at)
+                  VALUES('fixture-feed-claim','https://example.test/rss',now());
+                  INSERT INTO feed_poll_attempts(source_id,lease_token,scheduled_at,started_at,finished_at,outcome,reason_code)
+                  VALUES('fixture-feed-claim','fixture-lease',now()-interval '73 minutes',now()-interval '72 minutes',
+                         now()-interval '1 minute','expired','lease_expired');
+                  INSERT INTO ops_stage_runs(stage,trigger,started_at,finished_at,outcome,reason_code,counters)
+                  VALUES('poll','scheduled',now()-interval '2 minutes',now()-interval '1 minute','failed','poll_failed',
+                         '{"operationalFailures":4}');""")
         for hours, buckets in ((1, 1), (168, 168), (720, 30)):
             report = call("analytics_dump", hours=hours)
             assert report["complete"] and report["windowHours"] == hours
@@ -188,6 +201,10 @@ def main():
             assert report["recentPlans"][0]["capacity"] == {"requested": 100, "approvedNew": 2, "shortfall": 98}
             assert report["recentPublications"][0]["referenced_articles"] == 2
             assert report["recentPublications"][0]["currently_available"] == 1
+            assert report["feedClaims"][0]["outcome"] == "expired" and report["feedClaims"][0]["attempts"] == 1
+            assert sum(bucket["counts"].get("expired_feed_claims", 0) for bucket in report["timeline"]) == 1
+            assert "expired_feed_claims_seen" in report["issues"]
+            assert report["recentStageProblems"][0]["operational_failures"] == 4
             assert report["database"]["invalid_indexes"] == 0
             assert all(canary not in json.dumps(report) for canary in (
                 "fixture-diagnostics-canary", "fixture-private-model", "fixture-gemini-secret",
