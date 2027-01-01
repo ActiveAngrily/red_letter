@@ -9033,7 +9033,7 @@
     "id": "guardian-rugbyunion-desk",
     "publisher": "The Guardian",
     "section": "sports",
-    "url": "https://www.theguardian.com/sport/rugbyunion/rss",
+    "url": "https://www.theguardian.com/sport/rugby-union/rss",
     "public_reuse": true,
     "synthesis_allowed": true,
     "independence_group": "guardian",
@@ -9052,7 +9052,7 @@
     "permission_note": "Existing Guardian text permission. Honor item-specific restrictions and access controls. Text only.",
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "source_page": "https://www.theguardian.com/sport/rugbyunion/rss"
+    "source_page": "https://www.theguardian.com/sport/rugby-union/rss"
   },
   {
     "id": "guardian-books-desk",
@@ -9108,7 +9108,7 @@
     "id": "guardian-media-desk",
     "publisher": "The Guardian",
     "section": "culture",
-    "url": "https://www.theguardian.com/media/rss",
+    "url": "https://www.theguardian.com/uk/media/rss",
     "public_reuse": true,
     "synthesis_allowed": true,
     "independence_group": "guardian",
@@ -9127,7 +9127,7 @@
     "permission_note": "Existing Guardian text permission. Honor item-specific restrictions and access controls. Text only.",
     "image_storage_allowed": false,
     "image_publication_allowed": false,
-    "source_page": "https://www.theguardian.com/media/rss"
+    "source_page": "https://www.theguardian.com/uk/media/rss"
   },
   {
     "id": "guardian-games-desk",
