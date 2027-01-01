@@ -3070,11 +3070,23 @@ async fn stage_at(
         })
         .collect();
     let edition_id = issue_id(edition_slot);
-    let allow_partial = !has_edition
-        && launch_cutoff.is_some()
-        && edition_slot == slot(Utc::now())
-        && !unique.is_empty();
-    if !missing.is_empty() && !allow_partial {
+    let private: Vec<_> = unique
+        .iter()
+        .filter(|item| item.entry.is_some())
+        .map(|item| &item.article)
+        .collect();
+    let mut db = pool.acquire().await?;
+    let new_coverage = publication::has_new_coverage(&mut db, &private, Utc::now())
+        .await
+        .map_err(|e| anyhow::anyhow!("Coverage validation: {}", e.1["message"]))?;
+    drop(db);
+    let allow_partial = edition_slot == slot(Utc::now()) && new_coverage;
+    if !new_coverage || (!missing.is_empty() && !allow_partial) {
+        let reason = if new_coverage {
+            "missing_eligible_sections"
+        } else {
+            "no_new_distinct_private_coverage"
+        };
         let mut tx = publication::locked(pool)
             .await
             .map_err(|e| anyhow::anyhow!("Publication lock: {}", e.1["message"]))?;
@@ -3086,21 +3098,31 @@ async fn stage_at(
         if published {
             return Ok(json!({"state":"published","editionSlot":timestamp(edition_slot)}));
         }
+        if publication::staged_bundle_valid_in(&mut tx, edition_slot)
+            .await
+            .map_err(|e| anyhow::anyhow!("Stage validation: {}", e.1["message"]))?
+        {
+            return Ok(
+                json!({"state":"staged","editionSlot":timestamp(edition_slot),"replayed":true}),
+            );
+        }
         sqlx::query(
             "INSERT INTO newsroom_edition_plans(slot,id,state,detail) VALUES($1,$2,'held',$3)
             ON CONFLICT(slot) DO UPDATE SET state='held',detail=EXCLUDED.detail,updated_at=now()",
         )
         .bind(edition_slot)
         .bind(&edition_id)
-        .bind(json!({"missingSections":missing,"reason":"missing_eligible_sections","capacity":capacity,
+        .bind(
+            json!({"missingSections":missing,"reason":reason,"capacity":capacity,
             "nextCheckAt":timestamp(Utc::now() + Duration::seconds(
                 number("RED_LETTER_STAGE_INTERVAL_SECONDS",60,15,900) as i64)),
-            "cutoff":timestamp(cutoff)}))
+            "cutoff":timestamp(cutoff)}),
+        )
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         return Ok(
-            json!({"state":"held","editionSlot":timestamp(edition_slot),"missingSections":missing}),
+            json!({"state":"held","editionSlot":timestamp(edition_slot),"missingSections":missing,"reason":reason}),
         );
     }
     let cards: Vec<_> = inventory.iter().map(inventory_card).collect();
@@ -3130,7 +3152,8 @@ async fn stage_at(
             && detail["inventoryHash"] == fingerprint
             && (!priority_layout
                 || detail["layoutSource"] == "priority"
-                || (allow_partial && detail["layoutSource"] == "launch"))
+                || (allow_partial
+                    && (detail["layoutSource"] == "launch" || detail["layoutSource"] == "partial")))
     }) && publication::staged_bundle_valid(pool, edition_slot)
         .await
         .map_err(|e| anyhow::anyhow!("Stage validation: {}", e.1["message"]))?
@@ -3139,8 +3162,16 @@ async fn stage_at(
     }
     let input = json!({"role":"edition","editionSlot":timestamp(edition_slot),"cutoff":timestamp(cutoff),
         "inventory":cards,"sections":SECTIONS});
-    let (groups, source, layout_call) = if allow_partial && !missing.is_empty() {
-        (fallback_layout(&inventory), "launch", None)
+    let (mut groups, mut source, mut layout_call) = if allow_partial && !missing.is_empty() {
+        (
+            fallback_layout(&inventory),
+            if launch_cutoff.is_some() {
+                "launch"
+            } else {
+                "partial"
+            },
+            None,
+        )
     } else if priority_layout {
         (fallback_layout(&inventory), "priority", None)
     } else {
@@ -3159,7 +3190,31 @@ async fn stage_at(
             Err(_) => (fallback_layout(&inventory), "fallback", None),
         }
     };
-    let references = check_layout(&groups, &inventory, allow_partial)?;
+    let mut references = check_layout(&groups, &inventory, allow_partial)?;
+    let selected_private: Vec<_> = inventory
+        .iter()
+        .filter(|item| {
+            item.entry.is_some()
+                && item.article["id"]
+                    .as_str()
+                    .is_some_and(|id| references.contains(id))
+        })
+        .map(|item| &item.article)
+        .collect();
+    let mut db = pool.acquire().await?;
+    let selected_new = publication::has_new_coverage(&mut db, &selected_private, Utc::now())
+        .await
+        .map_err(|e| anyhow::anyhow!("Coverage validation: {}", e.1["message"]))?;
+    drop(db);
+    if !selected_new {
+        if let Some(call) = layout_call.take() {
+            let mut db = pool.acquire().await?;
+            model::decision(&mut db, call, 0).await?;
+        }
+        groups = fallback_layout(&inventory);
+        source = "fallback";
+        references = check_layout(&groups, &inventory, allow_partial)?;
+    }
     let edition =
         json!({"id":edition_id,"scheduledAt":timestamp(edition_slot),"groupsBySection":groups});
     let edition = Contract::new(true)?

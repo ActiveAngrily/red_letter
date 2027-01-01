@@ -48,65 +48,55 @@ Use the [model setup commands](model-setup.md) to configure or rotate the OpenRo
 
 ## Administration terminal
 
-Connect using the SSH identity.
+Run Pager from the workstation that holds the SSH identity.
 
 ```sh
-ssh -t -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page redletter-admin
+export RED_LETTER_SSH_IDENTITY="$PWD/.deployment/azure-prod"
+./ops/pager/red-letter-pager doctor
+./ops/pager/red-letter-pager
 ```
 
-Run this from the repository root on the machine that holds the existing SSH key. The Azure network security group `red-letter-prodNSG` permits SSH from the owner's configured public IP. If your internet connection changes and SSH times out, open the Azure portal, select the NSG, open **Inbound security rules**, and update `TemporarySetupSSH` to your current single IP address using **My IP address**. Keep the destination service set to SSH.
-
-Press Tab to move between views, arrows to select a row, Enter for details, `/` to search, `r` to refresh and `q` to quit. The console shows context-specific controls in its footer and supports a terminal of at least 52×14 characters.
-
-| View | Controls and information |
-| --- | --- |
-| Overview | Newsroom mode, counts, source health, jobs, editorial reviews and issue state |
-| Feeds | `e` edit, `n` add, `b` record publisher approval and full retrieval hosts, `f` enable/disable, `t` test, `p` schedule, `a` poll all, `x` reset |
-| Settings | `e` edit, `n` create a `custom.name` JSON parameter, `x` reset |
-| Models | `g` configure Gemini, `V` verify Gemini, `o` configure OpenRouter, `v` verify OpenRouter, `e` edit model/prompt/credential, `x` reset |
-| Newsroom | Browse clusters, assignments, sources, jobs, drafts, reviews, and model calls; `j` retry eligible held job |
-| Editions | `a` stage current issue, `p` publish due complete issue in publish mode |
-| Images | Candidate, asset and article revision provenance |
-| Database | `g` table selection, Page Up/Down pages; SSH owner can run a bounded read-only SQL query using `s` |
-| History | Audited value changes and eligible restores using `x`; secret values are masked |
-| System | Container, release and host resource state |
-| Access | `n` issue expiring role token, `x` revoke |
-
-The same protocol can be scripted through SSH standard input on the owner account.
+The dashboard provides feed, configuration, newsroom, edition, analytics,
+database, system and access views. Use the arrow keys to select a view or row,
+Enter for details, `/` to search, `r` to refresh, `:` for the command prompt and
+`q` to exit. See [Pager](pager.md) for commands and delegated access.
 
 ```sh
-printf '%s\n' '{"action":"table","table":"feed_reports","limit":20}' |
-  ssh -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page redletter-admin --json
+./ops/pager/red-letter-pager feed list
+./ops/pager/red-letter-pager config show
+./ops/pager/red-letter-pager edition explain
+./ops/pager/red-letter-pager analytics status --hours 24
+./ops/pager/red-letter-pager vm shell
 ```
 
-Runtime settings and source overrides are stored as rows in PostgreSQL. Services refresh their configuration every five seconds. Feed overrides merge with the shipped registry by source ID. Custom settings and role instructions are passed to the editorial model, while implemented settings control the worker itself.
+The VM shell uses the SSH account's existing privileges. For Azure commands on
+that VM, open `vm azure-shell` and authenticate with `az login --use-device-code`
+when prompted by the CLI. Azure permissions follow the signed-in account.
 
-### Configure the automatic newsroom
+## Credentials and pipeline controls
 
-Open the **Settings** view and use `/` to find each setting. Select it, press `e`, enter the indicated value and confirm.
+Use the hidden prompts for provider credentials. Failed verification leaves the
+active version unchanged. Never put a key in a command argument or chat.
 
-| Setting | Production value |
-| --- | --- |
-| `RED_LETTER_NEWSROOM_MODE` | `publish` |
-| `RED_LETTER_POLL_PAUSED` | `false` |
-| `RED_LETTER_EMBEDDING_PAUSED` | `false` |
-| `RED_LETTER_MODEL_PAUSED` | `false` |
-| `RED_LETTER_FEED_FIXED_INTERVAL` | `true` |
-| `RED_LETTER_REQUIRE_FULL_ARTICLE_EVIDENCE` | `true` |
-| `RED_LETTER_MODEL_PROFILE` (Models view) | `openrouter-gemini-free` |
+```sh
+./ops/pager/red-letter-pager secret rotate openrouter
+./ops/pager/red-letter-pager secret rotate gemini
+./ops/pager/red-letter-pager secret verify gemini
+./ops/pager/red-letter-pager secret history gemini
+```
 
-The **Overview** shows source health and permission counts. Open **Feeds**, search for a publisher and press Enter to inspect its approval basis, authorized article and image hosts and last polling state. Use `b` to approve a newly cleared direct publisher and enter its exact hosts, or `e` to modify an individual permission or polling interval. The `full+rss` label indicates a full-page source with a corroborative RSS fallback. `p` marks the selected feed due for the next scan. `a` polls all enabled feeds immediately.
+The active profile is `openrouter-gemini-free`. The editor uses the free
+OpenRouter route and the writer and reviewer use Gemini. The [model setup](model-setup.md)
+explains the local limits and provider billing checks. Feed permissions are
+independent and should be updated only after confirming the relevant grants.
 
-The **Models** view shows the built-in system prompt in the details for each role's `_INSTRUCTIONS` setting. Press Enter to read the prompt and `e` to change the additional live instructions. The [writer system prompt](../backend/prompts/writer.txt) defines the newsroom lead, reporting depth, attribution and the structured paragraph evidence contract.
+Production registers 270 endpoints, including 46 discovery aggregators.
+Successful polling is spaced at 60-minute intervals, with failure backoff and
+Retry-After respected. Check `edition explain` and `analytics status` for
+missing desks, waiting evidence, reviews and quota deferrals. The target of 100
+stories depends on eligible sources and successful review.
 
-In **Newsroom**, press `g` to select assignments, snapshots, drafts, reviews or model calls. Use `/` to filter the table and Enter to inspect an individual record. In **Editions**, review the current and next issues. A complete, reviewed issue is activated automatically at the scheduled UTC boundary in publish mode.
-
-Viewer, editor and administrator tokens have different capabilities, and expire between 1 and 720 hours after issue. The restricted console account uses SSH public-key authentication plus a token prompt and a forced administration command; it has no Docker or general shell access. The SSH owner can issue and revoke tokens and inspect database records. Keep the owner key and delegated tokens private.
-
-## Pipeline and maintenance
-
-The production registry starts with 270 endpoints on a fixed hourly successful poll interval. It records owner-confirmed full-page retrieval, editorial synthesis and image permissions for 224 direct publisher endpoints. The 46 aggregator feeds supply discovery signals. Previously cleared publisher feed summaries remain available as explicitly labelled corroboration if full-page retrieval is unavailable. Production requires full-page or publisher API evidence for every article. Source access controls, item-specific image grants, attribution and contextual image metadata still apply. Backoff and Retry-After may delay individual polls. Embedded discovery and clustering can run before an editorial key is present.
-
-Check the Overview and Newsroom views to determine whether an issue is missing a section, waiting for evidence, awaiting review, staged or published. Free model budgets can delay work until the next window. Shadow mode keeps review private. Publish mode enables verified scheduled and correction publication.
-
-Monitor container health, disk usage, memory, Azure free allowance and OpenRouter model-call usage. Back up both database and media volumes regularly. The production image can be rolled back to a previous release, although schema changes may require a compatible application version and tested backup. The release runner retains the current release, recent rollback candidates and any pinned release. See [Release and recovery](release-recovery.md) before changing release state.
+Monitor container health, disk usage, Azure allowance and model usage. Daily
+encrypted backups currently remain on the VM unless copied separately.
+[Release and recovery](release-recovery.md) describes backup, restore and
+rollback procedures.

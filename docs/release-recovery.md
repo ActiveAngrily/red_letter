@@ -204,11 +204,14 @@ configuration, actual image, database schema, health and ingress before
 clearing the journal. It does not repair the service itself. Re-enable the
 timer only after resolving the incident and choosing the intended pin.
 
-## Remaining operational prerequisites
+## Operational checks
 
-This repository does not establish that a production backup, off-VM copy,
-restore drill, branch protection, immutable-release setting or host
-bootstrap has occurred. Complete those checks before enabling the new
-runner. An externally reachable monitor and data/evidence retention require
-separate operational configuration. A host-only health check cannot detect
-a fully unavailable VM.
+The production host runner and daily encrypted backup timer are enabled on the
+existing VM. Encrypted backup copies have been verified and restored in an
+isolated environment. Keep a separate, securely stored copy of the backup
+recipient identity and rehearse owner recovery periodically.
+
+Automatic off-VM copies, external alert delivery and retention policies require
+separate configuration. A host-only health check cannot detect a fully
+unavailable VM. Verify branch protection and immutable-release settings in the
+repository settings when changing the release process.
