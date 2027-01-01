@@ -1071,6 +1071,84 @@ fn context_hash(sources: &[Value]) -> String {
     )
 }
 
+// Some providers return a paragraph number as the target. Normalize only
+// representations whose text and supplied evidence pass the full claim check.
+fn normalize_writer_draft(draft: Value, sources: &[Value]) -> Value {
+    let normalize = || -> Result<Value> {
+        let mut candidate = draft.clone();
+        let count = arr(&candidate["paragraphs"])?.len();
+        let claims = candidate["claims"]
+            .as_array_mut()
+            .context("Missing claims")?;
+        let mut citations: Vec<Vec<(String, Vec<String>)>> = vec![Vec::new(); count];
+        for claim in claims {
+            let number = claim["target"].as_u64().or_else(|| {
+                claim["target"].as_str().and_then(|s| {
+                    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                        s.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(n) = number {
+                ensure!(n > 0 && n <= count as u64, "Invalid claim paragraph");
+                ensure!(
+                    claim["paragraph"].is_null() || claim["paragraph"].as_u64() == Some(n),
+                    "Conflicting claim paragraph"
+                );
+                claim["target"] = json!("paragraph");
+                claim["paragraph"] = json!(n);
+            }
+            if claim["target"] != "paragraph" {
+                continue;
+            }
+            let n = claim["paragraph"]
+                .as_u64()
+                .context("Missing claim paragraph")?;
+            ensure!(n > 0 && n <= count as u64, "Invalid claim paragraph");
+            let entries = &mut citations[n as usize - 1];
+            for reference in arr(&claim["evidence"])? {
+                let snapshot = text(&reference["snapshotId"], 128)?;
+                let blocks = strings(&reference["blockIds"], 12)?;
+                if let Some((_, existing)) = entries.iter_mut().find(|(s, _)| s == &snapshot) {
+                    for block in blocks {
+                        if !existing.contains(&block) {
+                            existing.push(block);
+                        }
+                    }
+                } else {
+                    entries.push((snapshot, blocks));
+                }
+            }
+        }
+        let paragraphs = candidate["paragraphs"]
+            .as_array_mut()
+            .context("Missing paragraphs")?;
+        for (paragraph, entries) in paragraphs.iter_mut().zip(citations) {
+            for reference in arr(&paragraph["evidence"])? {
+                let snapshot = text(&reference["snapshotId"], 128)?;
+                let blocks = strings(&reference["blockIds"], 12)?;
+                ensure!(
+                    entries
+                        .iter()
+                        .any(|(s, used)| s == &snapshot && blocks.iter().all(|b| used.contains(b))),
+                    "Paragraph cites evidence absent from its claims"
+                );
+            }
+            paragraph["evidence"] = json!(
+                entries
+                    .iter()
+                    .map(|(snapshot, blocks)| { json!({"snapshotId":snapshot,"blockIds":blocks}) })
+                    .collect::<Vec<_>>()
+            );
+        }
+        check_claims(&candidate, sources)?;
+        Ok(candidate)
+    };
+    normalize().unwrap_or(draft)
+}
+
 // Every published character belongs to an ordered claim segment. Each segment
 // points to blocks actually included in the writer and reviewer context.
 fn check_claims(draft: &Value, sources: &[Value]) -> Result<()> {
@@ -1996,9 +2074,12 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
             ))
             .fetch_all(pool)
             .await?;
-            previous
-                .into_iter()
-                .find(|(_, raw)| check_draft(raw, &commission, &sources).is_ok())
+            previous.into_iter().find_map(|(call, raw)| {
+                let raw = normalize_writer_draft(raw, &sources);
+                check_draft(&raw, &commission, &sources)
+                    .is_ok()
+                    .then_some((call, raw))
+            })
         } else {
             None
         };
@@ -2030,6 +2111,7 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
             .await?;
             return Ok(());
         }
+        raw = normalize_writer_draft(raw, &sources);
         let checked = match check_draft(&raw, &commission, &sources) {
             Ok(c) => c,
             Err(error) => {
@@ -2730,7 +2812,11 @@ async fn inventory(
     }
     Ok(out)
 }
-fn check_layout(groups: &Value, inventory: &[InventoryItem]) -> Result<HashSet<String>> {
+fn check_layout(
+    groups: &Value,
+    inventory: &[InventoryItem],
+    allow_partial: bool,
+) -> Result<HashSet<String>> {
     let object = groups.as_object().context("Missing edition groups")?;
     ensure!(
         object.len() == SECTIONS.len() && SECTIONS.iter().all(|s| object.contains_key(*s)),
@@ -2743,8 +2829,14 @@ fn check_layout(groups: &Value, inventory: &[InventoryItem]) -> Result<HashSet<S
     let mut references = HashSet::new();
     for section in SECTIONS {
         let groups = arr(&object[section])?;
+        let unfilled = section != "frontpage"
+            && !inventory.iter().any(|item| {
+                item.article["sectionSlugs"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s == section))
+            });
         ensure!(
-            !groups.is_empty() && groups.len() <= 12,
+            (!groups.is_empty() || (allow_partial && unfilled)) && groups.len() <= 12,
             "Invalid section groups"
         );
         let mut group_ids = HashSet::new();
@@ -2834,9 +2926,7 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
         .take(360)
         .map(|i| i.article["id"].clone())
         .collect();
-        if !ids.is_empty() {
-            result.insert(section.into(), edition_groups(section, &ids));
-        }
+        result.insert(section.into(), edition_groups(section, &ids));
     }
     let ordered = distinct_inventory(ordered);
     let mut lead = Vec::new();
@@ -2892,9 +2982,7 @@ fn fallback_layout(inventory: &[InventoryItem]) -> Value {
         lead = vec![first];
         lead.extend(reordered);
     }
-    if !lead.is_empty() {
-        result.insert("frontpage".into(), edition_groups("lead", &lead));
-    }
+    result.insert("frontpage".into(), edition_groups("lead", &lead));
     Value::Object(result)
 }
 async fn stage_at(
@@ -2902,15 +2990,12 @@ async fn stage_at(
     edition_slot: DateTime<Utc>,
     mut launch_cutoff: Option<DateTime<Utc>>,
 ) -> Result<Value> {
-    // A cold launch may use approved evidence obtained during the current
-    // slot. All seven desks and all normal evidence checks remain required.
-    if launch_cutoff.is_none() && edition_slot == slot(Utc::now()) {
-        let has_edition: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editions)")
-            .fetch_one(pool)
-            .await?;
-        if !has_edition {
-            launch_cutoff = Some(Utc::now());
-        }
+    // A cold launch may use approved evidence obtained during the current slot.
+    let has_edition: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editions)")
+        .fetch_one(pool)
+        .await?;
+    if launch_cutoff.is_none() && edition_slot == slot(Utc::now()) && !has_edition {
+        launch_cutoff = Some(Utc::now());
     }
     let occupied: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editions WHERE scheduled_at=$1)")
@@ -2985,7 +3070,11 @@ async fn stage_at(
         })
         .collect();
     let edition_id = issue_id(edition_slot);
-    if !missing.is_empty() {
+    let allow_partial = !has_edition
+        && launch_cutoff.is_some()
+        && edition_slot == slot(Utc::now())
+        && !unique.is_empty();
+    if !missing.is_empty() && !allow_partial {
         let mut tx = publication::locked(pool)
             .await
             .map_err(|e| anyhow::anyhow!("Publication lock: {}", e.1["message"]))?;
@@ -3039,7 +3128,9 @@ async fn stage_at(
     if prior.as_ref().is_some_and(|(state, detail)| {
         state == "staged"
             && detail["inventoryHash"] == fingerprint
-            && (!priority_layout || detail["layoutSource"] == "priority")
+            && (!priority_layout
+                || detail["layoutSource"] == "priority"
+                || (allow_partial && detail["layoutSource"] == "launch"))
     }) && publication::staged_bundle_valid(pool, edition_slot)
         .await
         .map_err(|e| anyhow::anyhow!("Stage validation: {}", e.1["message"]))?
@@ -3048,12 +3139,15 @@ async fn stage_at(
     }
     let input = json!({"role":"edition","editionSlot":timestamp(edition_slot),"cutoff":timestamp(cutoff),
         "inventory":cards,"sections":SECTIONS});
-    let (groups, source, layout_call) = if priority_layout {
+    let (groups, source, layout_call) = if allow_partial && !missing.is_empty() {
+        (fallback_layout(&inventory), "launch", None)
+    } else if priority_layout {
         (fallback_layout(&inventory), "priority", None)
     } else {
         match model::call_tracked(pool, "edition", None, &input).await {
             Ok((response, call))
-                if check_layout(&response["groupsBySection"], &inventory).is_ok() =>
+                if check_layout(&response["groupsBySection"], &inventory, allow_partial)
+                    .is_ok() =>
             {
                 (response["groupsBySection"].clone(), "model", Some(call))
             }
@@ -3065,7 +3159,7 @@ async fn stage_at(
             Err(_) => (fallback_layout(&inventory), "fallback", None),
         }
     };
-    let references = check_layout(&groups, &inventory)?;
+    let references = check_layout(&groups, &inventory, allow_partial)?;
     let edition =
         json!({"id":edition_id,"scheduledAt":timestamp(edition_slot),"groupsBySection":groups});
     let edition = Contract::new(true)?
@@ -3542,7 +3636,7 @@ mod tests {
             priority: 100-i as i32,
         }).collect();
         let layout = fallback_layout(&items);
-        check_layout(&layout, &items).unwrap();
+        check_layout(&layout, &items, false).unwrap();
         let front: Vec<_> = layout["frontpage"]
             .as_array()
             .unwrap()
@@ -3614,6 +3708,70 @@ mod tests {
         );
         let checked = check_draft(&draft, &commission, &packs).unwrap();
         assert_eq!(checked.source_order, vec!["ss1", "ss2"]);
+        let mut offered = packs.clone();
+        offered[0]["blocks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"b3","text":"Additional information."}));
+        let mut alternate = draft.clone();
+        alternate["claims"][2]["target"] = json!(1);
+        alternate["claims"][2]["paragraph"] = Value::Null;
+        alternate["claims"][2]["evidence"][0]["blockIds"] = json!(["b1", "b3"]);
+        alternate["claims"][3]["target"] = json!("2");
+        alternate["claims"][3]["paragraph"] = Value::Null;
+        assert!(check_draft(&alternate, &commission, &offered).is_err());
+        let normalized = normalize_writer_draft(alternate.clone(), &offered);
+        assert_eq!(
+            normalized["paragraphs"][0]["evidence"][0]["blockIds"],
+            json!(["b1", "b3"])
+        );
+        assert!(check_draft(&normalized, &commission, &offered).is_ok());
+        alternate["claims"][2]["evidence"][0]["blockIds"] = json!(["b1", "unoffered"]);
+        assert!(
+            check_draft(
+                &normalize_writer_draft(alternate.clone(), &offered),
+                &commission,
+                &offered
+            )
+            .is_err()
+        );
+        alternate["claims"][2]["evidence"][0]["blockIds"] = json!(["b1"]);
+        alternate["claims"][2]["paragraph"] = json!(2);
+        assert!(
+            check_draft(
+                &normalize_writer_draft(alternate, &offered),
+                &commission,
+                &offered
+            )
+            .is_err()
+        );
+        let mut extra = draft.clone();
+        extra["paragraphs"][0]["evidence"][0]["blockIds"] = json!(["b1", "b3"]);
+        assert!(
+            check_draft(
+                &normalize_writer_draft(extra, &offered),
+                &commission,
+                &offered
+            )
+            .is_err()
+        );
+        let mut missing = draft.clone();
+        missing["paragraphs"][0]["evidence"] = json!([]);
+        assert!(
+            check_draft(
+                &normalize_writer_draft(missing, &offered),
+                &commission,
+                &offered
+            )
+            .is_ok()
+        );
+        let mut pair = draft.clone();
+        pair["claims"][2]["evidence"] = json!([
+            {"snapshotId":"ss2","blockIds":["b2"]},{"snapshotId":"ss1","blockIds":["b1"]}
+        ]);
+        let pair = normalize_writer_draft(pair, &offered);
+        assert_eq!(pair["paragraphs"][0]["evidence"][0]["snapshotId"], "ss2");
+        assert!(check_draft(&pair, &commission, &offered).is_ok());
         let mut reordered = draft.clone();
         reordered["paragraphs"][0]["evidence"] = json!([
             {"snapshotId":"ss2","blockIds":["b2"]},{"snapshotId":"ss1","blockIds":["b1"]}
@@ -3679,11 +3837,20 @@ mod tests {
             priority: 1,
         }];
         let groups = fallback_layout(&items);
-        assert!(check_layout(&groups, &items).is_err());
+        assert!(check_layout(&groups, &items, false).is_err());
+        assert!(check_layout(&groups, &items, true).is_ok());
+        assert_eq!(groups["india"], json!([]));
+        let mut no_lead = groups.clone();
+        no_lead["frontpage"] = json!([]);
+        assert!(check_layout(&no_lead, &items, true).is_err());
+        let mut missing_key = groups.clone();
+        missing_key.as_object_mut().unwrap().remove("india");
+        assert!(check_layout(&missing_key, &items, true).is_err());
         let mut all = serde_json::Map::new();
         for section in SECTIONS {
             all.insert(section.into(), json!([{"id":section,"articleIds":["a"]}]));
         }
-        assert!(check_layout(&Value::Object(all), &items).is_err());
+        assert!(check_layout(&Value::Object(all.clone()), &items, false).is_err());
+        assert!(check_layout(&Value::Object(all), &items, true).is_err());
     }
 }

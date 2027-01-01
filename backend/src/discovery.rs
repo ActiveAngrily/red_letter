@@ -1893,6 +1893,42 @@ pub async fn cluster(pool: &PgPool) -> Result<Value> {
     result
 }
 
+// Rank and validate each current snapshot in one pass. Fetch the report JSON
+// only for the selected clusters after the limit has been applied.
+const EDITOR_CLUSTERS_QUERY: &str = "
+    WITH recent AS MATERIALIZED (
+        SELECT c.id, c.current_snapshot_id, c.last_activity_at
+        FROM discovery_clusters c
+        WHERE c.last_activity_at > now() - ($1::bigint * interval '1 hour')
+          AND c.current_snapshot_id IS NOT NULL
+          AND c.current_snapshot_id <> ALL($4::text[])
+    ), ranked AS MATERIALIZED (
+        SELECT c.id, c.current_snapshot_id, c.last_activity_at,
+               count(DISTINCT COALESCE(r.report->>'independenceGroup', lower(r.report->>'publisher')))
+                   FILTER (WHERE r.report->>'sourceId' = ANY($3::text[])) AS source_count
+        FROM recent c
+        JOIN discovery_snapshot_reports r ON r.snapshot_id = c.current_snapshot_id
+        JOIN feed_reports f ON f.id = r.report_id
+        GROUP BY c.id, c.current_snapshot_id, c.last_activity_at
+        HAVING bool_or(r.report->>'sourceId' = ANY($3::text[]))
+           AND bool_and(f.embedding_allowed
+               AND r.metadata_hash IS NOT DISTINCT FROM f.metadata_hash
+               AND r.report->>'publicReuse' IS NOT DISTINCT FROM f.public_reuse::text
+               AND r.report->>'synthesisAllowed' IS NOT DISTINCT FROM f.synthesis_allowed::text
+               AND r.report->>'independenceGroup' IS NOT DISTINCT FROM f.independence_group
+               AND r.report->>'syndicationGroup' IS NOT DISTINCT FROM f.syndication_group)
+        ORDER BY source_count DESC, c.last_activity_at DESC, c.id
+        LIMIT $2
+    )
+    SELECT jsonb_build_object(
+        'id',c.id,'snapshotId',s.id,'version',s.version,'headline',s.headline,'summary',s.description,
+        'section',s.section,'lastActivityAt',s.last_activity_at,'publisherCount',s.publisher_count,
+        'independentCount',s.independent_count,'possibleDuplicates',s.possible_duplicates,
+        'reports',COALESCE((SELECT jsonb_agg(r.report ORDER BY r.position)
+                          FROM discovery_snapshot_reports r WHERE r.snapshot_id=s.id),'[]'::jsonb))
+    FROM ranked c JOIN discovery_cluster_snapshots s ON s.id=c.current_snapshot_id
+    ORDER BY c.source_count DESC,c.last_activity_at DESC,c.id";
+
 pub async fn clusters_for_editor(
     pool: &PgPool,
     limit: i64,
@@ -1904,36 +1940,120 @@ pub async fn clusters_for_editor(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(72)
         .clamp(12, 168);
-    let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object(
-             'id',c.id,'snapshotId',s.id,'version',s.version,'headline',s.headline,'summary',s.description,
-             'section',s.section,'lastActivityAt',s.last_activity_at,'publisherCount',s.publisher_count,
-             'independentCount',s.independent_count,'possibleDuplicates',s.possible_duplicates,
-             'reports',COALESCE((SELECT jsonb_agg(r.report ORDER BY r.position)
-                               FROM discovery_snapshot_reports r WHERE r.snapshot_id=s.id),'[]'::jsonb))
-         FROM discovery_clusters c JOIN discovery_cluster_snapshots s ON s.id=c.current_snapshot_id
-         WHERE c.last_activity_at > now() - ($1::bigint * interval '1 hour')
-           AND NOT EXISTS (SELECT 1 FROM discovery_snapshot_reports sr JOIN feed_reports f ON f.id=sr.report_id
-                           WHERE sr.snapshot_id=s.id AND (NOT f.embedding_allowed
-                             OR sr.metadata_hash IS DISTINCT FROM f.metadata_hash
-                             OR sr.report->>'publicReuse' IS DISTINCT FROM f.public_reuse::text
-                             OR sr.report->>'synthesisAllowed' IS DISTINCT FROM f.synthesis_allowed::text
-                             OR sr.report->>'independenceGroup' IS DISTINCT FROM f.independence_group
-                             OR sr.report->>'syndicationGroup' IS DISTINCT FROM f.syndication_group))
-           AND s.id <> ALL($4::text[])
-           AND EXISTS (SELECT 1 FROM discovery_snapshot_reports candidate
-                       WHERE candidate.snapshot_id=s.id
-                         AND candidate.report->>'sourceId' = ANY($3::text[]))
-         ORDER BY (SELECT count(DISTINCT COALESCE(r.report->>'independenceGroup',lower(r.report->>'publisher')))
-             FROM discovery_snapshot_reports r WHERE r.snapshot_id=s.id AND r.report->>'sourceId'=ANY($3::text[])) DESC,
-             c.last_activity_at DESC,c.id LIMIT $2"
-    ).bind(hours).bind(limit).bind(sources).bind(considered).fetch_all(pool).await?;
+    let rows: Vec<Value> = sqlx::query_scalar(EDITOR_CLUSTERS_QUERY)
+        .bind(hours)
+        .bind(limit)
+        .bind(sources)
+        .bind(considered)
+        .fetch_all(pool)
+        .await?;
     Ok(rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::Connection;
+
+    // Run only against an explicitly supplied disposable PostgreSQL database.
+    // All fixture tables are temporary and scoped to a rolled-back transaction.
+    #[tokio::test]
+    #[ignore = "requires TEST_EDITOR_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn editor_query_matches_previous_query() -> Result<()> {
+        let url =
+            std::env::var("TEST_EDITOR_DATABASE_URL").context("set TEST_EDITOR_DATABASE_URL")?;
+        let mut conn = PgConnection::connect(&url).await?;
+        let mut tx = conn.begin().await?;
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE discovery_clusters (
+                id text PRIMARY KEY, current_snapshot_id text, last_activity_at timestamptz);
+             CREATE TEMP TABLE discovery_cluster_snapshots (
+                id text PRIMARY KEY, version integer, headline text, description text, section text,
+                last_activity_at timestamptz, publisher_count integer, independent_count integer,
+                possible_duplicates boolean);
+             CREATE TEMP TABLE feed_reports (
+                id text PRIMARY KEY, metadata_hash text, embedding_allowed boolean,
+                public_reuse boolean, synthesis_allowed boolean, independence_group text, syndication_group text);
+             CREATE TEMP TABLE discovery_snapshot_reports (
+                snapshot_id text, report_id text, position integer, metadata_hash text, report jsonb);
+             SET LOCAL search_path = pg_temp, pg_catalog;
+             INSERT INTO discovery_clusters
+               SELECT 'c' || n, CASE WHEN n=8 THEN NULL ELSE 's' || n END,
+                 now() - CASE WHEN n=7 THEN interval '100 hours' ELSE interval '1 hour' * n END
+               FROM generate_series(1,8) n;
+             INSERT INTO discovery_cluster_snapshots
+               SELECT 's' || n, 1, 'Headline ' || n, NULL, 'world', now(), 2, 2, false
+               FROM generate_series(1,8) n;
+             INSERT INTO feed_reports
+               SELECT 'r' || n, 'hash', n<>5 AND n<>12, true, false,
+                 CASE WHEN n=3 THEN NULL ELSE 'g' || n END, NULL
+               FROM generate_series(1,12) n;
+             INSERT INTO discovery_snapshot_reports
+               SELECT 's' || n, 'r' || n, 0, CASE WHEN n=6 THEN 'old' ELSE 'hash' END,
+                 jsonb_build_object('sourceId', CASE WHEN n=4 THEN 'other' ELSE 'source' END,
+                    'publisher','Publisher', 'independenceGroup', CASE WHEN n=3 THEN NULL ELSE 'g' || n END,
+                    'publicReuse',true,'synthesisAllowed',false)
+               FROM generate_series(1,8) n;
+             INSERT INTO discovery_snapshot_reports VALUES
+               ('s1','r9',1,'hash','{\"sourceId\":\"source\",\"publisher\":\"Second\",\"independenceGroup\":\"g9\",\"publicReuse\":true,\"synthesisAllowed\":false}'),
+               ('s2','r10',1,'hash','{\"sourceId\":\"other\",\"publisher\":\"Other\",\"independenceGroup\":\"g10\",\"publicReuse\":true,\"synthesisAllowed\":false}'),
+               ('s4','r11',1,'old','{\"sourceId\":\"other\",\"publisher\":\"Other\",\"independenceGroup\":\"g11\",\"publicReuse\":true,\"synthesisAllowed\":false}'),
+               ('s3','r12',1,'hash','{\"sourceId\":\"other\",\"publisher\":\"Other\",\"independenceGroup\":\"g12\",\"publicReuse\":true,\"synthesisAllowed\":false}');"
+        ).execute(&mut *tx).await?;
+        const PREVIOUS_QUERY: &str = "
+            SELECT jsonb_build_object(
+                'id',c.id,'snapshotId',s.id,'version',s.version,'headline',s.headline,'summary',s.description,
+                'section',s.section,'lastActivityAt',s.last_activity_at,'publisherCount',s.publisher_count,
+                'independentCount',s.independent_count,'possibleDuplicates',s.possible_duplicates,
+                'reports',COALESCE((SELECT jsonb_agg(r.report ORDER BY r.position)
+                                  FROM discovery_snapshot_reports r WHERE r.snapshot_id=s.id),'[]'::jsonb))
+            FROM discovery_clusters c JOIN discovery_cluster_snapshots s ON s.id=c.current_snapshot_id
+            WHERE c.last_activity_at > now() - ($1::bigint * interval '1 hour')
+              AND NOT EXISTS (SELECT 1 FROM discovery_snapshot_reports sr JOIN feed_reports f ON f.id=sr.report_id
+                              WHERE sr.snapshot_id=s.id AND (NOT f.embedding_allowed
+                                OR sr.metadata_hash IS DISTINCT FROM f.metadata_hash
+                                OR sr.report->>'publicReuse' IS DISTINCT FROM f.public_reuse::text
+                                OR sr.report->>'synthesisAllowed' IS DISTINCT FROM f.synthesis_allowed::text
+                                OR sr.report->>'independenceGroup' IS DISTINCT FROM f.independence_group
+                                OR sr.report->>'syndicationGroup' IS DISTINCT FROM f.syndication_group))
+              AND s.id <> ALL($4::text[])
+              AND EXISTS (SELECT 1 FROM discovery_snapshot_reports candidate
+                          WHERE candidate.snapshot_id=s.id AND candidate.report->>'sourceId'=ANY($3::text[]))
+            ORDER BY (SELECT count(DISTINCT COALESCE(r.report->>'independenceGroup',lower(r.report->>'publisher')))
+                      FROM discovery_snapshot_reports r WHERE r.snapshot_id=s.id AND r.report->>'sourceId'=ANY($3::text[])) DESC,
+                     c.last_activity_at DESC,c.id LIMIT $2";
+        for (hours, limit, sources, considered) in [
+            (72_i64, 500_i64, vec!["source".to_owned()], vec![]),
+            (72, 1, vec!["source".to_owned()], vec![]),
+            (
+                72,
+                500,
+                vec!["source".to_owned(), "other".to_owned()],
+                vec!["s1".to_owned()],
+            ),
+            (12, 500, vec!["other".to_owned()], vec![]),
+            (72, 500, vec![], vec![]),
+            (72, 0, vec!["source".to_owned()], vec![]),
+        ] {
+            let previous: Vec<Value> = sqlx::query_scalar(PREVIOUS_QUERY)
+                .bind(hours)
+                .bind(limit)
+                .bind(&sources)
+                .bind(&considered)
+                .fetch_all(&mut *tx)
+                .await?;
+            let current: Vec<Value> = sqlx::query_scalar(EDITOR_CLUSTERS_QUERY)
+                .bind(hours)
+                .bind(limit)
+                .bind(&sources)
+                .bind(&considered)
+                .fetch_all(&mut *tx)
+                .await?;
+            assert_eq!(current, previous);
+        }
+        tx.rollback().await?;
+        Ok(())
+    }
     fn story(headline: &str, hours: i64) -> Story {
         let time = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
             .unwrap()
