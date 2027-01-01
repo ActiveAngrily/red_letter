@@ -318,6 +318,40 @@ fn validate_decision(d: &Value, candidate: &Value, cutoff: DateTime<Utc>) -> Res
         "primaryReportId":primary.as_ref().map(|p|&p.0),"primaryClaimType":primary.as_ref().map(|p|&p.1)}),
     ))
 }
+// Rank retrieval prospects only. A past full article can never stand in
+// for the current article, independent sourcing or a fresh review.
+async fn body_history(pool: &PgPool) -> Result<HashMap<String, bool>> {
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "WITH recent AS (
+            SELECT DISTINCT ON (report_id) source_id,report_id,retrieval_method
+            FROM source_snapshots
+            WHERE fetched_at > now() - interval '72 hours' AND completeness='complete'
+              AND body_model_allowed AND article_evidence_allowed
+            ORDER BY report_id,fetched_at DESC,id DESC
+         )
+         SELECT source_id,bool_or(retrieval_method IN ('static_html','publisher_api'))
+         FROM recent GROUP BY source_id HAVING count(*)>=3 OR bool_or(retrieval_method IN ('static_html','publisher_api'))",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+fn evidence_priority(candidate: &Value, history: &HashMap<String, bool>) -> u8 {
+    let mut rank = 2;
+    for report in candidate["reports"].as_array().into_iter().flatten() {
+        if report["eligibleForArticle"] != true {
+            continue;
+        }
+        match report["sourceId"].as_str().and_then(|s| history.get(s)) {
+            Some(true) => return 0,
+            None => rank = 1,
+            Some(false) => {}
+        }
+    }
+    rank
+}
+
 fn balanced_editor_candidates(
     mut available: Vec<(bool, Value)>,
     counts: &HashMap<String, i64>,
@@ -447,7 +481,20 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
             break;
         }
     }
-    let candidates = balanced_editor_candidates(available, &counts, limit);
+    // Keep desk balancing and independent corroboration ahead of this tie-break.
+    // Unknown publishers still get a chance before repeatedly brief-only mixes.
+    let history = body_history(pool).await?;
+    available.sort_by_cached_key(|(_, candidate)| evidence_priority(candidate, &history));
+    let mut candidates = balanced_editor_candidates(available, &counts, limit);
+    for candidate in &mut candidates {
+        if let Some(reports) = candidate["reports"].as_array_mut() {
+            for report in reports {
+                if let Some(full) = report["sourceId"].as_str().and_then(|id| history.get(id)) {
+                    report["recentFullPageSuccess"] = json!(full);
+                }
+            }
+        }
+    }
     if candidates.is_empty() {
         return Ok(json!({"state":"no_candidates","editionSlot":timestamp(edition_slot)}));
     }
@@ -3657,6 +3704,23 @@ mod tests {
     fn report(id: &str, source: &str, group: &str, syndication: Option<&str>) -> Value {
         json!({"id":id,"sourceId":source,"independenceGroup":group,"syndicationGroup":syndication})
     }
+    #[test]
+    fn evidence_history_is_only_a_tiebreaker_among_eligible_reports() {
+        let history = HashMap::from([("full".to_owned(), true), ("brief".to_owned(), false)]);
+        let candidate = |source: &str, allowed: bool| json!({"reports":[
+            {"sourceId":"brief","eligibleForArticle":true},
+            {"sourceId":source,"eligibleForArticle":allowed}
+        ]});
+        assert_eq!(evidence_priority(&candidate("full", true), &history), 0);
+        assert_eq!(evidence_priority(&candidate("new", true), &history), 1);
+        assert_eq!(evidence_priority(&candidate("full", false), &history), 2);
+        assert_eq!(evidence_priority(&candidate("brief", true), &history), 2);
+        assert_eq!(independent_count(&[
+            report("one", "hindustantimes-india", "ht-media", None),
+            report("two", "livemint-economy", "ht-media", None),
+        ]), 1);
+    }
+
     #[test]
     fn editor_batch_prioritizes_independent_underrepresented_desks() {
         let candidates = vec![

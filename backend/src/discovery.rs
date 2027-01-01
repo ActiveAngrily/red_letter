@@ -387,6 +387,16 @@ async fn claim_endpoint(
     Ok((claimed, states))
 }
 
+fn poll_delay(source: &str, minutes: i64, fixed: bool, code: Option<&str>, retry: Option<i64>) -> i64 {
+    if code == Some("host_backoff") {
+        // No request was sent. Resume after the shared host deadline, spreading
+        // the waiting endpoints over two scans instead of retrying all at once.
+        return retry.unwrap_or(30).max(30) + poll_jitter(source, 60);
+    }
+    let jitter = if fixed { 0 } else { poll_jitter(source, minutes) };
+    (minutes * 60 + jitter).max(retry.unwrap_or(0))
+}
+
 async fn save_poll_result(
     pool: &PgPool,
     outcome: feeds::PollResult,
@@ -455,20 +465,23 @@ async fn save_poll_result(
         Err(_) if outcome.error_code == Some("host_backoff") => ("error", 0, 0, prior),
         Err(_) => ("error", 0, 0, prior.saturating_add(1).min(20)),
     };
+    let fixed = crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL")
+        .is_some_and(|v| v == "true");
     let interval = next_interval(
         outcome.poll_minutes,
         outcome.min_poll_minutes,
         count,
         added,
         failures,
-        crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL")
-            .is_some_and(|v| v == "true"),
+        fixed,
     );
-    let fixed = crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL")
-        .is_some_and(|v| v == "true");
-    let jitter = if fixed { 0 } else { poll_jitter(&outcome.source_id, interval) };
-    let delay = (interval * 60 + jitter)
-        .max(outcome.retry_after_seconds.unwrap_or(0));
+    let delay = poll_delay(
+        &outcome.source_id,
+        interval,
+        fixed,
+        outcome.error_code,
+        outcome.retry_after_seconds,
+    );
     let next = outcome.completed_at + Duration::seconds(delay);
     crate::analytics::record_poll(
         &mut tx,
@@ -2120,6 +2133,17 @@ mod tests {
             syndication_group: None,
         }
     }
+    #[test]
+    fn host_deferral_respects_retry_after_without_losing_a_full_poll_cycle() {
+        for key in ["in", "nz", "gb", "us", "za"] {
+            let wait = poll_delay(key, 15, true, Some("host_backoff"), Some(120));
+            assert!((120..180).contains(&wait));
+            assert_eq!(poll_delay(key, 15, true, None, None), 900);
+            assert_eq!(poll_delay(key, 15, true, Some("http_429"), Some(2400)), 2400);
+            assert!(poll_delay(key, 15, true, Some("host_backoff"), Some(3600)) >= 3600);
+        }
+    }
+
     #[test]
     fn same_event_requires_context_and_recency() {
         let a = story("India central bank cuts interest rates", 0);

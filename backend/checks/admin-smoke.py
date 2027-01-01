@@ -103,10 +103,11 @@ def main():
             ),
         )
         overview = call("overview")["feeds"]
-        assert overview["registered"] == 270
-        assert overview["fullEvidence"] == 224
-        assert overview["ownerApproved"] == 224
-        assert overview["discoveryOnly"] == 46
+        registered = len(json.loads((ROOT / "backend/config/feeds/production.json").read_text()))
+        assert overview["registered"] == registered
+        assert overview["fullEvidence"] == 278
+        assert overview["ownerApproved"] == 278
+        assert overview["discoveryOnly"] == 58
         assert "inverted pyramid" in next(
             x for x in call("settings") if x["key"] == "RED_LETTER_WRITER_INSTRUCTIONS"
         )["systemPrompt"]
@@ -119,8 +120,8 @@ def main():
         }
         entry["poll_minutes"] = 90
         assert call("feed_save", id=entry["id"], entry=entry, enabled=True)["saved"]
-        assert call("feed_disable", id=entry["id"])["active"] == 269
-        assert call("feed_enable", id=entry["id"])["active"] == 270
+        assert call("feed_disable", id=entry["id"])["active"] == registered - 1
+        assert call("feed_enable", id=entry["id"])["active"] == registered
         assert call("feed_reset", id=entry["id"])["saved"]
         new = {
             "id": "admin-smoke-feed",
@@ -131,9 +132,9 @@ def main():
             "embedding_allowed": False,
         }
         assert (
-            call("feed_save", id=new["id"], entry=new, enabled=False)["active"] == 270
+            call("feed_save", id=new["id"], entry=new, enabled=False)["active"] == registered
         )
-        assert call("feed_reset", id=new["id"])["active"] == 270
+        assert call("feed_reset", id=new["id"])["active"] == registered
         call("setting_set", key="RED_LETTER_EDITOR_TARGET", value=75)
         assert (
             next(x for x in call("settings") if x["key"] == "RED_LETTER_EDITOR_TARGET")[
@@ -194,7 +195,10 @@ def main():
             report = call("analytics_dump", hours=hours)
             assert report["complete"] and report["windowHours"] == hours
             assert len(report["timeline"]) == buckets
-            assert report["feedHealth"]["registered"] == 270
+            assert report["feedHealth"]["registered"] == registered
+            assert isinstance(report["evidenceHolds"], list)
+            assert isinstance(report["publisherPages"], list)
+            assert report["feedHealth"]["hostBackoff"] == 0
             assert report["paused"]["MODEL"] is True
             assert report["modelDeferrals"][0]["reason_code"] == "daily_limit"
             assert sum(bucket["counts"].get("model_deferrals", 0) for bucket in report["timeline"]) == 1

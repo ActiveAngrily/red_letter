@@ -591,7 +591,8 @@ fn classify_feed_error(error: &anyhow::Error) -> &'static str {
         if message.contains("parse rss or atom xml") || message.contains("nonstandard entity") {
             return "invalid_xml";
         }
-        if message.contains("feed must") || message.contains("feed contains") {
+        if message.contains("feed must") || message.contains("feed contains")
+            || message.contains("not an rss or atom feed") || message.contains("not a complete feed") {
             return "invalid_feed";
         }
     }
@@ -954,6 +955,30 @@ fn check_xml_attributes(tag: &BytesStart<'_>) -> Result<()> {
 }
 
 fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
+    use std::io::Read;
+
+    // Some publishers send gzip even on an identity request. Bound both
+    // representations and validate the gzip checksum before parsing any items.
+    ensure!(xml.len() <= MAX_BYTES, "Feed XML exceeds the size limit");
+    let mut decoded = Vec::new();
+    let xml = if xml.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::MultiGzDecoder::new(xml)
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut decoded)
+            .context("Parse RSS or Atom XML: invalid gzip stream")?;
+        decoded.as_slice()
+    } else {
+        xml
+    };
+    let start = xml.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(xml.len());
+    let first = &xml[start..];
+    ensure!(!first.is_empty(), "Feed contains no response body");
+    for tag in [b"<!doctype html".as_slice(), b"<html", b"<script"] {
+        ensure!(
+            !first.get(..tag.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag)),
+            "Feed contains an HTML landing page"
+        );
+    }
     ensure!(xml.len() <= MAX_BYTES, "Feed XML exceeds the size limit");
     let mut reader = Reader::from_reader(xml);
     let mut depth = 0_usize;
@@ -1282,6 +1307,29 @@ mod tests {
         ] {
             assert!(parse_feed(xml.as_bytes(), &source()).is_err());
         }
+    }
+
+    #[test]
+    fn compressed_feeds_keep_xml_limits_and_validate_the_entire_stream() {
+        use std::io::Write;
+        fn compressed(bytes: &[u8]) -> Vec<u8> {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+        let xml = b"<rss><channel><item><title>New research published today</title><link>https://example.org/story</link></item></channel></rss>";
+        let mut bytes = compressed(xml);
+        assert_eq!(parse_feed(&bytes, &source()).unwrap().len(), 1);
+        bytes.pop();
+        assert!(parse_feed(&bytes, &source()).is_err());
+        let mut bomb = compressed(xml);
+        bomb.extend(compressed(&vec![b' '; MAX_BYTES]));
+        let error = parse_feed(&bomb, &source()).unwrap_err();
+        assert_eq!(classify_feed_error(&error), "oversized");
+        for bad in [b"".as_slice(), b"  <script>test</script>", b"<html><body/></html>"] {
+            assert_eq!(classify_feed_error(&parse_feed(bad, &source()).unwrap_err()), "invalid_feed");
+        }
+        assert!(parse_feed(b"<!DOCTYPE HTML><html><body>Landing page</body></html>", &source()).is_err());
     }
 
     #[test]

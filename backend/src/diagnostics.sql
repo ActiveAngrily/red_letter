@@ -46,20 +46,49 @@ feed_claims AS (
     FROM feed_claim_events
     GROUP BY outcome
 ),
+evidence_holds AS (
+    SELECT v.edition_slot, v.assignment_id, v.version,
+           count(*) FILTER (WHERE s.outcome IN ('usable','usable_alternate')) AS usable,
+           count(*) FILTER (WHERE s.outcome IN ('usable','usable_alternate')
+                 AND p.retrieval_method IN ('static_html','publisher_api')) AS full_pages,
+           count(*) FILTER (WHERE s.outcome IN ('usable','usable_alternate')
+                 AND p.retrieval_method='publisher_feed') AS briefs
+    FROM newsroom_jobs j JOIN newsroom_assignment_versions v USING(assignment_id,version)
+    JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+    JOIN newsroom_assignment_sources s ON s.assignment_id=j.assignment_id AND s.version=j.version
+    LEFT JOIN source_snapshots p ON p.id=s.snapshot_id
+    WHERE v.status='held' AND j.state='held' AND j.kind='writer'
+      AND j.reason='Insufficient independent retrieved sources'
+    GROUP BY v.edition_slot,v.assignment_id,v.version
+),
+publisher_pages AS (
+    SELECT source_id, count(DISTINCT report_id) AS reports,
+           count(DISTINCT report_id) FILTER (WHERE retrieval_method IN ('static_html','publisher_api')) AS full_articles,
+           count(DISTINCT report_id) FILTER (WHERE retrieval_method='publisher_feed') AS feed_dispatches,
+           count(DISTINCT report_id) FILTER (WHERE http_metadata->>'pageUnavailable'='incomplete') AS incomplete,
+           count(DISTINCT report_id) FILTER (WHERE http_metadata->>'pageUnavailable'='restricted') AS restricted,
+           count(DISTINCT report_id) FILTER (WHERE http_metadata->>'pageUnavailable'='crawler_disallowed') AS crawler_disallowed
+    FROM source_snapshots,bounds WHERE fetched_at>=since AND fetched_at<now()
+      AND source_id=ANY($3::text[]) GROUP BY source_id
+),
 active_feeds AS (
     SELECT f.id AS source_id, h.state, h.consecutive_failures, h.succeeded_at,
+           CASE WHEN h.error_code IN ('timeout','http_5xx','http_4xx','http_error','redirect',
+                  'request_error','oversized','invalid_xml','invalid_feed','source_error','http_429','host_backoff','dns_timeout','unsafe_address')
+                THEN h.error_code END AS current_reason,
            h.poll_interval_minutes, j.due_at, j.lease_until
     FROM jsonb_to_recordset($2::jsonb) AS f(id text,url text)
     LEFT JOIN feed_poll_jobs j ON j.source_id=f.id AND j.feed_url=f.url
     LEFT JOIN feed_health h ON h.source_id=f.id AND h.feed_url=f.url
 ),
 feed_failures AS (
-    SELECT source_id, count(*) AS errors, max(started_at) AS last_error
+    SELECT source_id, count(*) AS errors, max(started_at) AS last_error,
+           (array_agg(reason ORDER BY started_at DESC))[1] AS last_reason
     FROM polls WHERE outcome='error' GROUP BY source_id
 ),
 feed_problems AS (
-    SELECT a.source_id, a.state, a.consecutive_failures, a.succeeded_at, a.due_at,
-           coalesce(f.errors,0) AS errors, f.last_error
+    SELECT a.source_id, a.state, a.current_reason, a.consecutive_failures, a.succeeded_at, a.due_at,
+           coalesce(f.errors,0) AS errors, f.last_error, f.last_reason
     FROM active_feeds a LEFT JOIN feed_failures f USING(source_id)
     WHERE a.source_id=ANY($3::text[]) AND (f.errors>0 OR a.state='error'
           OR a.state IS NULL OR a.due_at<now()-interval '15 minutes')
@@ -317,7 +346,8 @@ SELECT jsonb_build_object(
     'feedHealth',(SELECT jsonb_build_object('registered',count(*),
         'unpolled',count(*) FILTER (WHERE state IS NULL),
         'healthy',count(*) FILTER (WHERE state='ok'),
-        'failing',count(*) FILTER (WHERE state='error'),
+        'failing',count(*) FILTER (WHERE state='error' AND current_reason IS DISTINCT FROM 'host_backoff'),
+        'hostBackoff',count(*) FILTER (WHERE state='error' AND current_reason='host_backoff'),
         'repeatedFailures',count(*) FILTER (WHERE consecutive_failures>=3),
         'overdue',count(*) FILTER (WHERE due_at<now()-interval '15 minutes' AND lease_until IS NULL),
         'interval15Minutes',count(*) FILTER (WHERE poll_interval_minutes=15 AND state='ok'),
@@ -326,6 +356,14 @@ SELECT jsonb_build_object(
     'jobs',coalesce((SELECT jsonb_agg(j ORDER BY kind,state) FROM jobs j),'[]'),
     'attempts',coalesce((SELECT jsonb_agg(a ORDER BY outcome) FROM attempts a),'[]'),
     'jobReasons',coalesce((SELECT jsonb_agg(r ORDER BY state,reason) FROM job_reasons r WHERE reason IS NOT NULL),'[]'),
+    'evidenceHolds',coalesce((SELECT jsonb_agg(h ORDER BY edition_slot DESC) FROM (
+        SELECT edition_slot, count(*) AS held,
+               count(*) FILTER (WHERE usable=0) AS no_usable_reports,
+               count(*) FILTER (WHERE usable=1) AS one_usable_report,
+               count(*) FILTER (WHERE usable>=2 AND full_pages=0 AND briefs=usable) AS briefs_only,
+               count(*) FILTER (WHERE usable>=2 AND full_pages>0) AS review_independence
+        FROM evidence_holds GROUP BY edition_slot ORDER BY edition_slot DESC LIMIT 14) h),'[]'),
+    'publisherPages',coalesce((SELECT jsonb_agg(p ORDER BY reports DESC,source_id) FROM publisher_pages p),'[]'),
     'heldJobs',coalesce((SELECT jsonb_agg(j) FROM (
         SELECT key,kind,state,updated_at FROM newsroom_jobs WHERE state='held'
           AND key ~ '^writer:assign_[a-f0-9]{32}:[0-9]+$' ORDER BY updated_at DESC LIMIT 50) j),'[]'),

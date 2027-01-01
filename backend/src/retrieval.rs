@@ -28,6 +28,15 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 const EXTRACT_VERSION: &str = "reader-dom-2";
+const SCOPED_VERSION: &str = "reader-dom-3";
+
+fn publisher_body(host: Option<&str>) -> Option<&'static str> {
+    match host {
+        Some("www.hindustantimes.com") => Some(".articleDetail .taboola-readmore .listElements .artContent"),
+        Some("www.livemint.com") => Some(".storyBox .taboola-readmore .storyContent"),
+        _ => None,
+    }
+}
 const MAX_PAGE: usize = 4 * 1024 * 1024;
 const MAX_IMAGE: usize = 8 * 1024 * 1024;
 const MAX_IMAGES: usize = 8;
@@ -1517,11 +1526,33 @@ fn extract_html(html: &str, base: &Url, report_title: &str) -> Result<Extracted>
     if pib_release_id(base).is_some() {
         return extract_pib_release(&doc, base, report_title, title);
     }
+    // These publishers wrap their public story body in a recommendation widget.
+    // Select only the body inside the wrapper. Keep the widget and surrounding
+    // author cards out of the evidence, including when the article is a preview.
     let mut chosen = None;
+    if let Some(body) = publisher_body(base.host_str()) {
+        let scope = selector(body);
+        let mut roots = doc.select(&scope);
+        if let Some(root) = roots.next() {
+            let blocks = extract_blocks(root);
+            if roots.next().is_some() || !quality(&blocks)
+                || root.ancestors().filter_map(ElementRef::wrap).any(|ancestor| {
+                    attr(ancestor, "hidden").is_some() || attr(ancestor, "aria-hidden") == Some("true")
+                        || matches!(ancestor.value().name(), "template" | "noscript" | "aside" | "nav" | "footer")
+                })
+            {
+                return Err(failure("incomplete"));
+            }
+            chosen = Some((root, blocks));
+        }
+    }
     for selectors in [
         "article,[itemprop=articleBody],.article-body,.story-body,.entry-content,.article__body",
         "main,[role=main]",
     ] {
+        if chosen.is_some() {
+            break;
+        }
         let best = doc
             .select(&selector(selectors))
             .filter(|e| !excluded(*e))
@@ -2340,6 +2371,11 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
     }
     let original = Url::parse(&report.url).map_err(|_| failure("unsafe_url"))?;
     validate_url(&original, &policy.article_hosts)?;
+    let extractor = if publisher_body(original.host_str()).is_some() {
+        SCOPED_VERSION
+    } else {
+        EXTRACT_VERSION
+    };
     let report_hash = report_hash(&report);
     if !fresh && policy.max_age_seconds > 0 {
         // Inspect the newest version first. Never fall back to an older success
@@ -2359,7 +2395,7 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
                   AND o.observed_at > latest.last_verified_at AND o.outcome NOT IN ('cache_hit','fetched'))
               AND last_verified_at > now() - $4 * interval '1 second'"
         ).bind(&report.id).bind(&report_hash).bind(&policy.version).bind(policy.max_age_seconds as f64)
-            .bind(EXTRACT_VERSION).fetch_optional(pool).await?;
+            .bind(extractor).fetch_optional(pool).await?;
         if let Some(id) = existing {
             observe(pool, &report.id, Some(&id), "cache_hit", None, json!({})).await?;
             return snapshot_pack(pool, &id, &policy).await;
@@ -2481,7 +2517,7 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
     let version_hash = hash(json!({"bodyHash":body_hash,"canonical":canonical.as_str(),"title":extracted.title,
         "author":extracted.author,"language":extracted.language,"published":extracted.published,
         "modified":extracted.modified,"pictures":pictures,"policy":policy.version,"report":report_hash,
-        "extractor":EXTRACT_VERSION}).to_string());
+        "extractor":extractor}).to_string());
     let id = stable_id("ss", &[&report.id, &version_hash]);
     sqlx::query(
         "INSERT INTO source_snapshots(id,report_id,source_id,publisher,requested_url,canonical_url,fetched_url,title,
@@ -2492,7 +2528,7 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
     ).bind(&id).bind(&report.id).bind(&report.source).bind(&report.publisher).bind(original.as_str())
         .bind(canonical.as_str()).bind(fetched_url.as_str()).bind(&extracted.title).bind(&extracted.author)
         .bind(&extracted.language).bind(extracted.published.or(report.published)).bind(extracted.modified)
-        .bind(&method).bind(EXTRACT_VERSION).bind(http).bind(json!(blocks)).bind(&body_hash)
+        .bind(&method).bind(extractor).bind(http).bind(json!(blocks)).bind(&body_hash)
         .bind(&version_hash).bind(&report_hash).bind(&policy.version).bind(policy.body_model || policy.brief)
         .bind(policy.article_evidence || policy.brief).bind(&policy.text_version).execute(pool).await?;
     save_pictures(pool, &id, &canonical, &prepared).await?;
@@ -2516,9 +2552,9 @@ async fn retrieve_inner(pool: &PgPool, report_id: &str, fresh: bool) -> Result<V
 pub async fn load_snapshot(pool: &PgPool, snapshot_id: &str) -> Result<Value> {
     let row = sqlx::query(
         "SELECT source_id,canonical_url,policy_version,text_authorization_version,body_model_allowed,images_discovered
-        FROM source_snapshots WHERE id=$1 AND completeness='complete' AND extraction_version=$2 AND images_discovered",
+        FROM source_snapshots WHERE id=$1 AND completeness='complete' AND extraction_version IN ($2,$3) AND images_discovered",
     )
-    .bind(snapshot_id).bind(EXTRACT_VERSION)
+    .bind(snapshot_id).bind(EXTRACT_VERSION).bind(SCOPED_VERSION)
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| failure("unknown_snapshot"))?;
@@ -3407,6 +3443,31 @@ mod tests {
             Url::parse("https://www.pib.gov.in/PressReleaseIframePage.aspx?PRID=2356883&lang=1")
                 .unwrap();
         assert!(pib_release_id(&hindi).is_none());
+    }
+
+    #[test]
+    fn publisher_body_excludes_widgets_and_still_requires_complete_public_text() {
+        let headline = "Transport authority approves a new rail line";
+        for (host, outer, middle, body) in [
+            ("www.hindustantimes.com", "articleDetail", "listElements", "artContent"),
+            ("www.livemint.com", "storyBox", "container", "storyContent"),
+        ] {
+            let url = Url::parse(&format!("https://{host}/transport")).unwrap();
+            let prose = "The board approved the line on Friday. Engineers will inspect the crossings before the first service begins. ".repeat(6);
+            let html = format!(r#"<h1>{headline}</h1><main><div class="{outer}"><div class="taboola-readmore"><div class="{middle}"><div class="{body}"><p>{prose}</p><div class="related-content"><p>Ad copy</p></div><p>{prose}</p></div></div></div></div><aside><p>Author biography</p></aside></main>"#);
+            let result = extract_html(&html, &url, headline).unwrap();
+            assert_eq!(result.blocks.len(), 2);
+            assert!(result.blocks.iter().all(|b| b.text == prose.trim()));
+            for invalid in [
+                html.replace(&prose, "Short teaser"),
+                html.replace(&prose, "Subscribe to continue reading"),
+                html.replace("<main>", "<main hidden>"),
+                html.replace("<main>", "<main data-paywall>"),
+                html.replace("<main>", "<link rel='canonical' href='/other'><main>"),
+            ] {
+                assert!(extract_html(&invalid, &url, headline).is_err());
+            }
+        }
     }
 
     #[test]

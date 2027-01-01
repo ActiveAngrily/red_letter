@@ -386,7 +386,7 @@ def view_request(view, transport):
                "Operations": "host_status", "Config": "settings", "Data": "tables"}
     if view == "Analytics":
         value = diagnostics(transport, 168)
-        return {key: value[key] for key in ("issues", "generatedAt", "feedHealth", "publication", "quotas",
+        return {key: value[key] for key in ("issues", "generatedAt", "feedHealth", "publication", "evidenceHolds", "publisherPages", "quotas",
             "leases", "database", "server") if key in value} | value
     if view == "History":
         value = transport.request("table", table="admin_audit", limit=50)

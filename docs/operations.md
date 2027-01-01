@@ -88,11 +88,24 @@ The active profile is `gemini-free`. Gemini 3.8 Flash handles commissioning,
 with Gemini 3.5 Flash-Lite for writing and review and bounded Gemini fallbacks.
 See [model setup](model-setup.md) for quota safeguards and credential rotation.
 
-Production registers 270 endpoints, including 46 discovery aggregators.
+Production registers 336 endpoints, including 58 discovery-only endpoints.
 Successful polling is spaced at 15-minute intervals, with failure backoff and
 Retry-After respected. Check `edition explain` and `analytics status` for
 missing desks, waiting evidence, reviews and quota deferrals. The target of 100
 stories depends on eligible sources and successful review.
+
+The registry includes additional desk-specific feeds from approved publishers
+and discovery feeds from PBS NewsHour, Euronews, India Today, News18 and Firstpost.
+Feeds from the same publisher or ownership group count as one source of
+independent evidence. The newsroom requires its usual evidence and review gates.
+Five Bing topic queries now use narrower searches, and compressed RSS such as
+UN News is decoded within the existing response size limit. RBI, the two EIA
+feeds, Indian Express and ESPN were still inaccessible during the production
+feed audit. Their endpoints retain adaptive failure backoff.
+
+Check `evidenceHolds` and `publisherPages` in an analytics report before
+retrying held writer assignments. These show which holds have only brief
+evidence and which publishers regularly return incomplete or restricted pages.
 
 Monitor container health, disk usage, Azure allowance and model usage. Daily
 encrypted backups currently remain on the VM unless copied separately.
