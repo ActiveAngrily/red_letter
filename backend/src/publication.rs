@@ -1,6 +1,7 @@
 use crate::{
     ApiResult, LOCK_ID, Problem, SECTIONS,
     contract::Contract,
+    coverage::Coverage,
     reader::{articles, ids, valid_id},
     slot, timestamp, utc,
 };
@@ -406,31 +407,71 @@ fn validate(command: Command, data: &Value) -> ApiResult<()> {
     Ok(())
 }
 
-// Empty desks are permitted only for the first published edition. Call this
-// under the publisher lock at staging and activation, so a partial plan cannot
-// become a later edition if another publication wins the race.
-async fn validate_desk_coverage(db: &mut PgConnection, data: &Value) -> ApiResult<()> {
+fn complete_desk_coverage(data: &Value) -> ApiResult<bool> {
     let groups = data["groupsBySection"]
         .as_object()
         .ok_or_else(Problem::invalid)?;
-    let complete = SECTIONS.iter().all(|section| {
+    Ok(SECTIONS.iter().all(|section| {
         groups
             .get(*section)
             .and_then(Value::as_array)
             .is_some_and(|g| !g.is_empty())
-    });
-    if complete {
-        return Ok(());
-    }
-    let has_edition: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editions)")
-        .fetch_one(&mut *db)
-        .await?;
-    if has_edition {
+    }))
+}
+
+// Validate under the publisher lock at staging and activation. Future slots
+// always need every desk, including on the first edition.
+fn validate_desk_coverage(data: &Value, now: DateTime<Utc>) -> ApiResult<()> {
+    if !complete_desk_coverage(data)? && utc(&data["scheduledAt"])? != slot(now) {
         return Err(Problem::conflict(
-            "Every desk must be represented after the first edition.",
+            "Every desk must be represented when staging a future edition.",
         ));
     }
     Ok(())
+}
+
+// A new identifier alone is insufficient when an approved draft covers a
+// recently published story. Existing identifiers never count as new, even
+// when the proposed draft is a revision or the public article was withdrawn.
+fn distinct_new_coverage(candidates: &[&Value], published: &[(String, Value, bool)]) -> bool {
+    let existing_ids: HashSet<_> = published.iter().map(|(id, _, _)| id.as_str()).collect();
+    let recent: Vec<_> = published
+        .iter()
+        .filter(|(_, _, recent)| *recent)
+        .map(|(_, article, _)| Coverage::new(article))
+        .collect();
+    candidates.iter().any(|article| {
+        if !article["id"]
+            .as_str()
+            .is_some_and(|id| !existing_ids.contains(id))
+        {
+            return false;
+        }
+        let signature = Coverage::new(article);
+        !recent.iter().any(|other| signature.same_as(other))
+    })
+}
+
+pub(crate) async fn has_new_coverage(
+    db: &mut PgConnection,
+    candidates: &[&Value],
+    now: DateTime<Utc>,
+) -> ApiResult<bool> {
+    let ids: Vec<_> = candidates.iter().filter_map(|a| a["id"].as_str()).collect();
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let published: Vec<(String, Value, bool)> = sqlx::query_as(
+        "SELECT id, content, withdrawal IS NULL AND
+           (content->>'updatedAt')::timestamptz > $2::timestamptz - interval '3 days' AS recent
+         FROM articles WHERE id = ANY($1) OR (withdrawal IS NULL AND
+           (content->>'updatedAt')::timestamptz > $2::timestamptz - interval '3 days')",
+    )
+    .bind(ids)
+    .bind(now)
+    .fetch_all(db)
+    .await?;
+    Ok(distinct_new_coverage(candidates, &published))
 }
 
 async fn exists(db: &mut PgConnection, query: &str, id: &str) -> ApiResult<bool> {
@@ -1128,8 +1169,8 @@ async fn activate_at(
             "This edition identifier already represents another publication.",
         ));
     }
-    validate_desk_coverage(db, data).await?;
     let now = Utc::now();
+    validate_desk_coverage(data, now)?;
     if scheduled != slot(now) {
         return Err(Problem::conflict(
             "Only the current 00:00 or 12:00 UTC slot can be published.",
@@ -1159,7 +1200,7 @@ async fn activate_at(
 
 pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool> {
     validate(Command::Stage, data)?;
-    validate_desk_coverage(db, data).await?;
+    validate_desk_coverage(data, Utc::now())?;
     let scheduled = utc(&data["scheduledAt"])?;
     let current = slot(Utc::now());
     if ![current, current + Duration::hours(12)].contains(&scheduled) {
@@ -1167,6 +1208,9 @@ pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool
             "Stage an edition for the current or next UTC slot.",
         ));
     }
+    // Direct staging has no private evidence overlay. Validate every public
+    // reference against the same slot cutoff used on activation.
+    validate_references(db, data, &HashMap::new(), scheduled).await?;
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM editions WHERE scheduled_at = $1)",
     )
@@ -1303,7 +1347,7 @@ async fn preview_bundle(
     cutoff: DateTime<Utc>,
 ) -> ApiResult<Vec<BundleEntry>> {
     validate(Command::Stage, edition)?;
-    validate_desk_coverage(db, edition).await?;
+    validate_desk_coverage(edition, now)?;
     let referenced: HashSet<_> = edition["groupsBySection"]
         .as_object()
         .ok_or_else(Problem::invalid)?
@@ -1329,6 +1373,14 @@ async fn preview_bundle(
         let article = &entry.article;
         overlay.insert(id.to_owned(), (article.clone(), entry.evidence.at));
         prepared.push(entry);
+    }
+    // Recheck under the publisher lock, including on activation. An article
+    // may have been published since the newsroom prepared the plan.
+    let candidates: Vec<_> = prepared.iter().map(|entry| &entry.article).collect();
+    if !has_new_coverage(db, &candidates, now).await? {
+        return Err(Problem::conflict(
+            "An edition needs a newly approved distinct private article.",
+        ));
     }
     validate_references(db, edition, &overlay, cutoff).await?;
     Ok(prepared)
@@ -1553,6 +1605,11 @@ pub(crate) async fn stage_bundle(
         .as_ref()
         .is_some_and(|(content, saved)| content == &edition && saved.as_ref() == Some(&bundle))
     {
+        // An exact published replay performs no writes. Its articles are no
+        // longer new, so the pre-publication coverage check does not apply.
+        if published {
+            return Ok(true);
+        }
         if scheduled < slot(Utc::now()) && !published {
             return Err(Problem::conflict("This edition slot has expired."));
         }
@@ -1859,6 +1916,13 @@ pub(crate) async fn staged_bundle_valid(
     scheduled: DateTime<Utc>,
 ) -> ApiResult<bool> {
     let mut db = locked(pool).await?;
+    staged_bundle_valid_in(&mut db, scheduled).await
+}
+
+pub(crate) async fn staged_bundle_valid_in(
+    db: &mut PgConnection,
+    scheduled: DateTime<Utc>,
+) -> ApiResult<bool> {
     let row: Option<(Value, Option<Value>)> =
         sqlx::query_as("SELECT content,bundle FROM staged_editions WHERE scheduled_at=$1")
             .bind(scheduled)
@@ -1888,7 +1952,7 @@ pub(crate) async fn staged_bundle_valid(
         .iter()
         .map(|value| bundle_entry(&contract, value))
         .collect::<ApiResult<Vec<_>>>()?;
-    match preview_bundle(&mut db, &edition, &entries, Utc::now(), cutoff).await {
+    match preview_bundle(db, &edition, &entries, Utc::now(), cutoff).await {
         Ok(_) => Ok(true),
         Err(error) if error.0 == StatusCode::CONFLICT => Ok(false),
         Err(error) => Err(error),
@@ -2196,7 +2260,7 @@ mod tests {
     }
 
     #[test]
-    fn first_edition_can_have_empty_desks_but_requires_a_front_page() {
+    fn current_edition_can_have_empty_desks_but_requires_a_front_page() {
         let groups: serde_json::Map<_, _> = SECTIONS
             .iter()
             .map(|section| {
@@ -2237,5 +2301,93 @@ mod tests {
                 .is_err()
         );
         assert!(validate(Command::Stage, &empty_group).is_err());
+    }
+
+    #[test]
+    fn partial_desk_coverage_is_limited_to_the_current_slot() {
+        let now = "2026-12-01T04:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let groups: serde_json::Map<_, _> = SECTIONS
+            .iter()
+            .map(|section| {
+                let groups = if *section == "frontpage" {
+                    json!([{"id":"lead","articleIds":["story-1"]}])
+                } else {
+                    json!([])
+                };
+                (section.to_string(), groups)
+            })
+            .collect();
+        let mut edition =
+            json!({"id":"issue-1","scheduledAt":"2026-12-01T00:00:00Z","groupsBySection":groups});
+        assert!(validate_desk_coverage(&edition, now).is_ok());
+        edition["scheduledAt"] = json!("2026-12-01T12:00:00Z");
+        assert!(validate_desk_coverage(&edition, now).is_err());
+        edition["scheduledAt"] = json!("2026-11-30T12:00:00Z");
+        assert!(validate_desk_coverage(&edition, now).is_err());
+        for section in SECTIONS {
+            edition["groupsBySection"][section] = json!([{"id":section,"articleIds":["story-1"]}]);
+        }
+        edition["scheduledAt"] = json!("2026-12-01T12:00:00Z");
+        assert!(validate_desk_coverage(&edition, now).is_ok());
+    }
+
+    #[test]
+    fn new_coverage_excludes_existing_ids_and_recent_duplicate_stories() {
+        let old = json!({"id":"old","headline":"Court approves national election challenge","kind":"news"});
+        let duplicate = json!({"id":"copy","headline":"Court approves national election challenge","kind":"news"});
+        let new = json!({"id":"new","headline":"Researchers map ocean temperatures near Antarctica","kind":"news"});
+        let published = vec![("old".into(), old.clone(), true)];
+        assert!(!distinct_new_coverage(&[], &published));
+        assert!(!distinct_new_coverage(&[&old, &duplicate], &published));
+        assert!(distinct_new_coverage(&[&duplicate, &new], &published));
+        let historical = vec![("old".into(), old.clone(), false)];
+        assert!(!distinct_new_coverage(&[&old], &historical));
+        assert!(distinct_new_coverage(&[&duplicate], &historical));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PUBLICATION_DATABASE_URL pointing to a disposable database"]
+    async fn new_coverage_checks_published_rows() -> anyhow::Result<()> {
+        use sqlx::Connection;
+        let url = std::env::var("TEST_PUBLICATION_DATABASE_URL")?;
+        let mut conn = PgConnection::connect(&url).await?;
+        let name: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&mut conn)
+            .await?;
+        anyhow::ensure!(
+            disposable_database(&name),
+            "A disposable test database is required"
+        );
+        let mut tx = conn.begin().await?;
+        sqlx::query("CREATE TEMP TABLE articles (id text PRIMARY KEY, content jsonb, withdrawal jsonb) ON COMMIT DROP")
+            .execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL search_path = pg_temp, pg_catalog")
+            .execute(&mut *tx)
+            .await?;
+        let now = Utc::now();
+        let old = json!({"id":"old","headline":"Court approves national election challenge","kind":"news","updatedAt":timestamp(now)});
+        sqlx::query("INSERT INTO articles(id,content) VALUES($1,$2)")
+            .bind("old")
+            .bind(&old)
+            .execute(&mut *tx)
+            .await?;
+        let duplicate = json!({"id":"copy","headline":"Court approves national election challenge","kind":"news"});
+        let new = json!({"id":"new","headline":"Researchers map ocean temperatures near Antarctica","kind":"news"});
+        assert!(
+            !has_new_coverage(&mut tx, &[&old, &duplicate], now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            has_new_coverage(&mut tx, &[&duplicate, &new], now)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE articles SET withdrawal='{}'::jsonb WHERE id='old'")
+            .execute(&mut *tx)
+            .await?;
+        assert!(!has_new_coverage(&mut tx, &[&old], now).await.unwrap());
+        tx.rollback().await?;
+        Ok(())
     }
 }
