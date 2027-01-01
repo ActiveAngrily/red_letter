@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 loader = importlib.machinery.SourceFileLoader("release_runner", str(ROOT / "ops/deploy-release.sh"))
@@ -83,6 +84,21 @@ class ReleaseStateTests(unittest.TestCase):
     def update_new(self, item):
         self.new = item
         release.atomic_json(self.runner.catalog / f"{NEW}.json", item)
+
+    def test_running_check_requests_pid_for_docker_top(self):
+        runner = release.Runner(Path(self.temp.name))
+        def command(args, **kwargs):
+            if args[:2] == ["docker", "inspect"]:
+                return "healthy" if "Health" in args[3] else self.old["image"]["id"]
+            if args[:2] == ["docker", "top"]:
+                self.assertIn("pid", args[-1])
+                return "PID COMMAND\n1 red-letter scheduler\n2 red-letter newsroom-worker"
+            return ""
+        with patch.object(runner, "container", return_value="container"), \
+             patch.object(runner, "image_id", return_value=self.old["image"]["id"]), \
+             patch.object(runner, "schema_names", return_value=["001_initial.sql"]), \
+             patch.object(release, "run_command", side_effect=command):
+            self.assertEqual(runner.verify_running(self.old), MIGRATIONS)
 
     def test_schema_change_requires_fresh_complete_backup_for_current_release(self):
         directory = Path(self.temp.name) / "backup"

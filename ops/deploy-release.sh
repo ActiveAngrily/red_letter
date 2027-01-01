@@ -309,7 +309,7 @@ class Runner:
                               if names == [item["name"] for item in schema]), None)
         if actual_schema is None:
             raise ReleaseError("Database migration names do not match the catalog")
-        processes = run_command(["docker", "top", container, "-eo", "args"])
+        processes = run_command(["docker", "top", container, "-eo", "pid,args"])
         if "red-letter scheduler" not in processes or "red-letter newsroom-worker" not in processes:
             raise ReleaseError("Scheduler or newsroom worker process is missing")
         run_command(["docker", "exec", container, "red-letter", "probe", "http://127.0.0.1:8080/ready"], timeout=30)
