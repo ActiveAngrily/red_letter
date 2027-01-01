@@ -69,9 +69,11 @@ Enter for details, `/` to search, `r` to refresh, `:` for the command prompt and
 ./ops/pager/red-letter-pager vm shell
 ```
 
-The VM shell uses the SSH account's existing privileges. For Azure commands on
-that VM, open `vm azure-shell` and authenticate with `az login --use-device-code`
-when prompted by the CLI. Azure permissions follow the signed-in account.
+The VM shell uses the SSH account's existing privileges. Use the locally
+installed Azure CLI through Pager for Azure administration, with `az login`
+and browser-based MFA on the workstation. The `vm azure-shell` command is
+available if Azure CLI has been separately installed and authenticated on
+the VM. Azure permissions follow the signed-in account.
 
 ## Credentials and pipeline controls
 

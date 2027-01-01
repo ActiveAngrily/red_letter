@@ -62,6 +62,10 @@ device address remains stable across changes in the workstation's public
 IP. If the private network requires reauthentication, complete it with the
 owner's account.
 
+Check the server's device-key expiry periodically with
+`ssh red-letter-prod 'tailscale status --json' | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["KeyExpiry"])'`.
+Renew the server before expiry through the owner's Tailscale account.
+
 The temporary public SSH rule can remain defined in the disabled (Deny)
 state for emergency recovery. Pager verifies a private SSH connection, its
 VPN interface address and the Azure VM identity before closing the rule.
@@ -132,7 +136,8 @@ red-letter-pager azure -- vm list --output table
 
 `vm shell` opens a normal SSH session with the account's existing privileges.
 `azure` runs the locally installed Azure CLI with your existing login and
-permissions. Use `az login` yourself when the CLI requires authentication.
+permissions. Use `az login` and complete the browser-based MFA flow when
+the CLI requires authentication.
 If Azure CLI is installed on the VM and separately authenticated,
 `red-letter-pager vm azure-shell` opens a VM shell for those commands.
 Azure access and Docker access are powerful host privileges. Use the shell
@@ -141,11 +146,12 @@ only for deliberate operations.
 `access repair` temporarily opens an existing single-address SSH NSG rule
 for the specified public IPv4 address. It also supports a disabled (Deny)
 rule. `access close` restores that rule to Deny after verifying the private
-connection. Supply the subscription through the active Azure CLI context
+connection. If the second private check fails, Pager attempts to restore
+the prior single-address rule. Supply the subscription through the active Azure CLI context
 and confirm the displayed VM, NSG and address.
 
 ```sh
-az login --use-device-code
+az login
 red-letter-pager access repair --resource-group <resource-group> \
   --vm <vm-name> --nsg <nsg-name> --rule TemporarySetupSSH --ip <current-public-ip>
 red-letter-pager --host red-letter-recovery doctor
