@@ -35,6 +35,8 @@ cleanup() {
     "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
     rm -rf "$scratch"
   else
+    "${compose[@]}" ps -a >&2 || true
+    "${compose[@]}" logs --no-color --tail 60 migrate reader publisher >&2 || true
     echo "Disposable smoke project: $project. Fixture directory: $scratch" >&2
     echo "Remove with: docker compose -p $project --profile news down --volumes" >&2
   fi
@@ -42,6 +44,9 @@ cleanup() {
 trap cleanup EXIT
 
 python3 backend/checks/newsroom-fixture.py prepare "$scratch"
+# These files are synthetic and are bind-mounted into unprivileged containers.
+chmod a+r "$scratch/feeds.json"
+chmod -R a+rX "$scratch/media"
 python3 backend/checks/newsroom-fixture.py serve 0 > "$scratch/model.port" &
 model_pid=$!
 for _ in $(seq 1 50); do
@@ -217,6 +222,10 @@ curl -fsS "$reader/v1/editions/current" |
 world_id=$(db -Atc "SELECT id FROM articles WHERE content->'sectionSlugs' ? 'world'")
 india_id=$(db -Atc "SELECT id FROM articles WHERE content->'sectionSlugs' ? 'india'")
 curl -fsS "$reader/v1/articles/$world_id" > "$scratch/world.json"
+junk_id=missing-fixture
+curl -fsS "$reader/v1/article-cards?ids=$world_id,$india_id,$junk_id" |
+  jq -e 'map(.status) == ["ok","ok","missing"] and
+         (all(.[]; (.card | has("bodyMarkdown") | not)))' > /dev/null
 jq -e '(.sources | length) == 2 and (.image.caption | length) > 0 and (.image.credit | length) > 0' "$scratch/world.json"
 world_image=$(jq -r '.image.url' "$scratch/world.json")
 india_image=$(curl -fsS "$reader/v1/articles/$india_id" | jq -r '.image.url')
@@ -254,6 +263,8 @@ curl -fsS -X PUT -H "Authorization: Bearer $publisher_token" -H 'Content-Type: a
   "$publisher/v1/publish/articles/$world_id/withdrawal" > /dev/null
 unset publisher_token
 [[ $(curl -sS -o /dev/null -w '%{http_code}' "$reader/v1/articles/$world_id") == 410 ]]
+curl -fsS "$reader/v1/article-cards?ids=$world_id,$india_id" |
+  jq -e 'map(.status) == ["withdrawn","ok"] and (.[0] | has("card") | not)' > /dev/null
 [[ $(curl -sS -o /dev/null -w '%{http_code}' "$world_image") == 404 ]]
 curl -fsS "$india_image" > /dev/null
 if [[ ${RED_LETTER_SMOKE_FRONTEND:-0} == 1 ]]; then

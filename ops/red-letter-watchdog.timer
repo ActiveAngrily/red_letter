@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Red Letter production readiness
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=red-letter-watchdog.service
+
+[Install]
+WantedBy=timers.target

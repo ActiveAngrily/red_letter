@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up Red Letter daily
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+Unit=red-letter-backup.service
+
+[Install]
+WantedBy=timers.target

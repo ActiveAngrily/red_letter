@@ -292,7 +292,7 @@ def model_response(input_data):
             {"snapshotId": source["snapshotId"], "blockIds": ["p2"]}
             for source in sources
         ]
-        return {
+        draft = {
             "headline": f"Latest report from {subject}",
             "summary": f"Two independent fictional reports cover the development involving {subject}.",
             "sections": [section],
@@ -312,8 +312,20 @@ def model_response(input_data):
             "heroImageId": images[0]["id"] if images else None,
             "inlineImages": [],
         }
+        draft["claims"] = [
+            {"id": "headline", "target": "headline", "text": draft["headline"], "evidence": first_evidence},
+            {"id": "summary", "target": "summary", "text": draft["summary"], "evidence": first_evidence},
+            *[{"id": f"paragraph-{index}", "target": "paragraph", "paragraph": index,
+               "text": paragraph["text"], "evidence": paragraph["evidence"]}
+              for index, paragraph in enumerate(draft["paragraphs"], 1)],
+        ]
+        return draft
     if role == "validator":
-        return {"decision": "approve", "reasons": [
+        return {"decision": "approve", "primaryScopeVerified": True, "claimDecisions": [
+            {"claimId": claim["id"], "decision": "support", "attributionVerified": True,
+             "reason": "The cited fictional fixture blocks support this claim."}
+            for claim in input_data["draft"]["claims"]
+        ], "reasons": [
             "The supplied fixture supports the timing, attribution and facts of this draft. "
             "Both independent accounts agree on the principal development and every cited "
             "paragraph is consistent with the evidence for this assignment."

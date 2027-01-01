@@ -53,9 +53,14 @@ def request(identity, known_hosts, action, **fields):
     if result.returncode:
         raise SystemExit("SSH administration failed. Check the identity and server address.")
     try:
-        return json.loads(result.stdout)
+        response = json.loads(result.stdout)
     except ValueError:
         raise SystemExit("Unexpected response from the administration console.") from None
+    if isinstance(response, dict) and "ok" in response and ("data" in response or "error" in response):
+        if not response["ok"]:
+            raise SystemExit(response.get("error", "Administration request failed."))
+        return response["data"]
+    return response
 
 
 def main():
@@ -81,7 +86,7 @@ def configure(args, known_hosts):
         del key
         if not profile.get("configured"):
             raise SystemExit("OpenRouter configuration failed.")
-        print(f"Configured {profile['model']} in {profile['mode']} mode.")
+        print(f"Replaced the verified {profile['model']} key. Model settings are unchanged.")
     result = request(args.i, known_hosts, "openrouter_verify")
     if not result.get("verified"):
         raise SystemExit("Key verification failed. Check the Models tab.")

@@ -7,10 +7,16 @@ services:
       dockerfile: Dockerfile
     init: true
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     stop_grace_period: 60s
     env_file:
       - .env.production
     environment:
+      RED_LETTER_ENVIRONMENT: production
       RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
       RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
       RED_LETTER_MEDIA_BASE_URL: https://redletter.page
@@ -20,7 +26,7 @@ services:
       RED_LETTER_EMBEDDING_PAUSED: "false"
       RED_LETTER_MODEL_PAUSED: "false"
       RED_LETTER_CLUSTER_SIMILARITY: "0.72"
-      RED_LETTER_MODEL_PROFILE: openrouter-nemotron-free
+      RED_LETTER_MODEL_PROFILE: openrouter-gemini-free
       RED_LETTER_MODEL_DAILY_CALLS: 48
       RED_LETTER_MODEL_TIMEOUT_SECONDS: 180
       RED_LETTER_EMBEDDING_MODEL: local/minilm-l6-v2
@@ -39,6 +45,7 @@ services:
     volumes:
       - database:/var/lib/postgresql/data
       - media:/var/lib/red-letter/media
+      - credentials:/var/lib/red-letter/credentials
       - ${RED_LETTER_PRODUCTION_FEEDS:-./feeds.production.json}:/etc/red-letter/feeds.json:ro
     ports:
       - "127.0.0.1:3000:3000"
@@ -50,3 +57,4 @@ services:
 volumes:
   database:
   media:
+  credentials:

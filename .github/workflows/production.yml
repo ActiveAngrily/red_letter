@@ -2,9 +2,9 @@ name: Production checks and release
 
 on:
   push:
-    branches: [prod]
+    branches: [staging, prod]
   pull_request:
-    branches: [prod]
+    branches: [staging, prod]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Verify production feed registry
         run: |
           python3 - <<'PY'
@@ -30,12 +30,24 @@ jobs:
               assert feed['poll_minutes'] == 60, feed['id']
               assert feed['min_poll_minutes'] == 60, feed['id']
           PY
-      - name: Check SSH console syntax
-        run: python3 -m py_compile ops/admin/redletter-admin.py
+      - name: Check administration and release tooling
+        run: |
+          python3 -m py_compile ops/admin/redletter-admin.py ops/deploy-release.sh ops/create-release-manifest.py \
+            ops/pager/red-letter-pager ops/pager/pager-gateway.py ops/host/backup.py ops/host/credential-bundle.py
+          bash -n ops/build-release.sh ops/test-release-image.sh
+          python3 -m unittest discover -s ops/tests -v
       - name: Build and test backend
         run: docker build --target test -f backend/Dockerfile -t red-letter-admin-tests:local .
       - name: Test administration database integration
         run: python3 backend/checks/admin-smoke.py
+      - name: Test newsroom and reader with disposable fixtures
+        run: |
+          set -euo pipefail
+          test ! -e .env
+          umask 077
+          trap 'rm -f .env' EXIT
+          docker run --rm --entrypoint /red-letter red-letter-admin-tests:local init-env > .env
+          RED_LETTER_SMOKE_FRONTEND=1 bash backend/checks/newsroom-smoke.sh
 
   frontend:
     runs-on: ubuntu-latest
@@ -43,16 +55,38 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run build
       - run: npm run test:integration
+
+  # Staging and PRs exercise the same build and isolated boot used by release.
+  candidate:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/prod'
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Build and test the candidate image
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: ops/build-release.sh "$RELEASE_SHA" "$RUNNER_TEMP/red-letter-release"
+      - name: Test declared additive upgrade and rollback
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+        run: |
+          python3 ops/test-release-compatibility.py --image "red-letter:$RELEASE_SHA" \
+            --base "$BASE_SHA" --output "$RUNNER_TEMP/compatibility.json"
 
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/prod'
@@ -60,38 +94,74 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     concurrency:
       group: production-release
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - name: Build production image and package release
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Build and test the image to be published
         env:
           RELEASE_SHA: ${{ github.sha }}
+        run: ops/build-release.sh "$RELEASE_SHA" "$RUNNER_TEMP/red-letter-release"
+      - name: Test declared additive upgrade and rollback
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.before }}
+        run: |
+          python3 ops/test-release-compatibility.py --image "red-letter:$RELEASE_SHA" \
+            --base "$BASE_SHA" --output "$RUNNER_TEMP/compatibility.json"
+      - name: Generate image SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          image: red-letter:${{ github.sha }}
+          format: spdx-json
+          syft-version: v1.58.0
+          output-file: ${{ runner.temp }}/red-letter-release/release.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Create release manifest
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+          SOURCE_REF: ${{ github.ref }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          docker build -f Dockerfile -t "red-letter:$RELEASE_SHA" .
-          install -d "$RUNNER_TEMP/red-letter-release"
-          docker save "red-letter:$RELEASE_SHA" | gzip -1 > "$RUNNER_TEMP/red-letter-release/red-letter-$RELEASE_SHA.tar.gz"
-          install -m 644 compose.production.yaml "$RUNNER_TEMP/red-letter-release/compose.production.yaml"
-          install -m 644 backend/config/feeds/production.json "$RUNNER_TEMP/red-letter-release/feeds.production.json"
-          install -m 644 ops/Caddyfile.production "$RUNNER_TEMP/red-letter-release/Caddyfile.production"
-          install -m 755 ops/deploy-release.sh "$RUNNER_TEMP/red-letter-release/deploy-release.sh"
-          install -m 755 ops/admin/redletter-admin.py "$RUNNER_TEMP/red-letter-release/redletter-admin.py"
-      - name: Publish the production release
+          image_id=$(docker image inspect --format '{{.Id}}' "red-letter:$RELEASE_SHA")
+          python3 ops/create-release-manifest.py --directory "$RUNNER_TEMP/red-letter-release" \
+            --commit "$RELEASE_SHA" --source-ref "$SOURCE_REF" --image-id "$image_id" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" --compatibility "$RUNNER_TEMP/compatibility.json"
+      - name: Attest the release manifest
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/red-letter-release/release-manifest.json
+      - name: Publish the complete release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ github.sha }}
+          ATTESTATION_BUNDLE: ${{ steps.attest.outputs.bundle-path }}
         run: |
           set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
           tag="prod-$RELEASE_SHA"
-          assets=("$RUNNER_TEMP/red-letter-release"/*)
+          directory="$RUNNER_TEMP/red-letter-release"
+          install -m 644 "$ATTESTATION_BUNDLE" "$directory/provenance.jsonl"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --latest
-          else
-            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
-              --title "Production $RELEASE_SHA" --notes "Red Letter production build from $RELEASE_SHA." \
-              --target "$RELEASE_SHA" --latest
+            echo "A release already exists for this commit. Published releases are never overwritten." >&2
+            exit 1
           fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$tag" -f "sha=$RELEASE_SHA" >/dev/null
+          fi
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          [[ "$actual" == "$RELEASE_SHA" ]] || { echo "Release tag points to another commit" >&2; exit 1; }
+          gh release create "$tag" "$directory"/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "Production $RELEASE_SHA" \
+            --notes "Tested Red Letter production build from $RELEASE_SHA."
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use quick_xml::{
-    Reader,
+    Reader, XmlVersion,
     events::{BytesStart, Event},
 };
 use reqwest::Client;
@@ -16,6 +16,7 @@ use url::{Host, Url};
 const MAX_SOURCES: usize = 500;
 const MAX_ITEMS: usize = 100;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_XML_ATTRIBUTES: usize = 64;
 const MAX_PARALLEL: usize = 6;
 
 #[derive(Debug)]
@@ -51,17 +52,18 @@ pub struct FeedResult {
     pub result: Result<Vec<Report>>,
 }
 
-struct Source {
-    id: String,
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub(crate) id: String,
     publisher: String,
-    url: Url,
+    pub(crate) url: Url,
     section: String,
     default_offset: Option<String>,
     headline_terms: Vec<String>,
     public_reuse: bool,
     synthesis_allowed: bool,
-    poll_minutes: i64,
-    min_poll_minutes: i64,
+    pub(crate) poll_minutes: i64,
+    pub(crate) min_poll_minutes: i64,
     embedding_allowed: bool,
     language: Option<String>,
     independence_group: Option<String>,
@@ -297,35 +299,52 @@ pub struct PollResult {
     pub result: Result<Option<Vec<Report>>>,
 }
 
-pub async fn fetch_scheduled(
+pub(crate) fn scheduled_sources(registry: &str) -> Result<Vec<Source>> {
+    parse_sources(registry)
+}
+
+/// Registrations sharing an endpoint use one response, while each registration
+/// retains its own parsing rules, rights and desk membership.
+pub(crate) async fn fetch_endpoint(
+    pool: &sqlx::PgPool,
     client: &Client,
-    registry: &str,
+    sources: Vec<Source>,
     states: &HashMap<String, PollState>,
-    force: bool,
 ) -> Result<Vec<PollResult>> {
-    let now = Utc::now();
-    let mut sources = parse_sources(registry)?.into_iter().filter(|source| {
-        force
-            || states.get(&source.id).is_none_or(|s| {
-                s.feed_url.as_deref() != Some(source.url.as_str())
-                    || s.next_poll_at.is_none_or(|t| t <= now)
-            })
-    });
-    let mut tasks = tokio::task::JoinSet::new();
-    let mut results = Vec::new();
-    loop {
-        while tasks.len() < MAX_PARALLEL {
-            let Some(source) = sources.next() else { break };
-            let state = states
-                .get(&source.id)
-                .filter(|s| s.feed_url.as_deref() == Some(source.url.as_str()))
-                .cloned()
-                .unwrap_or_default();
-            let client = client.clone();
-            tasks.spawn(async move {
-                let attempted_at = Utc::now();
-                let (result, etag, last_modified, retry_after_seconds) =
-                    fetch_conditional(&client, &source, &state).await;
+    let first = sources.first().context("Empty feed endpoint group")?;
+    ensure!(
+        sources.iter().all(|s| s.url == first.url),
+        "Mixed feed endpoints"
+    );
+    let mut state = states
+        .get(&first.id)
+        .filter(|s| s.feed_url.as_deref() == Some(first.url.as_str()))
+        .cloned()
+        .unwrap_or_default();
+    // A 304 is useful only when every registration has the same cached response.
+    if !sources.iter().all(|source| {
+        states.get(&source.id).is_some_and(|other| {
+            other.feed_url.as_deref() == Some(first.url.as_str())
+                && other.etag == state.etag
+                && other.last_modified == state.last_modified
+        })
+    }) {
+        state = PollState::default();
+    }
+    let attempted_at = Utc::now();
+    let (body, etag, last_modified, retry_after_seconds) =
+        fetch_conditional(pool, client, first, &state).await;
+    // XML parsing is bounded by MAX_BYTES, MAX_ITEMS and MAX_XML_ATTRIBUTES and
+    // runs off the async executor.
+    tokio::task::spawn_blocking(move || {
+        sources
+            .into_iter()
+            .map(|source| {
+                let result = match &body {
+                    Ok(Some(bytes)) => parse_feed(bytes, &source).map(Some),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                };
                 let error_code = result.as_ref().err().map(classify_feed_error);
                 PollResult {
                     source_id: source.id,
@@ -334,45 +353,102 @@ pub async fn fetch_scheduled(
                     min_poll_minutes: source.min_poll_minutes,
                     attempted_at,
                     completed_at: Utc::now(),
-                    etag,
-                    last_modified,
+                    etag: etag.clone(),
+                    last_modified: last_modified.clone(),
                     retry_after_seconds,
                     error_code,
                     result,
                 }
-            });
-        }
-        let Some(joined) = tasks.join_next().await else {
-            break;
-        };
-        results.push(joined.context("Feed polling task failed")?);
-    }
-    results.sort_by(|a, b| a.source_id.cmp(&b.source_id));
-    Ok(results)
+            })
+            .collect()
+    })
+    .await
+    .context("Feed parsing task failed")
 }
 
 async fn public_feed_client(source: &Source) -> Result<Client> {
     let host = source.url.host_str().context("Feed host missing")?;
-    let addresses: Vec<_> = tokio::time::timeout(Duration::from_secs(5),
-        tokio::net::lookup_host((host,443))).await.context("Feed DNS timeout")??.collect();
-    ensure!(!addresses.is_empty() && addresses.iter().all(|a| crate::retrieval::public_ip(a.ip())),
-        "Feed DNS resolved to a non-public address");
-    Ok(Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .user_agent("Red Letter RSS reader").connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15)).resolve_to_addrs(host,&addresses).build()?)
+    let addresses: Vec<_> =
+        tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, 443)))
+            .await
+            .context("Feed DNS timeout")??
+            .collect();
+    ensure!(
+        !addresses.is_empty()
+            && addresses
+                .iter()
+                .all(|a| crate::retrieval::public_ip(a.ip())),
+        "Feed DNS resolved to a non-public address"
+    );
+    Ok(Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Red Letter RSS reader")
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
+        .resolve_to_addrs(host, &addresses)
+        .build()?)
+}
+
+// Reserve immediately before the request. Waiting callers retry the database
+// check so a later Retry-After response also applies to them.
+async fn reserve_feed_host(pool: &sqlx::PgPool, host: &str) -> Result<Option<i64>> {
+    for _ in 0..16 {
+        let reserved: Option<String> = sqlx::query_scalar(
+            "INSERT INTO retrieval_host_limits(host,next_request_at)
+             VALUES($1,clock_timestamp()+interval '2 seconds')
+             ON CONFLICT(host) DO UPDATE SET next_request_at=clock_timestamp()+interval '2 seconds'
+             WHERE retrieval_host_limits.next_request_at<=clock_timestamp() RETURNING host",
+        )
+        .bind(host)
+        .fetch_optional(pool)
+        .await?;
+        if reserved.is_some() {
+            return Ok(None);
+        }
+        let wait: f64 = sqlx::query_scalar(
+            "SELECT greatest(0,extract(epoch FROM next_request_at-clock_timestamp()))::float8
+             FROM retrieval_host_limits WHERE host=$1",
+        )
+        .bind(host)
+        .fetch_one(pool)
+        .await?;
+        if wait > 30.0 {
+            return Ok(Some(wait.ceil() as i64));
+        }
+        tokio::time::sleep(Duration::from_secs_f64((wait + 0.05).max(0.05))).await;
+    }
+    Ok(Some(30))
 }
 
 async fn fetch_conditional(
+    pool: &sqlx::PgPool,
     _client: &Client,
     source: &Source,
     state: &PollState,
 ) -> (
-    Result<Option<Vec<Report>>>,
+    Result<Option<Vec<u8>>>,
     Option<String>,
     Option<String>,
     Option<i64>,
 ) {
-    let client = match public_feed_client(source).await {Ok(client)=>client,Err(error)=>return (Err(error),None,None,None)};
+    let client = match public_feed_client(source).await {
+        Ok(client) => client,
+        Err(error) => return (Err(error), None, None, None),
+    };
+    let host = source.url.host_str().expect("validated feed host");
+    match reserve_feed_host(pool, host).await {
+        Ok(None) => {}
+        Ok(Some(wait)) => {
+            return (
+                Err(anyhow::anyhow!("Feed host budget deferred")),
+                None,
+                None,
+                Some(wait),
+            );
+        }
+        Err(error) => return (Err(error), None, None, None),
+    }
     let mut request = client
         .get(source.url.clone())
         .header(
@@ -419,6 +495,14 @@ async fn fetch_conditional(
     } else {
         None
     };
+    if let Some(seconds) = retry_after {
+        // A server's backoff applies to every registration and retrieval on this host.
+        if let Err(error) = sqlx::query(
+            "UPDATE retrieval_host_limits SET next_request_at=GREATEST(next_request_at,clock_timestamp()+$2 * interval '1 second') WHERE host=$1"
+        ).bind(host).bind(seconds as f64).execute(pool).await {
+            return (Err(error.into()),None,None,Some(seconds));
+        }
+    }
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
         return (
             Ok(None),
@@ -443,7 +527,7 @@ async fn fetch_conditional(
             );
             bytes.extend_from_slice(&chunk);
         }
-        parse_feed(&bytes, source).map(Some)
+        Ok(Some(bytes))
     }
     .await;
     (result, etag, modified, retry_after)
@@ -571,7 +655,9 @@ impl Entry {
         let bing = source.url.host_str() == Some("www.bing.com");
         let publisher = if google || bing {
             let outlet = clean_text(&self.outlet, 120);
-            if outlet.is_empty() { return None; }
+            if outlet.is_empty() {
+                return None;
+            }
             outlet
         } else {
             source.publisher.clone()
@@ -588,12 +674,18 @@ impl Entry {
             }
         }
         // Google descriptions concatenate unrelated links, including the headline itself.
-        let summary = if google { String::new() } else { clean_description(&self.description) };
+        let summary = if google {
+            String::new()
+        } else {
+            clean_description(&self.description)
+        };
         let mut link = source.url.join(self.link.trim()).ok()?;
         if bing && link.host_str() == Some("www.bing.com") && link.path() == "/news/apiclick.aspx" {
             let target = link.query_pairs().find(|(k, _)| k == "url")?.1;
             link = Url::parse(&target).ok()?;
-            if !is_http_domain(&link) || link.scheme() != "https" { return None; }
+            if !is_http_domain(&link) || link.scheme() != "https" {
+                return None;
+            }
         }
         if headline.is_empty()
             || self.link.trim().is_empty()
@@ -625,7 +717,11 @@ impl Entry {
             embedding_allowed: source.embedding_allowed,
             independence_group: source.independence_group.clone(),
             syndication_group: source.syndication_group.clone(),
-            related_links: if google { google_related_links(&self.description) } else { Vec::new() },
+            related_links: if google {
+                google_related_links(&self.description)
+            } else {
+                Vec::new()
+            },
         })
     }
 }
@@ -638,24 +734,37 @@ fn google_related_links(description: &str) -> Vec<RelatedLink> {
     let link = Selector::parse("a[href]").expect("constant selector");
     let publisher = Selector::parse("font").expect("constant selector");
     let mut seen = HashSet::new();
-    doc.select(&item).take(12).flat_map(|entry| {
-        let anchor = entry.select(&link).next()?;
-        let outlet = entry.select(&publisher).next()?;
-        let raw_url = anchor.value().attr("href")?;
-        let url = Url::parse(raw_url).ok()?;
-        if url.scheme() != "https" || url.host_str() != Some("news.google.com")
-            || !url.path().starts_with("/rss/articles/") || !url.username().is_empty()
-            || url.password().is_some() || url.port().is_some() || url.as_str().len() > 2083 {
-            return None;
-        }
-        let publisher = clean_text(&outlet.text().collect::<Vec<_>>().join(" "), 120);
-        let headline = clean_headline(&anchor.text().collect::<Vec<_>>().join(" "), &publisher);
-        let url = canonicalize(url);
-        if publisher.is_empty() || headline.is_empty() || !seen.insert(url.clone()) {
-            return None;
-        }
-        Some(RelatedLink {publisher, headline, url})
-    }).take(8).collect()
+    doc.select(&item)
+        .take(12)
+        .flat_map(|entry| {
+            let anchor = entry.select(&link).next()?;
+            let outlet = entry.select(&publisher).next()?;
+            let raw_url = anchor.value().attr("href")?;
+            let url = Url::parse(raw_url).ok()?;
+            if url.scheme() != "https"
+                || url.host_str() != Some("news.google.com")
+                || !url.path().starts_with("/rss/articles/")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.port().is_some()
+                || url.as_str().len() > 2083
+            {
+                return None;
+            }
+            let publisher = clean_text(&outlet.text().collect::<Vec<_>>().join(" "), 120);
+            let headline = clean_headline(&anchor.text().collect::<Vec<_>>().join(" "), &publisher);
+            let url = canonicalize(url);
+            if publisher.is_empty() || headline.is_empty() || !seen.insert(url.clone()) {
+                return None;
+            }
+            Some(RelatedLink {
+                publisher,
+                headline,
+                url,
+            })
+        })
+        .take(8)
+        .collect()
 }
 
 fn canonicalize(mut url: Url) -> String {
@@ -790,7 +899,13 @@ fn link_from_attributes(tag: &BytesStart<'_>) -> Result<Option<String>> {
     for attribute in tag.attributes() {
         let attribute = attribute?;
         match attribute.key.as_ref() {
-            b"href" => link = Some(attribute.unescape_value()?.into_owned()),
+            b"href" => {
+                link = Some(
+                    attribute
+                        .normalized_value(XmlVersion::Implicit1_0)?
+                        .into_owned(),
+                )
+            }
             b"rel" => is_alternate = attribute.value.as_ref() == b"alternate",
             _ => {}
         }
@@ -814,7 +929,19 @@ fn reference_text(event: &quick_xml::events::BytesRef<'_>) -> Result<String> {
     .into())
 }
 
+fn check_xml_attributes(tag: &BytesStart<'_>) -> Result<()> {
+    for (index, attribute) in tag.attributes().enumerate() {
+        ensure!(
+            index < MAX_XML_ATTRIBUTES,
+            "Feed XML exceeds the attribute limit"
+        );
+        attribute?;
+    }
+    Ok(())
+}
+
 fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
+    ensure!(xml.len() <= MAX_BYTES, "Feed XML exceeds the size limit");
     let mut reader = Reader::from_reader(xml);
     let mut depth = 0_usize;
     let mut root = None;
@@ -829,6 +956,7 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
         match event {
             Event::DocType(_) => bail!("Feed XML must not declare entities"),
             Event::Start(tag) => {
+                check_xml_attributes(&tag)?;
                 depth += 1;
                 ensure!(depth <= 48, "Feed XML exceeds the nesting limit");
                 if depth == 1 {
@@ -842,8 +970,13 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
                         for attribute in tag.attributes() {
                             let attribute = attribute?;
                             if attribute.key.as_ref() == b"xml:lang" {
-                                language =
-                                    Some(attribute.unescape_value()?.chars().take(35).collect());
+                                language = Some(
+                                    attribute
+                                        .normalized_value(XmlVersion::Implicit1_0)?
+                                        .chars()
+                                        .take(35)
+                                        .collect(),
+                                );
                             }
                         }
                     }
@@ -886,11 +1019,14 @@ fn parse_feed(xml: &[u8], source: &Source) -> Result<Vec<Report>> {
                     }
                 }
             }
-            Event::Empty(tag) if tag.local_name().as_ref() == b"link" => {
-                if let Some((entry_depth, current)) = entry.as_mut() {
-                    if depth == *entry_depth && current.link.is_empty() {
-                        if let Some(link) = link_from_attributes(&tag)? {
-                            current.link = link;
+            Event::Empty(tag) => {
+                check_xml_attributes(&tag)?;
+                if tag.local_name().as_ref() == b"link" {
+                    if let Some((entry_depth, current)) = entry.as_mut() {
+                        if depth == *entry_depth && current.link.is_empty() {
+                            if let Some(link) = link_from_attributes(&tag)? {
+                                current.link = link;
+                            }
                         }
                     }
                 }
@@ -1019,7 +1155,10 @@ mod tests {
         assert!(items[0].summary.is_none());
         assert_eq!(items[0].related_links.len(), 2);
         assert_eq!(items[0].related_links[1].publisher, "The Daily");
-        assert_eq!(items[0].related_links[1].url, "https://news.google.com/rss/articles/second");
+        assert_eq!(
+            items[0].related_links[1].url,
+            "https://news.google.com/rss/articles/second"
+        );
     }
 
     #[test]
@@ -1120,6 +1259,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_excessive_or_duplicate_attributes_on_any_element() {
+        let attributes = (0..=MAX_XML_ATTRIBUTES)
+            .map(|index| format!(" a{index}=\"x\""))
+            .collect::<String>();
+        for xml in [
+            format!("<rss><channel><unknown{attributes}/></channel></rss>"),
+            "<rss><channel><unknown a=\"1\" a=\"2\"/></channel></rss>".to_owned(),
+        ] {
+            assert!(parse_feed(xml.as_bytes(), &source()).is_err());
+        }
+    }
+
+    #[test]
     fn classifies_feed_errors_without_exposing_error_text() {
         let invalid_xml = anyhow::anyhow!(
             "parse RSS or Atom XML: invalid document at https://secret.example/feed"
@@ -1134,8 +1286,10 @@ mod tests {
 
     #[test]
     fn checked_in_feed_registry_obeys_parser_constraints() {
-        parse_sources(include_str!("../config/feeds/staging.json")).expect("staging registry parses");
-        let sources = parse_sources(include_str!("../config/feeds/default.json")).expect("feed registry parses");
+        parse_sources(include_str!("../config/feeds/staging.json"))
+            .expect("staging registry parses");
+        let sources = parse_sources(include_str!("../config/feeds/default.json"))
+            .expect("feed registry parses");
 
         assert!(sources.len() >= 50);
         assert!(sources.iter().all(|source| !source.public_reuse));

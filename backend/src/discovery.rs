@@ -10,7 +10,6 @@ use std::{
     time::Duration as StdDuration,
 };
 
-const POLL_LOCK: i64 = 20541003;
 pub(crate) const CLUSTER_LOCK: i64 = 20541004;
 const EMBEDDING_BATCH: usize = 64;
 const WORK_LIMIT: i64 = 1000;
@@ -189,8 +188,8 @@ async fn save_reports(
               (f.metadata_hash IS DISTINCT FROM i.metadata_hash OR f.embedding_input_hash IS DISTINCT FROM i.embedding_input_hash)"
     ).bind(&records).bind(seen).execute(&mut *db).await?;
     sqlx::query(
-        "INSERT INTO feed_report_revisions (report_id,source_id,metadata_hash,metadata,observed_at)
-         SELECT f.id,i.source_id,i.metadata_hash,i.metadata,$2 FROM jsonb_to_recordset($1::jsonb)
+        "INSERT INTO feed_report_revisions (report_id,source_id,metadata_hash,metadata,observed_at,first_seen_at)
+         SELECT f.id,i.source_id,i.metadata_hash,i.metadata,$2,$2 FROM jsonb_to_recordset($1::jsonb)
               AS i(url text,source_id text,metadata_hash text,metadata jsonb)
          JOIN feed_reports f ON f.url=i.url
          ON CONFLICT (report_id,source_id,metadata_hash) DO UPDATE
@@ -269,99 +268,382 @@ fn next_interval(
 }
 
 pub async fn poll(pool: &PgPool, force: bool) -> Result<Value> {
-    let registry = registry()?;
-    let policies = feeds::discovery_policies(&registry)?;
+    let run_id =
+        crate::analytics::start(pool, "poll", if force { "manual" } else { "scheduled" }).await?;
+    let result = poll_inner(pool, force, &run_id).await;
+    match &result {
+        Ok(value) => {
+            let deferred = value["state"] == "poll_running";
+            let feeds = value["feeds"].as_array().map_or(0, Vec::len);
+            crate::analytics::finish(
+                pool,
+                &run_id,
+                if deferred { "deferred" } else { "succeeded" },
+                deferred.then_some("poll_running"),
+                json!({"feeds":feeds}),
+            )
+            .await?;
+        }
+        Err(_) => {
+            let _ =
+                crate::analytics::finish(pool, &run_id, "failed", Some("poll_failed"), json!({}))
+                    .await;
+        }
+    }
+    result
+}
+
+fn claim_token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("Random source unavailable"))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn poll_jitter(source: &str, interval_minutes: i64) -> i64 {
+    // Stable positive jitter spreads hourly starts without violating a source minimum.
+    let hash = Sha256::digest(source.as_bytes());
+    let spread = (interval_minutes * 60 / 60).clamp(1, 60) as u16;
+    i64::from(u16::from_be_bytes([hash[0], hash[1]]) % spread)
+}
+
+async fn current_source_matches(
+    db: &mut PgConnection,
+    base: &Value,
+    source_id: &str,
+    expected: &str,
+) -> Result<bool> {
+    let override_row: Option<(Value, bool)> =
+        sqlx::query_as("SELECT entry,enabled FROM admin_feed_overrides WHERE source_id=$1")
+            .bind(source_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    let current = match override_row {
+        Some((entry, true)) => Some(entry),
+        Some((_, false)) => None,
+        None => base
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["id"] == source_id))
+            .cloned(),
+    };
+    Ok(current.is_some_and(|entry| digest(&entry.to_string()) == expected))
+}
+
+async fn claim_endpoint(
+    pool: &PgPool,
+    sources: &[feeds::Source],
+    force: bool,
+    token: &str,
+) -> Result<(HashSet<String>, HashMap<String, PollState>)> {
+    let ids: Vec<_> = sources.iter().map(|s| s.id.clone()).collect();
+    let mut tx = pool.begin().await?;
+    let claims: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "UPDATE feed_poll_jobs SET lease_token=$2,lease_until=clock_timestamp()+interval '3 minutes',
+             attempt_count=attempt_count+1,updated_at=clock_timestamp()
+         WHERE source_id=ANY($1) AND ($3 OR due_at<=clock_timestamp())
+           AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+         RETURNING source_id,due_at"
+    ).bind(&ids).bind(token).bind(force).fetch_all(&mut *tx).await?;
+    let claimed: HashSet<_> = claims.iter().map(|(id, _)| id.clone()).collect();
+    if claimed.is_empty() {
+        tx.commit().await?;
+        return Ok((claimed, HashMap::new()));
+    }
+    let claimed_ids: Vec<_> = claimed.iter().cloned().collect();
+    sqlx::query(
+        "UPDATE feed_poll_attempts SET outcome='expired',finished_at=clock_timestamp(),reason_code='lease_expired'
+         WHERE source_id=ANY($1) AND outcome='running'"
+    ).bind(&claimed_ids).execute(&mut *tx).await?;
+    for (id, due) in claims {
+        sqlx::query(
+            "INSERT INTO feed_poll_attempts(source_id,lease_token,scheduled_at) VALUES($1,$2,$3)",
+        )
+        .bind(id)
+        .bind(token)
+        .bind(due)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let mut states = HashMap::new();
+    for row in sqlx::query(
+        "SELECT source_id,feed_url,next_poll_at,etag,last_modified FROM feed_health WHERE source_id=ANY($1)"
+    ).bind(&claimed_ids).fetch_all(&mut *tx).await? {
+        states.insert(row.try_get("source_id")?, PollState {
+            feed_url:row.try_get("feed_url")?, next_poll_at:row.try_get("next_poll_at")?,
+            etag:row.try_get("etag")?, last_modified:row.try_get("last_modified")?,
+        });
+    }
+    tx.commit().await?;
+    Ok((claimed, states))
+}
+
+async fn save_poll_result(
+    pool: &PgPool,
+    outcome: feeds::PollResult,
+    token: &str,
+    run_id: &str,
+    base: &Value,
+    expected: &HashMap<String, String>,
+    states: &HashMap<String, PollState>,
+) -> Result<Value> {
+    let mut tx = pool.begin().await?;
+    // Administration changes feed policy while holding the publication lock.
+    // Check the current source again before accepting any fetched material.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(crate::LOCK_ID)
+        .execute(&mut *tx)
+        .await?;
+    let leased: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM feed_poll_jobs WHERE source_id=$1 AND lease_token=$2 AND lease_until>clock_timestamp() FOR UPDATE)"
+    ).bind(&outcome.source_id).bind(token).fetch_one(&mut *tx).await?;
+    if !leased {
+        return Ok(json!({"id":outcome.source_id,"status":"lease_expired"}));
+    }
+    let expected_hash = expected
+        .get(&outcome.source_id)
+        .context("Missing feed policy fingerprint")?;
+    if !current_source_matches(&mut tx, base, &outcome.source_id, expected_hash).await? {
+        sqlx::query(
+            "UPDATE feed_poll_attempts SET outcome='superseded',finished_at=clock_timestamp(),reason_code='policy_changed'
+             WHERE source_id=$1 AND lease_token=$2 AND outcome='running'"
+        ).bind(&outcome.source_id).bind(token).execute(&mut *tx).await?;
+        sqlx::query("UPDATE feed_poll_jobs SET lease_token=NULL,lease_until=NULL,due_at=clock_timestamp(),updated_at=clock_timestamp()
+                     WHERE source_id=$1 AND lease_token=$2")
+            .bind(&outcome.source_id).bind(token).execute(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(json!({"id":outcome.source_id,"status":"superseded"}));
+    }
+    let attempt: String = sqlx::query_scalar(
+        "SELECT id::text FROM feed_poll_attempts WHERE source_id=$1 AND lease_token=$2 AND outcome='running'"
+    ).bind(&outcome.source_id).bind(token).fetch_one(&mut *tx).await?;
+    let prior: i32 = sqlx::query_scalar(
+        "SELECT consecutive_failures FROM feed_health WHERE source_id=$1 AND feed_url=$2",
+    )
+    .bind(&outcome.source_id)
+    .bind(&outcome.feed_url)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(0);
+    let (status, count, added, failures) = match outcome.result {
+        Ok(Some(reports)) => {
+            let added = save_reports(&mut tx, &reports, outcome.completed_at).await?;
+            let mut seen = HashSet::new();
+            let observations: Vec<_> = reports.iter().filter(|r| seen.insert(&r.url)).map(|report| {
+                let record = report_record(report, outcome.completed_at);
+                json!({"url":report.url,"source_id":report.source_id,"metadata_hash":record["metadata_hash"],
+                    "source_published_at":record["source_published_at"]})
+            }).collect();
+            sqlx::query(
+                "INSERT INTO feed_report_observations(attempt_id,report_id,source_id,metadata_hash,observed_at,source_published_at)
+                 SELECT $1::uuid,f.id,i.source_id,i.metadata_hash,$3,i.source_published_at
+                 FROM jsonb_to_recordset($2::jsonb) AS i(url text,source_id text,metadata_hash text,source_published_at timestamptz)
+                 JOIN feed_reports f ON f.url=i.url ON CONFLICT DO NOTHING"
+            ).bind(&attempt).bind(json!(observations)).bind(outcome.completed_at).execute(&mut *tx).await?;
+            ("modified", reports.len(), added, 0)
+        }
+        Ok(None) => ("not_modified", 0, 0, 0),
+        Err(_) => ("error", 0, 0, prior.saturating_add(1).min(20)),
+    };
+    let interval = next_interval(
+        outcome.poll_minutes,
+        outcome.min_poll_minutes,
+        count,
+        added,
+        failures,
+        crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL")
+            .is_some_and(|v| v == "true"),
+    );
+    let delay = (interval * 60 + poll_jitter(&outcome.source_id, interval))
+        .max(outcome.retry_after_seconds.unwrap_or(0));
+    let next = outcome.completed_at + Duration::seconds(delay);
+    crate::analytics::record_poll(
+        &mut tx,
+        crate::analytics::PollObservation {
+            run_id,
+            source_id: &outcome.source_id,
+            scheduled_at: states.get(&outcome.source_id).and_then(|s| s.next_poll_at),
+            started_at: outcome.attempted_at,
+            finished_at: outcome.completed_at,
+            outcome: status,
+            reason: outcome.error_code,
+            fetched_count: (status == "modified").then_some(count as i32),
+            inserted_count: added as i32,
+            next_poll_at: next,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO feed_health(source_id,attempted_at,succeeded_at,report_count,new_count,state,error_code,
+             last_error_at,last_item_limit_at,feed_url,next_poll_at,poll_interval_minutes,consecutive_failures,
+             etag,last_modified,last_status)
+         VALUES($1,$2,CASE WHEN $3<>'error' THEN $4 END,$5,$6,CASE WHEN $3='error' THEN 'error' ELSE 'ok' END,
+             $7,CASE WHEN $3='error' THEN $4 END,CASE WHEN $5=100 THEN $4 END,$8,$9,$10,$11,$12,$13,$3)
+         ON CONFLICT(source_id) DO UPDATE SET attempted_at=EXCLUDED.attempted_at,
+             succeeded_at=COALESCE(EXCLUDED.succeeded_at,feed_health.succeeded_at),
+             report_count=CASE WHEN EXCLUDED.last_status='modified' THEN EXCLUDED.report_count ELSE feed_health.report_count END,
+             new_count=EXCLUDED.new_count,state=EXCLUDED.state,error_code=EXCLUDED.error_code,
+             last_error_at=COALESCE(EXCLUDED.last_error_at,feed_health.last_error_at),
+             last_item_limit_at=COALESCE(EXCLUDED.last_item_limit_at,feed_health.last_item_limit_at),
+             feed_url=EXCLUDED.feed_url,next_poll_at=EXCLUDED.next_poll_at,poll_interval_minutes=EXCLUDED.poll_interval_minutes,
+             consecutive_failures=EXCLUDED.consecutive_failures,
+             etag=CASE WHEN EXCLUDED.last_status='error' THEN CASE WHEN feed_health.feed_url=EXCLUDED.feed_url THEN feed_health.etag END ELSE EXCLUDED.etag END,
+             last_modified=CASE WHEN EXCLUDED.last_status='error' THEN CASE WHEN feed_health.feed_url=EXCLUDED.feed_url THEN feed_health.last_modified END ELSE EXCLUDED.last_modified END,
+             last_status=EXCLUDED.last_status"
+    ).bind(&outcome.source_id).bind(outcome.attempted_at).bind(status).bind(outcome.completed_at)
+        .bind(count as i32).bind(added as i32).bind(outcome.error_code).bind(&outcome.feed_url)
+        .bind(next).bind(((delay+59)/60) as i32).bind(failures).bind(outcome.etag).bind(outcome.last_modified)
+        .execute(&mut *tx).await?;
+    sqlx::query(
+        "UPDATE feed_poll_attempts SET outcome=$3,finished_at=clock_timestamp(),reason_code=$4
+         WHERE source_id=$1 AND lease_token=$2 AND outcome='running'",
+    )
+    .bind(&outcome.source_id)
+    .bind(token)
+    .bind(status)
+    .bind(outcome.error_code)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE feed_poll_jobs SET due_at=$3,lease_token=NULL,lease_until=NULL,updated_at=clock_timestamp()
+         WHERE source_id=$1 AND lease_token=$2"
+    ).bind(&outcome.source_id).bind(token).bind(next).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(
+        json!({"id":outcome.source_id,"status":status,"fetched":count,"new":added,
+        "nextPollAt":stamp(next),"errorCode":outcome.error_code}),
+    )
+}
+
+async fn poll_endpoint(
+    pool: PgPool,
+    client: Client,
+    sources: Vec<feeds::Source>,
+    force: bool,
+    run_id: String,
+    base: std::sync::Arc<Value>,
+    expected: std::sync::Arc<HashMap<String, String>>,
+) -> Result<Vec<Value>> {
+    let token = claim_token()?;
+    let (claimed, states) = claim_endpoint(&pool, &sources, force, &token).await?;
+    if claimed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sources: Vec<_> = sources
+        .into_iter()
+        .filter(|s| claimed.contains(&s.id))
+        .collect();
+    let results = feeds::fetch_endpoint(&pool, &client, sources, &states).await?;
+    let mut outcomes = Vec::new();
+    for result in results {
+        let id = result.source_id.clone();
+        match save_poll_result(&pool, result, &token, &run_id, &base, &expected, &states).await {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(error) => {
+                eprintln!("Feed {id} persistence failed: {error:#}");
+                outcomes.push(json!({"id":id,"status":"persist_error"}));
+            }
+        }
+    }
+    Ok(outcomes)
+}
+
+async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
+    let base = std::sync::Arc::new(crate::runtime_config::base_registry()?);
+    let mut db = pool.acquire().await?;
+    let overrides = crate::runtime_config::overrides(&mut db).await?;
+    let registry = crate::runtime_config::merge_registry(&base, &overrides, false)?;
+    drop(db);
+    let sources = feeds::scheduled_sources(&registry.to_string())?;
+    let expected: HashMap<String, String> = registry
+        .as_array()
+        .context("Invalid feed registry")?
+        .iter()
+        .filter_map(|e| {
+            e["id"]
+                .as_str()
+                .map(|id| (id.to_owned(), digest(&e.to_string())))
+        })
+        .collect();
+    let expected = std::sync::Arc::new(expected);
+    let jobs: Vec<_> = sources
+        .iter()
+        .map(|s| json!({"id":s.id,"url":s.url.as_str()}))
+        .collect();
+    sqlx::query(
+        "INSERT INTO feed_poll_jobs(source_id,feed_url,due_at)
+         SELECT i.id,i.url,COALESCE(h.next_poll_at,clock_timestamp())
+         FROM jsonb_to_recordset($1::jsonb) AS i(id text,url text)
+         LEFT JOIN feed_health h ON h.source_id=i.id AND h.feed_url=i.url
+         ON CONFLICT(source_id) DO UPDATE SET feed_url=EXCLUDED.feed_url,due_at=clock_timestamp(),
+             lease_token=NULL,lease_until=NULL,updated_at=clock_timestamp()
+         WHERE feed_poll_jobs.feed_url<>EXCLUDED.feed_url",
+    )
+    .bind(json!(jobs))
+    .execute(pool)
+    .await?;
+    let due: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT source_id FROM feed_poll_jobs WHERE ($1 OR due_at<=clock_timestamp())
+         AND (lease_until IS NULL OR lease_until<=clock_timestamp())",
+    )
+    .bind(force)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let mut groups: std::collections::BTreeMap<String, Vec<feeds::Source>> = Default::default();
+    for source in sources.into_iter().filter(|s| due.contains(&s.id)) {
+        groups
+            .entry(source.url.to_string())
+            .or_default()
+            .push(source);
+    }
     let client = Client::builder()
         .user_agent("Red Letter RSS reader")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(StdDuration::from_secs(6))
         .timeout(StdDuration::from_secs(15))
         .build()?;
-    let mut tx = pool.begin().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(POLL_LOCK)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !locked {
-        return Ok(json!({"state":"poll_running"}));
-    }
-    sync_policies(&mut tx, &policies).await?;
-    let mut states = HashMap::new();
-    for row in
-        sqlx::query("SELECT source_id,feed_url,next_poll_at,etag,last_modified FROM feed_health")
-            .fetch_all(&mut *tx)
-            .await?
-    {
-        states.insert(
-            row.try_get::<String, _>("source_id")?,
-            PollState {
-                feed_url: row.try_get("feed_url")?,
-                next_poll_at: row.try_get("next_poll_at")?,
-                etag: row.try_get("etag")?,
-                last_modified: row.try_get("last_modified")?,
-            },
-        );
-    }
-    let results = feeds::fetch_scheduled(&client, &registry, &states, force).await?;
+    let mut groups = groups.into_values();
+    let mut tasks = tokio::task::JoinSet::new();
     let mut outcomes = Vec::new();
-    for outcome in results {
-        let prior: i32 = sqlx::query_scalar(
-            "SELECT consecutive_failures FROM feed_health WHERE source_id=$1 AND feed_url=$2",
-        )
-        .bind(&outcome.source_id)
-        .bind(&outcome.feed_url)
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(0);
-        let (status, count, added, failures) = match outcome.result {
-            Ok(Some(reports)) => {
-                let added = save_reports(&mut tx, &reports, outcome.completed_at).await?;
-                ("modified", reports.len(), added, 0)
-            }
-            Ok(None) => ("not_modified", 0, 0, 0),
-            Err(_) => ("error", 0, 0, prior.saturating_add(1).min(20)),
+    loop {
+        while tasks.len() < 6 {
+            let Some(sources) = groups.next() else { break };
+            tasks.spawn(poll_endpoint(
+                pool.clone(),
+                client.clone(),
+                sources,
+                force,
+                run_id.to_owned(),
+                base.clone(),
+                expected.clone(),
+            ));
+        }
+        let Some(result) = tasks.join_next().await else {
+            break;
         };
-        let interval = next_interval(
-            outcome.poll_minutes,
-            outcome.min_poll_minutes,
-            count,
-            added,
-            failures,
-            crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL").is_some_and(|v| v == "true"),
-        );
-        let delay = (interval * 60).max(outcome.retry_after_seconds.unwrap_or(0));
-        let next = outcome.completed_at + Duration::seconds(delay);
-        sqlx::query(
-            "INSERT INTO feed_health (source_id,attempted_at,succeeded_at,report_count,new_count,state,error_code,
-                 last_error_at,last_item_limit_at,feed_url,next_poll_at,poll_interval_minutes,consecutive_failures,
-                 etag,last_modified,last_status)
-             VALUES ($1,$2,CASE WHEN $3 <> 'error' THEN $4 END,$5,$6,CASE WHEN $3='error' THEN 'error' ELSE 'ok' END,
-                 $7,CASE WHEN $3='error' THEN $4 END,CASE WHEN $5=100 THEN $4 END,$8,$9,$10,$11,$12,$13,$3)
-             ON CONFLICT (source_id) DO UPDATE SET attempted_at=EXCLUDED.attempted_at,
-                 succeeded_at=COALESCE(EXCLUDED.succeeded_at,feed_health.succeeded_at),
-                 report_count=EXCLUDED.report_count,new_count=EXCLUDED.new_count,state=EXCLUDED.state,
-                 error_code=EXCLUDED.error_code,last_error_at=COALESCE(EXCLUDED.last_error_at,feed_health.last_error_at),
-                 last_item_limit_at=COALESCE(EXCLUDED.last_item_limit_at,feed_health.last_item_limit_at),
-                 feed_url=EXCLUDED.feed_url,next_poll_at=EXCLUDED.next_poll_at,
-                 poll_interval_minutes=EXCLUDED.poll_interval_minutes,consecutive_failures=EXCLUDED.consecutive_failures,
-                 etag=CASE WHEN EXCLUDED.last_status='error' THEN
-                     CASE WHEN feed_health.feed_url=EXCLUDED.feed_url THEN feed_health.etag END ELSE EXCLUDED.etag END,
-                 last_modified=CASE WHEN EXCLUDED.last_status='error' THEN
-                     CASE WHEN feed_health.feed_url=EXCLUDED.feed_url THEN feed_health.last_modified END ELSE EXCLUDED.last_modified END,
-                 last_status=EXCLUDED.last_status"
-        ).bind(&outcome.source_id).bind(outcome.attempted_at).bind(status).bind(outcome.completed_at)
-            .bind(count as i32).bind(added as i32).bind(outcome.error_code).bind(&outcome.feed_url)
-            .bind(next).bind(((delay + 59) / 60) as i32).bind(failures).bind(outcome.etag).bind(outcome.last_modified)
-            .execute(&mut *tx).await?;
-        outcomes.push(
-            json!({"id":outcome.source_id,"status":status,"fetched":count,"new":added,
-            "nextPollAt":stamp(next),"errorCode":outcome.error_code}),
-        );
+        match result {
+            Ok(Ok(mut rows)) => outcomes.append(&mut rows),
+            Ok(Err(error)) => eprintln!("Feed endpoint failed: {error:#}"),
+            Err(error) => eprintln!("Feed endpoint task failed: {error}"),
+        }
     }
-    sqlx::query("SET LOCAL statement_timeout = '30s'").execute(&mut *tx).await?;
-    link_google_sightings(&mut tx).await?;
-    tx.commit().await?;
-    Ok(json!({"state":"complete","feeds":outcomes}))
+    outcomes.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    // Correlation is best effort and cannot roll back successful feed commits.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout='30s'")
+        .execute(&mut *tx)
+        .await?;
+    match link_google_sightings(&mut tx).await {
+        Ok(()) => {
+            if let Err(error) = tx.commit().await {
+                eprintln!("Feed correlation commit failed: {error}");
+            }
+        }
+        Err(error) => {
+            eprintln!("Feed correlation deferred: {error:#}");
+        }
+    }
+    Ok(json!({"state":"complete","runId":run_id,"feeds":outcomes}))
 }
 
 async fn backfill_metadata(
@@ -419,8 +701,8 @@ async fn backfill_metadata(
          WHERE f.id=i.id AND (f.metadata_hash IS NULL OR f.embedding_input_hash IS NULL)"
     ).bind(&records).execute(&mut *db).await?;
     sqlx::query(
-        "INSERT INTO feed_report_revisions(report_id,source_id,metadata_hash,metadata,observed_at)
-         SELECT id,source_id,metadata_hash,metadata,seen FROM jsonb_to_recordset($1::jsonb)
+        "INSERT INTO feed_report_revisions(report_id,source_id,metadata_hash,metadata,observed_at,first_seen_at)
+         SELECT id,source_id,metadata_hash,metadata,seen,seen FROM jsonb_to_recordset($1::jsonb)
              AS i(id text,source_id text,metadata_hash text,metadata jsonb,seen timestamptz)
          ON CONFLICT DO NOTHING",
     )
@@ -434,7 +716,11 @@ const LOCAL_EMBEDDING: &str = "local/minilm-l6-v2";
 
 enum EmbeddingBackend {
     Local,
-    Remote { url: Url, model: String, key: Option<String> },
+    Remote {
+        url: Url,
+        model: String,
+        key: Option<String>,
+    },
 }
 
 struct EmbeddingConfig {
@@ -444,23 +730,28 @@ struct EmbeddingConfig {
 
 impl EmbeddingConfig {
     fn from_env() -> Result<Option<Self>> {
-        crate::runtime_config::read_settings(|get| {
+        crate::runtime_config::read_provider_settings(|get, credential| {
             let url = get("RED_LETTER_EMBEDDING_URL");
             let model = get("RED_LETTER_EMBEDDING_MODEL");
             if model.as_deref() == Some(LOCAL_EMBEDDING) {
                 return Ok(Some(Self {
                     backend: EmbeddingBackend::Local,
-                    model_key: format!("{LOCAL_EMBEDDING}@1110a243fdf4-int8-{}", std::env::consts::ARCH),
+                    model_key: format!(
+                        "{LOCAL_EMBEDDING}@1110a243fdf4-int8-{}",
+                        std::env::consts::ARCH
+                    ),
                 }));
             }
             if url.is_none() && model.is_none() {
                 return Ok(None);
             }
+            let url = url.context("RED_LETTER_EMBEDDING_URL is required")?;
+            let key = credential("RED_LETTER_EMBEDDING_KEY", &url)?.into_option();
             Ok(Some(Self::parse(
-                &url.context("RED_LETTER_EMBEDDING_URL is required")?,
+                &url,
                 &model.context("RED_LETTER_EMBEDDING_MODEL is required")?,
                 get("RED_LETTER_EMBEDDING_VERSION").as_deref(),
-                get("RED_LETTER_EMBEDDING_KEY").as_deref(),
+                key.as_deref(),
                 get("RED_LETTER_EMBEDDING_ALLOW_HTTP").as_deref() == Some("1"),
             )?))
         })
@@ -519,7 +810,9 @@ impl EmbeddingConfig {
     async fn embed(&self, client: &Client, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let body = match &self.backend {
             EmbeddingBackend::Local => local_embedding(texts).await?,
-            EmbeddingBackend::Remote { url, model, key } => remote_embedding(client, url, model, key.as_deref(), texts).await?,
+            EmbeddingBackend::Remote { url, model, key } => {
+                remote_embedding(client, url, model, key.as_deref(), texts).await?
+            }
         };
         let data = body["data"]
             .as_array()
@@ -559,35 +852,41 @@ impl EmbeddingConfig {
     }
 }
 
-async fn remote_embedding(client: &Client, url: &Url, model: &str, key: Option<&str>, texts: &[String]) -> Result<Value> {
-        let mut request = client
-            .post(url.clone())
-            .json(&json!({"model":model,"input":texts}));
-        if let Some(key) = key {
-            request = request.bearer_auth(key);
-        }
-        let mut response = request
-            .send()
-            .await
-            .context("Embedding request failed")?
-            .error_for_status()
-            .context("Embedding endpoint returned an error")?;
-        const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+async fn remote_embedding(
+    client: &Client,
+    url: &Url,
+    model: &str,
+    key: Option<&str>,
+    texts: &[String],
+) -> Result<Value> {
+    let mut request = client
+        .post(url.clone())
+        .json(&json!({"model":model,"input":texts}));
+    if let Some(key) = key {
+        request = request.bearer_auth(key);
+    }
+    let mut response = request
+        .send()
+        .await
+        .context("Embedding request failed")?
+        .error_for_status()
+        .context("Embedding endpoint returned an error")?;
+    const MAX_RESPONSE: usize = 16 * 1024 * 1024;
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|n| n <= MAX_RESPONSE as u64),
+        "Embedding response too large"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
         ensure!(
-            response
-                .content_length()
-                .is_none_or(|n| n <= MAX_RESPONSE as u64),
+            chunk.len() <= MAX_RESPONSE - bytes.len(),
             "Embedding response too large"
         );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                chunk.len() <= MAX_RESPONSE - bytes.len(),
-                "Embedding response too large"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).context("Invalid embedding response")
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).context("Invalid embedding response")
 }
 
 async fn local_embedding(texts: &[String]) -> Result<Value> {
@@ -602,16 +901,25 @@ async fn local_embedding(texts: &[String]) -> Result<Value> {
             .env("OMP_NUM_THREADS", "1")
             .env("OPENBLAS_NUM_THREADS", "1")
             .env("TOKENIZERS_PARALLELISM", "false")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-            .kill_on_drop(true).spawn().context("Start local embedding model")?;
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Start local embedding model")?;
         let mut stdin = child.stdin.take().context("Open local embedding input")?;
         stdin.write_all(&input).await?;
         drop(stdin);
         let output = child.wait_with_output().await?;
         ensure!(output.status.success(), "Local embedding model failed");
-        ensure!(output.stdout.len() <= 1024 * 1024, "Local embedding response exceeds its limit");
+        ensure!(
+            output.stdout.len() <= 1024 * 1024,
+            "Local embedding response exceeds its limit"
+        );
         serde_json::from_slice(&output.stdout).context("Invalid local embedding response")
-    }).await.context("Local embedding model timed out")?
+    })
+    .await
+    .context("Local embedding model timed out")?
 }
 
 fn parse_vector(values: &[Value]) -> Result<Vec<f32>> {
@@ -644,7 +952,20 @@ fn validate_model_dimensions(previous: Option<i32>, current: usize) -> Result<()
     Ok(())
 }
 
-async fn embed_pending(pool: &PgPool, config: &EmbeddingConfig) -> Result<usize> {
+async fn renew_embedding_lease(db: &mut PgConnection, token: &str) -> Result<()> {
+    let changed = sqlx::query(
+        "UPDATE discovery_work_leases SET expires_at=clock_timestamp()+interval '10 minutes'
+         WHERE kind='embedding' AND token=$1 AND expires_at>clock_timestamp()",
+    )
+    .bind(token)
+    .execute(db)
+    .await?
+    .rows_affected();
+    ensure!(changed == 1, "Embedding lease expired");
+    Ok(())
+}
+
+async fn embed_pending(pool: &PgPool, config: &EmbeddingConfig, token: &str) -> Result<usize> {
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(StdDuration::from_secs(10))
@@ -656,8 +977,9 @@ async fn embed_pending(pool: &PgPool, config: &EmbeddingConfig) -> Result<usize>
            AND COALESCE(f.metadata_updated_at,f.discovered_at) > now() - interval '7 days'
            AND NOT EXISTS (SELECT 1 FROM report_embeddings e WHERE e.input_hash=f.embedding_input_hash AND e.model=$1)
          GROUP BY f.embedding_input_hash,f.headline,f.summary ORDER BY activity DESC LIMIT $2"
-    ).bind(&config.model_key).bind(if config.is_local() { 256_i64 } else { 1000_i64 }).fetch_all(pool).await?;
-    // The cluster lock serializes writers. Check all existing vectors before accepting new ones.
+    ).bind(&config.model_key).bind(256_i64).fetch_all(pool).await?;
+    // The embedding lease serializes writers without holding a transaction
+    // over a model request. Check existing dimensions before accepting vectors.
     let dimensions: (Option<i32>, Option<i32>) = sqlx::query_as(
         "SELECT min(dimensions),max(dimensions) FROM report_embeddings WHERE model=$1",
     )
@@ -671,6 +993,10 @@ async fn embed_pending(pool: &PgPool, config: &EmbeddingConfig) -> Result<usize>
     let mut model_dimensions = dimensions.0;
     let mut completed = 0;
     for batch in pending.chunks(EMBEDDING_BATCH) {
+        {
+            let mut db = pool.acquire().await?;
+            renew_embedding_lease(&mut db, token).await?;
+        }
         let mut hashes = Vec::new();
         let mut texts = Vec::new();
         for row in batch {
@@ -690,6 +1016,7 @@ async fn embed_pending(pool: &PgPool, config: &EmbeddingConfig) -> Result<usize>
         validate_model_dimensions(model_dimensions, batch_dimensions)?;
         model_dimensions = Some(batch_dimensions as i32);
         let mut tx = pool.begin().await?;
+        renew_embedding_lease(&mut tx, token).await?;
         for ((hash, text), vector) in hashes.iter().zip(&texts).zip(vectors) {
             let dimensions = vector.len();
             let vector = serde_json::to_string(&vector)?;
@@ -1171,16 +1498,122 @@ async fn cluster_incoming(db: &mut PgConnection, model: &str) -> Result<(usize, 
                 id
             }
         };
-        sqlx::query("INSERT INTO discovery_cluster_reports(cluster_id,report_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(&cluster_id).bind(&story.id).execute(&mut *db).await?;
+        let inserted = sqlx::query("INSERT INTO discovery_cluster_reports(cluster_id,report_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(&cluster_id).bind(&story.id).execute(&mut *db).await?.rows_affected();
+        if inserted == 1 {
+            sqlx::query("INSERT INTO discovery_membership_events(report_id,to_cluster_id,reason,model,threshold)
+                        VALUES($1,$2,'classified',$3,$4)")
+                .bind(&story.id).bind(&cluster_id).bind(model).bind(threshold).execute(&mut *db).await?;
+        }
         touched.insert(cluster_id);
     }
     Ok((count, touched))
 }
 
+// Correct only uncommissioned memberships. Existing editorial and publication
+// snapshots continue to refer to their immutable historical membership.
+async fn split_changed_memberships(
+    db: &mut PgConnection,
+    model: &str,
+    touched: &mut HashSet<String>,
+) -> Result<()> {
+    let threshold = crate::runtime_config::setting("RED_LETTER_CLUSTER_SIMILARITY")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.84)
+        .clamp(0.70, 0.99);
+    let rows = sqlx::query(
+        "SELECT f.*,c.id AS cluster_id,c.anchor_report_id,a.metadata_hash AS anchor_hash,
+           CASE WHEN vector_dims(e.embedding)=vector_dims(ae.embedding)
+                THEN 1-(e.embedding <=> ae.embedding) END AS similarity
+         FROM discovery_cluster_reports r JOIN discovery_clusters c ON c.id=r.cluster_id
+         JOIN feed_reports f ON f.id=r.report_id
+         JOIN feed_reports a ON a.id=c.anchor_report_id
+         JOIN report_embeddings e ON e.input_hash=f.embedding_input_hash AND e.model=$1
+         JOIN report_embeddings ae ON ae.input_hash=a.embedding_input_hash AND ae.model=$1
+         LEFT JOIN discovery_membership_checks ck ON ck.report_id=f.id
+         WHERE r.report_id<>c.anchor_report_id AND f.embedding_allowed
+           AND c.last_activity_at>now()-interval '7 days'
+           AND f.metadata_hash IS NOT NULL AND a.metadata_hash IS NOT NULL
+           AND (ck.report_id IS NULL OR ck.cluster_id<>c.id OR ck.metadata_hash<>f.metadata_hash
+                OR ck.anchor_hash<>a.metadata_hash OR ck.model<>$1 OR ck.threshold<>$3)
+           AND NOT EXISTS(SELECT 1 FROM newsroom_assignments n WHERE n.cluster_id=c.id)
+         ORDER BY c.id,f.id LIMIT $2",
+    )
+    .bind(model)
+    .bind(WORK_LIMIT)
+    .bind(threshold)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut anchors = HashMap::new();
+    for row in rows {
+        let story = Story::from_row(&row)?;
+        let old: String = row.try_get("cluster_id")?;
+        let anchor_id: String = row.try_get("anchor_report_id")?;
+        let anchor_hash: String = row.try_get("anchor_hash")?;
+        sqlx::query("INSERT INTO discovery_membership_checks(report_id,cluster_id,metadata_hash,anchor_hash,model,threshold)
+                    VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(report_id) DO UPDATE SET
+                    cluster_id=EXCLUDED.cluster_id,metadata_hash=EXCLUDED.metadata_hash,anchor_hash=EXCLUDED.anchor_hash,
+                    model=EXCLUDED.model,threshold=EXCLUDED.threshold,checked_at=clock_timestamp()")
+            .bind(&story.id).bind(&old).bind(&story.metadata_hash).bind(anchor_hash).bind(model).bind(threshold)
+            .execute(&mut *db).await?;
+        let Some(similarity) = row.try_get::<Option<f64>, _>("similarity")? else {
+            continue;
+        };
+        if !anchors.contains_key(&anchor_id) {
+            let anchor = sqlx::query("SELECT * FROM feed_reports WHERE id=$1")
+                .bind(&anchor_id)
+                .fetch_one(&mut *db)
+                .await?;
+            anchors.insert(anchor_id.clone(), Story::from_row(&anchor)?);
+        }
+        let anchor = &anchors[&anchor_id];
+        let needed = threshold
+            + if story.section != anchor.section {
+                0.04
+            } else {
+                0.0
+            };
+        if same_event(&story, anchor, similarity, needed) {
+            continue;
+        }
+        let new = stable_id(
+            "event",
+            &format!(
+                "{}:split:{old}:{model}:{}:{threshold}",
+                story.id, story.metadata_hash
+            ),
+        );
+        sqlx::query(
+            "INSERT INTO discovery_clusters(id,anchor_report_id,last_activity_at,headline,section)
+                    VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(&new)
+        .bind(&story.id)
+        .bind(story.time())
+        .bind(&story.headline)
+        .bind(&story.section)
+        .execute(&mut *db)
+        .await?;
+        let changed = sqlx::query("UPDATE discovery_cluster_reports SET cluster_id=$1 WHERE cluster_id=$2 AND report_id=$3")
+            .bind(&new).bind(&old).bind(&story.id).execute(&mut *db).await?.rows_affected();
+        if changed == 1 {
+            sqlx::query("INSERT INTO discovery_membership_events(report_id,from_cluster_id,to_cluster_id,reason,model,threshold)
+                        VALUES($1,$2,$3,'split',$4,$5)")
+                .bind(&story.id).bind(&old).bind(&new).bind(model).bind(threshold).execute(&mut *db).await?;
+            touched.extend([old, new]);
+        }
+    }
+    Ok(())
+}
+
 // Reconcile clusters with one usable publisher report, even if several
 // aggregator hints are already attached. Commissioned clusters stay frozen.
-async fn reconcile_singles(db: &mut PgConnection, model: &str, threshold: f64, touched: &mut HashSet<String>) -> Result<()> {
+async fn reconcile_singles(
+    db: &mut PgConnection,
+    model: &str,
+    threshold: f64,
+    touched: &mut HashSet<String>,
+) -> Result<()> {
     let sources = crate::retrieval::evidence_sources()?;
     let rows = sqlx::query(
         "WITH eligible AS MATERIALIZED (
@@ -1193,12 +1626,22 @@ async fn reconcile_singles(db: &mut PgConnection, model: &str, threshold: f64, t
          WHERE c.current_snapshot_id IS NOT NULL AND c.last_activity_at>now()-interval '7 days'
            AND NOT EXISTS (SELECT 1 FROM eligible x WHERE x.cluster_id=c.id AND x.report_id<>f.id)
            AND NOT EXISTS (SELECT 1 FROM newsroom_assignments a WHERE a.cluster_id=c.id)
-         ORDER BY c.last_activity_at DESC,c.id LIMIT 2200"
-    ).bind(sources).fetch_all(&mut *db).await?;
+           AND NOT EXISTS (SELECT 1 FROM discovery_membership_events e WHERE e.to_cluster_id=c.id
+               AND e.reason='split' AND e.model=$2 AND e.threshold=$3)
+         ORDER BY c.last_activity_at DESC,c.id LIMIT 2200",
+    )
+    .bind(sources)
+    .bind(model)
+    .bind(threshold)
+    .fetch_all(&mut *db)
+    .await?;
     let mut stories = HashMap::new();
     for row in rows {
         let story = Story::from_row(&row)?;
-        stories.insert(story.id.clone(), (row.try_get::<String,_>("cluster_id")?, story));
+        stories.insert(
+            story.id.clone(),
+            (row.try_get::<String, _>("cluster_id")?, story),
+        );
     }
     let ids: Vec<_> = stories.keys().cloned().collect();
     let pairs: Vec<(String,String,f64,bool)> = sqlx::query_as(
@@ -1232,20 +1675,44 @@ async fn reconcile_singles(db: &mut PgConnection, model: &str, threshold: f64, t
          ORDER BY similarity DESC,a.id,b.id"
     ).bind(model).bind(ids).bind(threshold).fetch_all(&mut *db).await?;
     let mut used = HashSet::new();
-    for (left,right,similarity,hinted) in pairs {
-        if used.contains(&left) || used.contains(&right) { continue; }
-        let (target,a) = &stories[&left];
-        let (old,b) = &stories[&right];
-        let base = if hinted {threshold.min(0.68)} else {threshold};
-        let needed = if a.section == b.section || hinted {base} else {base+0.02};
-        if !same_event(a,b,similarity,needed) || syndicated(a,b) || independence(&[a.clone(),b.clone()]).1 < 2 { continue; }
+    for (left, right, similarity, hinted) in pairs {
+        if used.contains(&left) || used.contains(&right) {
+            continue;
+        }
+        let (target, a) = &stories[&left];
+        let (old, b) = &stories[&right];
+        let base = if hinted {
+            threshold.min(0.68)
+        } else {
+            threshold
+        };
+        let needed = if a.section == b.section || hinted {
+            base
+        } else {
+            base + 0.02
+        };
+        if !same_event(a, b, similarity, needed)
+            || syndicated(a, b)
+            || independence(&[a.clone(), b.clone()]).1 < 2
+        {
+            continue;
+        }
+        sqlx::query("INSERT INTO discovery_membership_events(report_id,from_cluster_id,to_cluster_id,reason,model,threshold)
+                    SELECT report_id,cluster_id,$1,'merged',$3,$4 FROM discovery_cluster_reports WHERE cluster_id=$2")
+            .bind(target).bind(old).bind(model).bind(threshold).execute(&mut *db).await?;
         sqlx::query("UPDATE discovery_cluster_reports SET cluster_id=$1 WHERE cluster_id=$2")
-            .bind(target).bind(old).execute(&mut *db).await?;
+            .bind(target)
+            .bind(old)
+            .execute(&mut *db)
+            .await?;
         // Anchor the combined cluster to its original publisher account.
         sqlx::query("UPDATE discovery_clusters SET anchor_report_id=$2 WHERE id=$1")
-            .bind(target).bind(&left).execute(&mut *db).await?;
-        touched.extend([target.clone(),old.clone()]);
-        used.extend([left,right]);
+            .bind(target)
+            .bind(&left)
+            .execute(&mut *db)
+            .await?;
+        touched.extend([target.clone(), old.clone()]);
+        used.extend([left, right]);
     }
     Ok(())
 }
@@ -1325,38 +1792,49 @@ async fn snapshot(db: &mut PgConnection, cluster_id: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn cluster(pool: &PgPool) -> Result<Value> {
-    let config = EmbeddingConfig::from_env()?;
-    let paused = crate::runtime_config::setting("RED_LETTER_EMBEDDING_PAUSED").as_deref() == Some("true")
-        || (crate::runtime_config::setting("RED_LETTER_MODEL_PAUSED").as_deref() == Some("true")
-            && config.as_ref().is_none_or(|config| !config.is_local()));
-    if paused { return Ok(json!({"state":"paused"})); }
+async fn cluster_with_lease(
+    pool: &PgPool,
+    config: Option<&EmbeddingConfig>,
+    token: &str,
+) -> Result<Value> {
     let policies = feeds::discovery_policies(&registry()?)?;
-    let mut lock = pool.begin().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(CLUSTER_LOCK)
-        .fetch_one(&mut *lock)
-        .await?;
-    if !locked {
-        return Ok(json!({"state":"cluster_running"}));
+    // Reconcile configuration under the cluster lock, then release it before
+    // any embedding request. Editorial work can proceed while a provider runs.
+    {
+        let mut tx = pool.begin().await?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(CLUSTER_LOCK)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !locked {
+            return Ok(json!({"state":"cluster_running"}));
+        }
+        sync_policies(&mut tx, &policies).await?;
+        backfill_metadata(&mut tx, &policies).await?;
+        tx.commit().await?;
     }
-    // A bounded background reconciliation compares recent publisher vectors.
-    // Its timeout must not change the short timeout on reader API connections.
-    sqlx::query("SET LOCAL statement_timeout = '45s'").execute(&mut *lock).await?;
-    let mut prep = pool.begin().await?;
-    sync_policies(&mut prep, &policies).await?;
-    backfill_metadata(&mut prep, &policies).await?;
-    prep.commit().await?;
     let Some(config) = config else {
-        lock.commit().await?;
         return Ok(
             json!({"state":"embedding_unconfigured","reportsClustered":0,"snapshotsCreated":0}),
         );
     };
-    let embedded = embed_pending(pool, &config).await?;
-    let (count, mut touched) = cluster_incoming(&mut lock, &config.model_key).await?;
-    // Compare persisted state directly. Poll completion timestamps can predate a concurrent
-    // snapshot transaction even when their writes commit afterward.
+    let embedded = embed_pending(pool, config, token).await?;
+    let mut tx = pool.begin().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(CLUSTER_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !locked {
+        return Ok(json!({"state":"cluster_running","embeddingsCreated":embedded}));
+    }
+    renew_embedding_lease(&mut tx, token).await?;
+    sqlx::query("SET LOCAL statement_timeout='45s'")
+        .execute(&mut *tx)
+        .await?;
+    let mut touched = HashSet::new();
+    split_changed_memberships(&mut tx, &config.model_key, &mut touched).await?;
+    let (count, incoming) = cluster_incoming(&mut tx, &config.model_key).await?;
+    touched.extend(incoming);
     let changed: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT c.id FROM discovery_clusters c
          JOIN discovery_cluster_reports r ON r.cluster_id=c.id JOIN feed_reports f ON f.id=r.report_id
@@ -1367,18 +1845,52 @@ pub async fn cluster(pool: &PgPool) -> Result<Value> {
                  OR s.report->>'independenceGroup' IS DISTINCT FROM f.independence_group
                  OR s.report->>'syndicationGroup' IS DISTINCT FROM f.syndication_group))
             OR (NOT f.embedding_allowed AND s.report_id IS NOT NULL)"
-    ).fetch_all(&mut *lock).await?;
+    ).fetch_all(&mut *tx).await?;
     touched.extend(changed);
     let mut snapshots = 0;
     for id in touched {
-        if snapshot(&mut lock, &id).await? {
+        if snapshot(&mut tx, &id).await? {
             snapshots += 1;
         }
     }
-    lock.commit().await?;
+    tx.commit().await?;
     Ok(
         json!({"state":"complete","embeddingsCreated":embedded,"reportsClustered":count,"snapshotsCreated":snapshots}),
     )
+}
+
+pub async fn cluster(pool: &PgPool) -> Result<Value> {
+    let config = EmbeddingConfig::from_env()?;
+    let paused = crate::runtime_config::setting("RED_LETTER_EMBEDDING_PAUSED").as_deref()
+        == Some("true")
+        || (crate::runtime_config::setting("RED_LETTER_MODEL_PAUSED").as_deref() == Some("true")
+            && config.as_ref().is_none_or(|config| !config.is_local()));
+    if paused {
+        return Ok(json!({"state":"paused"}));
+    }
+    let token = claim_token()?;
+    let claimed: Option<String> = sqlx::query_scalar(
+        "INSERT INTO discovery_work_leases(kind,token,expires_at)
+         VALUES('embedding',$1,clock_timestamp()+interval '10 minutes')
+         ON CONFLICT(kind) DO UPDATE SET token=EXCLUDED.token,expires_at=EXCLUDED.expires_at
+         WHERE discovery_work_leases.expires_at<=clock_timestamp() RETURNING token",
+    )
+    .bind(&token)
+    .fetch_optional(pool)
+    .await?;
+    if claimed.is_none() {
+        return Ok(json!({"state":"cluster_running"}));
+    }
+    let result = cluster_with_lease(pool, config.as_ref(), &token).await;
+    if let Err(error) =
+        sqlx::query("DELETE FROM discovery_work_leases WHERE kind='embedding' AND token=$1")
+            .bind(&token)
+            .execute(pool)
+            .await
+    {
+        eprintln!("Embedding lease release deferred: {error}");
+    }
+    result
 }
 
 pub async fn clusters_for_editor(
@@ -1538,7 +2050,9 @@ mod tests {
         let default =
             EmbeddingConfig::parse("http://mock:8080/v1", "model", None, None, true).unwrap();
         assert_eq!(config.model_key, default.model_key);
-        assert!(matches!(config.backend, EmbeddingBackend::Remote { url, key: None, .. } if url.as_str() == "http://mock:8080/v1/embeddings"));
+        assert!(
+            matches!(config.backend, EmbeddingBackend::Remote { url, key: None, .. } if url.as_str() == "http://mock:8080/v1/embeddings")
+        );
         assert!(EmbeddingConfig::parse("http://mock:8080/v1", "model", None, None, false).is_err());
         assert!(
             EmbeddingConfig::parse("http://localhost/v1", "model", None, Some("secret"), true)

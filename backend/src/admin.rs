@@ -1,6 +1,6 @@
 //! SSH administration protocol. All requests and responses use JSON on stdin/stdout.
 //! The host launcher supplies the database connection and authenticated SSH identity.
-use crate::{discovery, feeds, model, newsroom, retrieval, runtime_config};
+use crate::{feeds, model, newsroom, retrieval, runtime_config};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,6 +12,7 @@ use std::{
 };
 
 const LOCK: i64 = 20541030;
+const PUBLICATION_LOCK: i64 = 20541001;
 const MAX_INPUT: u64 = 1024 * 1024;
 const TABLES: &[(&str, &str)] = &[
     ("feed_reports", "discovered_at DESC,id"),
@@ -53,6 +54,19 @@ const TABLES: &[(&str, &str)] = &[
     ("live_events", "id"),
     ("briefing", "id"),
     ("admin_audit", "id DESC"),
+    ("ops_stage_runs", "started_at DESC,id"),
+    ("ops_pipeline_events", "occurred_at DESC,id"),
+    ("ops_feed_poll_attempts", "started_at DESC,id"),
+    ("ops_admin_operations", "requested_at DESC,id"),
+    ("feed_poll_jobs", "due_at,source_id"),
+    ("feed_poll_attempts", "started_at DESC,id"),
+    (
+        "feed_report_observations",
+        "observed_at DESC,attempt_id,report_id",
+    ),
+    ("discovery_membership_events", "id DESC"),
+    ("credential_active", "purpose"),
+    ("credential_versions", "created_at DESC,purpose,version"),
     ("report_embeddings", "created_at DESC,input_hash,model"),
     ("article_aliases", "alias"),
     ("schema_migrations", "name"),
@@ -290,7 +304,13 @@ fn definitions() -> Vec<Value> {
         items.push(json!({"key":format!("RED_LETTER_{key}"),"group":group,"type":"integer","default":default,"min":min,"max":max,"description":description}));
     }
     for (key, group, default, options, description) in [
-        ("MODEL_PROFILE", "Models", "custom", vec!["custom", model::FREE_PROFILE, model::GEMINI_PROFILE], "Provider profile for editorial roles"),
+        (
+            "MODEL_PROFILE",
+            "Models",
+            "custom",
+            vec!["custom", model::FREE_PROFILE, model::GEMINI_PROFILE],
+            "Provider profile for editorial roles",
+        ),
         (
             "NEWSROOM_MODE",
             "Publication",
@@ -313,6 +333,10 @@ fn definitions() -> Vec<Value> {
     items.push(json!({"key":"RED_LETTER_REQUIRE_FULL_ARTICLE_EVIDENCE","group":"Writer","type":"boolean","default":false,"description":"Require at least one full-page or publisher API source in every newsroom article"}));
     items.push(json!({"key":"RED_LETTER_POLL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause automatic RSS polling"}));
     items.push(json!({"key":"RED_LETTER_MODEL_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause editorial and remote embedding model calls"}));
+    for role in ["EDITOR", "WRITER", "VALIDATOR", "EDITION"] {
+        items.push(json!({"key":format!("RED_LETTER_{role}_PAUSED"),"group":"Models","type":"boolean","default":false,
+            "description":format!("Pause {role} model calls")}));
+    }
     items.push(json!({"key":"RED_LETTER_EDITOR_REVIEW_REVISION","group":"Editor","type":"text","default":"initial","description":"Change to trigger reconsideration under a new editorial revision"}));
     items.push(json!({"key":model::OPENROUTER_KEY,"group":"Models","type":"secret","default":null,"description":"OpenRouter API key for the free Nemotron profile (masked)"}));
     items.push(json!({"key":model::GEMINI_KEY,"group":"Models","type":"secret","default":null,"description":"Gemini API key for the free writer and reviewer profile (masked)"}));
@@ -416,32 +440,211 @@ fn validate_setting(key: &str, value: &Value) -> Result<&'static str> {
     };
     Ok(kind)
 }
+async fn lock_admin(db: &mut PgConnection, publication: bool) -> Result<()> {
+    if publication {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(PUBLICATION_LOCK)
+            .execute(&mut *db)
+            .await?;
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn configured_value(db: &mut PgConnection, key: &str) -> Result<Option<String>> {
+    let stored: Option<Value> = sqlx::query_scalar("SELECT value FROM admin_settings WHERE key=$1")
+        .bind(key)
+        .fetch_optional(db)
+        .await?;
+    Ok(stored
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string())
+        })
+        .or_else(|| env::var(key).ok())
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty()))
+}
+
+async fn configured_endpoint(db: &mut PgConnection, key: &str) -> Result<String> {
+    let prefix = key
+        .strip_suffix("_KEY")
+        .context("Invalid credential purpose")?;
+    let endpoint = configured_value(db, &format!("{prefix}_URL")).await?;
+    let endpoint = if endpoint.is_none()
+        && matches!(
+            key,
+            "RED_LETTER_EDITOR_KEY"
+                | "RED_LETTER_WRITER_KEY"
+                | "RED_LETTER_VALIDATOR_KEY"
+                | "RED_LETTER_EDITION_KEY"
+        ) {
+        configured_value(db, "RED_LETTER_SYNTHESIS_URL").await?
+    } else {
+        endpoint
+    };
+    endpoint.context("Configure the endpoint before entering its credential")
+}
+
+// OpenAI-compatible providers expose a model list alongside chat and embedding
+// endpoints. Verification never follows redirects or sends a generation request.
+fn custom_metadata_url(endpoint: &str) -> Result<url::Url> {
+    runtime_config::credential_origin(endpoint)?;
+    let mut url = url::Url::parse(endpoint)?;
+    let path = url.path().trim_end_matches('/');
+    let base = path
+        .strip_suffix("/chat/completions")
+        .or_else(|| path.strip_suffix("/embeddings"))
+        .unwrap_or(path);
+    let metadata = format!("{base}/models");
+    url.set_path(&metadata);
+    Ok(url)
+}
+
+async fn verify_custom_key(key: &str, endpoint: &str) -> Result<()> {
+    let url = custom_metadata_url(endpoint)?;
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?
+        .get(url)
+        .bearer_auth(key)
+        .send()
+        .await
+        .map_err(|error| error.without_url())
+        .context("Credential verification failed")?;
+    ensure!(
+        response.status().is_success(),
+        "Provider rejected credential verification with HTTP {}",
+        response.status()
+    );
+    Ok(())
+}
+
+async fn store_credential(
+    db: &mut PgConnection,
+    who: &Identity,
+    purpose: &str,
+    value: Option<&str>,
+    origin: Option<&str>,
+    verified: bool,
+) -> Result<()> {
+    if crate::secret_store::configured() {
+        let existed = crate::secret_store::active(&mut *db, purpose)
+            .await?
+            .is_some_and(|(version, _, _)| version.is_some());
+        crate::secret_store::activate(&mut *db, purpose, value, origin, verified).await?;
+        return audit(
+            db,
+            who,
+            "credential",
+            purpose,
+            json!({"configured":existed}),
+            json!({"configured":value.is_some(),"origin":origin,"verified":verified}),
+        )
+        .await;
+    }
+    ensure!(
+        !matches!(
+            env::var("RED_LETTER_ENVIRONMENT").as_deref(),
+            Ok("production" | "staging")
+        ),
+        "Protected credential store is required"
+    );
+    let existed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_secrets WHERE key=$1 AND value <> '')",
+    )
+    .bind(purpose)
+    .fetch_one(&mut *db)
+    .await?;
+    sqlx::query("INSERT INTO admin_secrets(key,value,origin,verified_at) VALUES($1,$2,$3,CASE WHEN $4 THEN now() ELSE NULL END)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value,origin=excluded.origin,verified_at=excluded.verified_at,updated_at=now()")
+        .bind(purpose).bind(value.unwrap_or("")).bind(origin).bind(verified).execute(&mut *db).await?;
+    audit(
+        db,
+        who,
+        "credential",
+        purpose,
+        json!({"configured":existed}),
+        json!({"configured":value.is_some(),"origin":origin,"verified":verified}),
+    )
+    .await
+}
+
 async fn settings(pool: &PgPool) -> Result<Value> {
+    let mut db = pool.acquire().await?;
     let overrides: BTreeMap<String, Value> =
         sqlx::query_as::<_, (String, Value)>("SELECT key,value FROM admin_settings")
             .fetch_all(pool)
             .await?
             .into_iter()
             .collect();
-    let secrets: Vec<String> = sqlx::query_scalar("SELECT key FROM admin_secrets")
-        .fetch_all(pool)
-        .await?;
+    let secrets: Vec<(
+        String,
+        bool,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )> = if crate::secret_store::configured() {
+        sqlx::query_as("SELECT a.purpose,a.version IS NOT NULL,v.origin,v.verified_at FROM credential_active a LEFT JOIN credential_versions v ON v.purpose=a.purpose AND v.version=a.version")
+            .fetch_all(pool).await?
+    } else {
+        sqlx::query_as("SELECT key,value <> '',origin,verified_at FROM admin_secrets")
+            .fetch_all(pool)
+            .await?
+    };
     let mut rows = definitions();
     for row in &mut rows {
         let key = row["key"].as_str().unwrap().to_owned();
         if row["type"] == "secret" {
-            row["value"] = json!(if secrets.iter().any(|k| k == &key)
-                || env::var(&key).is_ok_and(|s| !s.is_empty())
-            {
+            let stored = secrets.iter().find(|(k, _, _, _)| k == &key);
+            let environment = !crate::secret_store::configured()
+                && stored.is_none()
+                && env::var_os(&key).is_some_and(|v| !v.is_empty());
+            let (configured, origin, verified_at, source) = match stored {
+                Some((_, configured, origin, verified_at)) => {
+                    (*configured, origin.clone(), *verified_at, "database")
+                }
+                None => (
+                    environment,
+                    runtime_config::environment_credential_origin(&key),
+                    None,
+                    if environment {
+                        "environment"
+                    } else {
+                        "default"
+                    },
+                ),
+            };
+            let expected = if configured {
+                match key.as_str() {
+                    model::OPENROUTER_KEY => {
+                        runtime_config::credential_origin(model::OPENROUTER_URL).ok()
+                    }
+                    model::GEMINI_KEY => runtime_config::credential_origin(model::GEMINI_URL).ok(),
+                    _ => configured_endpoint(&mut db, &key)
+                        .await
+                        .ok()
+                        .and_then(|endpoint| runtime_config::credential_origin(&endpoint).ok()),
+                }
+            } else {
+                None
+            };
+            let matches = configured && origin.is_some() && origin == expected;
+            row["value"] = json!(if matches {
                 "Configured"
+            } else if configured {
+                "Destination changed or unbound, re-entry required"
             } else {
                 "Unset"
             });
-            row["origin"] = json!(if secrets.iter().any(|k| k == &key) {
-                "database"
-            } else {
-                "environment"
-            });
+            row["bindingMatches"] = json!(matches);
+            row["origin"] = json!(source);
+            row["credentialOrigin"] = json!(origin);
+            row["verifiedAt"] = json!(verified_at);
         } else {
             let (v, origin) = if let Some(v) = overrides.get(&key) {
                 (v.clone(), "database")
@@ -479,34 +682,44 @@ async fn set_setting(pool: &PgPool, who: &Identity, req: &Value, reset: bool) ->
     } else {
         validate_setting(key, &req["value"])?;
     }
+    // Verify a replacement before taking locks or replacing a working key.
+    let binding = if secret && !reset {
+        ensure!(
+            !matches!(key, model::OPENROUTER_KEY | model::GEMINI_KEY),
+            "Use the provider configuration command to verify this credential"
+        );
+        let supplied = required(req, "origin")?;
+        let parsed = url::Url::parse(supplied).context("Invalid credential origin")?;
+        ensure!(parsed.path() == "/", "Enter an HTTPS origin without a path");
+        let origin = runtime_config::credential_origin(supplied)?;
+        let mut db = pool.acquire().await?;
+        let endpoint = configured_endpoint(&mut db, key).await?;
+        ensure!(
+            runtime_config::credential_origin(&endpoint)? == origin,
+            "Credential origin does not match the configured endpoint"
+        );
+        drop(db);
+        verify_custom_key(req["value"].as_str().unwrap(), &endpoint).await?;
+        Some((endpoint, origin))
+    } else {
+        None
+    };
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(LOCK)
-        .execute(&mut *tx)
-        .await?;
+    lock_admin(
+        &mut tx,
+        matches!(key, "RED_LETTER_NEWSROOM_MODE" | "RED_LETTER_NEWS_MODE"),
+    )
+    .await?;
     if secret {
-        let existed: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_secrets WHERE key=$1)")
-                .bind(key)
-                .fetch_one(&mut *tx)
-                .await?;
-        if reset {
-            sqlx::query("DELETE FROM admin_secrets WHERE key=$1")
-                .bind(key)
-                .execute(&mut *tx)
-                .await?;
+        if let Some((endpoint, origin)) = &binding {
+            ensure!(
+                configured_endpoint(&mut tx, key).await? == *endpoint,
+                "Endpoint changed during verification. Retry the credential update"
+            );
+            store_credential(&mut tx, who, key, req["value"].as_str(), Some(origin), true).await?;
         } else {
-            sqlx::query("INSERT INTO admin_secrets(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()").bind(key).bind(req["value"].as_str().unwrap()).execute(&mut *tx).await?;
+            store_credential(&mut tx, who, key, None, None, false).await?;
         }
-        audit(
-            &mut tx,
-            who,
-            "credential",
-            key,
-            json!({"configured":existed}),
-            json!({"configured":!reset}),
-        )
-        .await?;
     } else {
         let before: Option<Value> =
             sqlx::query_scalar("SELECT value FROM admin_settings WHERE key=$1")
@@ -550,105 +763,264 @@ async fn set_setting(pool: &PgPool, who: &Identity, req: &Value, reset: bool) ->
     tx.commit().await?;
     Ok(json!({"saved":true,"key":key}))
 }
-async fn configure_openrouter(pool: &PgPool, who: &Identity, request: &Value) -> Result<Value> {
-    who.allow(Role::Administrator)?;
-    let key = required(request, "key")?;
-    validate_setting(model::OPENROUTER_KEY, &json!(key))?;
-    ensure!(key.starts_with("sk-or-") && key.len() >= 32 && key.trim() == key,
-        "Enter the API key copied from OpenRouter");
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(LOCK).execute(&mut *tx).await?;
-    let existed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_secrets WHERE key=$1)")
-        .bind(model::OPENROUTER_KEY).fetch_one(&mut *tx).await?;
-    sqlx::query("INSERT INTO admin_secrets(key,value) VALUES($1,$2)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
-        .bind(model::OPENROUTER_KEY).bind(key).execute(&mut *tx).await?;
-    audit(&mut tx, who, "credential", model::OPENROUTER_KEY,
-        json!({"configured":existed}), json!({"configured":true})).await?;
-    for (setting, value) in [
-        ("RED_LETTER_MODEL_PROFILE", json!(model::FREE_PROFILE)),
-        ("RED_LETTER_MODEL_PAUSED", json!(false)),
-        ("RED_LETTER_LAYOUT_STRATEGY", json!("priority")),
-    ] {
-        let before: Option<Value> = sqlx::query_scalar("SELECT value FROM admin_settings WHERE key=$1")
-            .bind(setting).fetch_optional(&mut *tx).await?;
-        sqlx::query("INSERT INTO admin_settings(key,value) VALUES($1,$2)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
-            .bind(setting).bind(&value).execute(&mut *tx).await?;
-        audit(&mut tx, who, "setting_set", setting, before.unwrap_or(Value::Null), value).await?;
+fn validate_fixed_key(purpose: &str, key: &str) -> Result<()> {
+    validate_setting(purpose, &json!(key))?;
+    ensure!(
+        key.trim() == key && !key.chars().any(char::is_whitespace),
+        "Invalid credential"
+    );
+    match purpose {
+        model::OPENROUTER_KEY => ensure!(
+            key.starts_with("sk-or-") && key.len() >= 32,
+            "Enter the API key copied from OpenRouter"
+        ),
+        model::GEMINI_KEY => ensure!(
+            key.len() >= 20,
+            "Enter the Gemini API key from the intended Google AI Studio project"
+        ),
+        _ => bail!("Unknown provider"),
     }
-    tx.commit().await?;
-    runtime_config::refresh(pool, true).await?;
-    Ok(json!({"configured":true,"model":model::NEMOTRON,"profile":model::FREE_PROFILE,
-        "dailyCallCeiling":48,"commissionTarget":model::commission_target(100),"mode":runtime_config::setting("RED_LETTER_NEWSROOM_MODE").unwrap_or_else(||"shadow".into())}))
-}
-
-async fn verify_openrouter(pool: &PgPool, who: &Identity) -> Result<Value> {
-    who.allow(Role::Administrator)?;
-    runtime_config::refresh(pool, true).await?;
-    let key = runtime_config::setting(model::OPENROUTER_KEY).context("OpenRouter key is not configured")?;
-    let response = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15)).build()?
-        .get("https://openrouter.ai/api/v1/key").bearer_auth(key).send().await
-        .map_err(|error| error.without_url()).context("OpenRouter key verification failed")?;
-    ensure!(response.status().is_success(), "OpenRouter rejected verification with HTTP {}", response.status());
-    Ok(json!({"verified":true,"model":model::NEMOTRON,"profile":runtime_config::setting("RED_LETTER_MODEL_PROFILE")}))
-}
-
-async fn check_gemini_key(key: &str) -> Result<()> {
-    let response = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15)).build()?
-        .get("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite")
-        .header("x-goog-api-key", key).send().await
-        .map_err(|error| error.without_url()).context("Gemini key verification failed")?;
-    ensure!(response.status().is_success(), "Gemini rejected model verification with HTTP {}", response.status());
     Ok(())
 }
 
-async fn configure_gemini(pool: &PgPool, who: &Identity, request: &Value) -> Result<Value> {
-    who.allow(Role::Administrator)?;
-    let key = required(request, "key")?;
-    validate_setting(model::GEMINI_KEY, &json!(key))?;
-    ensure!(key.len() >= 20 && key.trim() == key && !key.chars().any(char::is_whitespace),
-        "Enter the Gemini API key from the free Google AI Studio project");
-    runtime_config::refresh(pool, true).await?;
-    ensure!(runtime_config::setting(model::OPENROUTER_KEY).is_some(),
-        "Configure the OpenRouter editor key before enabling Gemini");
-    check_gemini_key(key).await?;
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(LOCK).execute(&mut *tx).await?;
-    let existed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_secrets WHERE key=$1)")
-        .bind(model::GEMINI_KEY).fetch_one(&mut *tx).await?;
-    sqlx::query("INSERT INTO admin_secrets(key,value) VALUES($1,$2)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
-        .bind(model::GEMINI_KEY).bind(key).execute(&mut *tx).await?;
-    audit(&mut tx, who, "credential", model::GEMINI_KEY,
-        json!({"configured":existed}), json!({"configured":true})).await?;
-    for (setting, value) in [
-        ("RED_LETTER_MODEL_PROFILE", json!(model::GEMINI_PROFILE)),
-        ("RED_LETTER_MODEL_PAUSED", json!(false)),
-        ("RED_LETTER_LAYOUT_STRATEGY", json!("priority")),
-    ] {
-        let before: Option<Value> = sqlx::query_scalar("SELECT value FROM admin_settings WHERE key=$1")
-            .bind(setting).fetch_optional(&mut *tx).await?;
-        sqlx::query("INSERT INTO admin_settings(key,value) VALUES($1,$2)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()")
-            .bind(setting).bind(&value).execute(&mut *tx).await?;
-        audit(&mut tx, who, "setting_set", setting, before.unwrap_or(Value::Null), value).await?;
-    }
-    tx.commit().await?;
-    runtime_config::refresh(pool, true).await?;
-    Ok(json!({"configured":true,"writer":model::GEMINI_MODEL,"validator":model::GEMINI_MODEL,
-        "editor":model::NEMOTRON,"profile":model::GEMINI_PROFILE,
-        "commissionTarget":model::commission_target(100)}))
+async fn verify_fixed_key(purpose: &str, key: &str) -> Result<()> {
+    // These destinations are fixed by the provider profile. Never follow a
+    // redirect with credentials, and never include provider response bodies.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let request = match purpose {
+        model::OPENROUTER_KEY => client
+            .get("https://openrouter.ai/api/v1/key")
+            .bearer_auth(key),
+        model::GEMINI_KEY => client
+            .get("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite")
+            .header("x-goog-api-key", key),
+        _ => bail!("Unknown provider"),
+    };
+    let response = request
+        .send()
+        .await
+        .map_err(|error| error.without_url())
+        .context("Provider credential verification failed")?;
+    ensure!(
+        response.status().is_success(),
+        "Provider rejected credential verification with HTTP {}",
+        response.status()
+    );
+    Ok(())
 }
 
-async fn verify_gemini(pool: &PgPool, who: &Identity) -> Result<Value> {
+async fn configure_provider(
+    pool: &PgPool,
+    who: &Identity,
+    request: &Value,
+    purpose: &str,
+) -> Result<Value> {
     who.allow(Role::Administrator)?;
-    runtime_config::refresh(pool, true).await?;
-    let key = runtime_config::setting(model::GEMINI_KEY).context("Gemini key is not configured")?;
-    check_gemini_key(&key).await?;
-    Ok(json!({"verified":true,"model":model::GEMINI_MODEL,"profile":runtime_config::setting("RED_LETTER_MODEL_PROFILE")}))
+    let key = required(request, "key")?;
+    validate_fixed_key(purpose, key)?;
+    verify_fixed_key(purpose, key).await?;
+    let origin = match purpose {
+        model::OPENROUTER_KEY => runtime_config::credential_origin(model::OPENROUTER_URL)?,
+        model::GEMINI_KEY => runtime_config::credential_origin(model::GEMINI_URL)?,
+        _ => bail!("Unknown provider"),
+    };
+    let mut tx = pool.begin().await?;
+    lock_admin(&mut tx, false).await?;
+    store_credential(&mut tx, who, purpose, Some(key), Some(&origin), true).await?;
+    let profile = configured_value(&mut tx, "RED_LETTER_MODEL_PROFILE").await?;
+    let mode = configured_value(&mut tx, "RED_LETTER_NEWSROOM_MODE").await?;
+    tx.commit().await?;
+    Ok(json!({"configured":true,"verified":true,"origin":origin,
+        "model":if purpose == model::OPENROUTER_KEY {model::NEMOTRON} else {model::GEMINI_MODEL},
+        "profile":profile.unwrap_or_else(|| "custom".into()),"mode":mode.unwrap_or_else(|| "shadow".into())}))
+}
+
+async fn verify_provider(pool: &PgPool, who: &Identity, purpose: &str) -> Result<Value> {
+    who.allow(Role::Administrator)?;
+    let endpoint = match purpose {
+        model::OPENROUTER_KEY => model::OPENROUTER_URL,
+        model::GEMINI_KEY => model::GEMINI_URL,
+        _ => bail!("Unknown provider"),
+    };
+    let origin = runtime_config::credential_origin(endpoint)?;
+    if crate::secret_store::configured() {
+        let mut db = pool.acquire().await?;
+        let (version, bound, _) = crate::secret_store::active(&mut db, purpose)
+            .await?
+            .context("Credential is not configured")?;
+        let version = version.context("Credential is unset")?;
+        ensure!(
+            bound.as_deref() == Some(origin.as_str()),
+            "Credential is bound to a different origin"
+        );
+        let key = crate::secret_store::read_version(purpose, &version)?;
+        drop(db);
+        validate_fixed_key(purpose, &key)?;
+        verify_fixed_key(purpose, &key).await?;
+        let mut tx = pool.begin().await?;
+        lock_admin(&mut tx, false).await?;
+        ensure!(
+            sqlx::query(
+                "UPDATE credential_versions v SET verified_at=now() FROM credential_active a
+            WHERE a.purpose=v.purpose AND a.version=v.version AND a.purpose=$1 AND a.version=$2"
+            )
+            .bind(purpose)
+            .bind(&version)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1,
+            "Credential changed during verification. Retry verification"
+        );
+        tx.commit().await?;
+        return Ok(json!({"verified":true,"origin":origin,"version":version}));
+    }
+    let stored: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT value,origin FROM admin_secrets WHERE key=$1")
+            .bind(purpose)
+            .fetch_optional(pool)
+            .await?;
+    let from_database = stored.is_some();
+    let key = match stored {
+        Some((Some(value), Some(bound))) if bound == origin => value,
+        Some(_) => bail!("Credential is unset or bound to a different origin"),
+        None => env::var(purpose).context("Credential is not configured")?,
+    };
+    validate_fixed_key(purpose, &key)?;
+    verify_fixed_key(purpose, &key).await?;
+    // Record verification only if the same credential is still active.
+    let mut tx = pool.begin().await?;
+    lock_admin(&mut tx, false).await?;
+    let still_active: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_secrets WHERE key=$1)")
+            .bind(purpose)
+            .fetch_one(&mut *tx)
+            .await?;
+    ensure!(
+        still_active == from_database,
+        "Credential changed during verification. Retry verification"
+    );
+    if from_database {
+        ensure!(
+            sqlx::query(
+                "UPDATE admin_secrets SET verified_at=now() WHERE key=$1 AND value=$2 AND origin=$3"
+            )
+            .bind(purpose)
+            .bind(&key)
+            .bind(&origin)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1,
+            "Credential changed during verification. Retry verification"
+        );
+    }
+    tx.commit().await?;
+    Ok(
+        json!({"verified":true,"origin":origin,"model":if purpose == model::OPENROUTER_KEY {model::NEMOTRON} else {model::GEMINI_MODEL}}),
+    )
+}
+
+async fn credential_history(
+    pool: &PgPool,
+    who: &Identity,
+    req: &Value,
+    restore: bool,
+) -> Result<Value> {
+    who.allow(Role::Administrator)?;
+    ensure!(
+        crate::secret_store::configured(),
+        "Protected credential store is unavailable"
+    );
+    let purpose = required(req, "key")?;
+    ensure!(
+        runtime_config::is_credential(purpose),
+        "Unknown credential purpose"
+    );
+    if !restore {
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(v) || jsonb_build_object('active',a.version=v.version)
+            FROM credential_versions v LEFT JOIN credential_active a ON a.purpose=v.purpose
+            WHERE v.purpose=$1 ORDER BY v.created_at DESC LIMIT 50",
+        )
+        .bind(purpose)
+        .fetch_all(pool)
+        .await?;
+        return Ok(json!(rows));
+    }
+    let version = required(req, "version")?;
+    let origin: String = sqlx::query_scalar(
+        "SELECT origin FROM credential_versions WHERE purpose=$1 AND version=$2",
+    )
+    .bind(purpose)
+    .bind(version)
+    .fetch_optional(pool)
+    .await?
+    .context("Unknown credential version")?;
+    ensure!(
+        runtime_config::credential_origin(&origin)? == origin,
+        "Unbound legacy credentials must be re-entered and verified"
+    );
+    let value = crate::secret_store::read_version(purpose, version)?;
+    let expected_endpoint = match purpose {
+        model::OPENROUTER_KEY => model::OPENROUTER_URL.to_owned(),
+        model::GEMINI_KEY => model::GEMINI_URL.to_owned(),
+        _ => configured_endpoint(&mut *pool.acquire().await?, purpose).await?,
+    };
+    ensure!(
+        runtime_config::credential_origin(&expected_endpoint)? == origin,
+        "Credential destination does not match its bound origin"
+    );
+    match purpose {
+        model::OPENROUTER_KEY | model::GEMINI_KEY => {
+            validate_fixed_key(purpose, &value)?;
+            verify_fixed_key(purpose, &value).await?;
+        }
+        _ => verify_custom_key(&value, &expected_endpoint).await?,
+    }
+    let mut tx = pool.begin().await?;
+    lock_admin(&mut tx, false).await?;
+    if !matches!(purpose, model::OPENROUTER_KEY | model::GEMINI_KEY) {
+        ensure!(
+            configured_endpoint(&mut tx, purpose).await? == expected_endpoint,
+            "Endpoint changed during verification. Retry the credential update"
+        );
+    }
+    let previous = crate::secret_store::active(&mut tx, purpose)
+        .await?
+        .and_then(|r| r.0);
+    ensure!(
+        sqlx::query(
+            "UPDATE credential_active SET version=$2,updated_at=now() WHERE purpose=$1
+        AND EXISTS(SELECT 1 FROM credential_versions WHERE purpose=$1 AND version=$2)"
+        )
+        .bind(purpose)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1,
+        "Unknown credential version"
+    );
+    sqlx::query("UPDATE credential_versions SET verified_at=now() WHERE purpose=$1 AND version=$2")
+        .bind(purpose)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+    audit(
+        &mut tx,
+        who,
+        "credential_rollback",
+        purpose,
+        json!({"version":previous}),
+        json!({"version":version}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(json!({"restored":true,"version":version}))
 }
 
 async fn list_feeds(pool: &PgPool) -> Result<Value> {
@@ -675,10 +1047,7 @@ async fn update_feed(pool: &PgPool, who: &Identity, req: &Value, action: &str) -
     let id = required(req, "id")?;
     ensure!(crate::reader::valid_id(id), "Invalid source ID");
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(LOCK)
-        .execute(&mut *tx)
-        .await?;
+    lock_admin(&mut tx, true).await?;
     let base = runtime_config::base_registry()?;
     let mut overrides = runtime_config::overrides(&mut tx).await?;
     let mut previous = runtime_config::merge_registry(&base, &overrides, true)?
@@ -688,9 +1057,11 @@ async fn update_feed(pool: &PgPool, who: &Identity, req: &Value, action: &str) -
         .find(|e| e["id"] == id)
         .cloned();
     if let Some(ref mut previous) = previous {
-        previous["override"] = json!(overrides.iter().any(|(key,_,_)| key == id));
+        previous["override"] = json!(overrides.iter().any(|(key, _, _)| key == id));
     }
-    if action == "feed_create" { ensure!(previous.is_none(), "Feed ID already exists"); }
+    if action == "feed_create" {
+        ensure!(previous.is_none(), "Feed ID already exists");
+    }
     let mut entry = match action {
         "feed_save" | "feed_create" => {
             let entry = req["entry"].clone();
@@ -771,10 +1142,12 @@ async fn table_rows(pool: &PgPool, req: &Value) -> Result<Value> {
     ensure!(search.len() <= 200, "Search exceeds limit");
     let offset = req["offset"].as_i64().unwrap_or(0).clamp(0, 1_000_000);
     let limit = req["limit"].as_i64().unwrap_or(20).clamp(1, 50);
-    let projection = if table == "report_embeddings" {
-        "to_jsonb(t)-'embedding'"
-    } else {
-        "to_jsonb(t)"
+    let projection = match table {
+        "report_embeddings" => "to_jsonb(t)-'embedding'",
+        "newsroom_jobs" | "ops_admin_operations" | "feed_poll_jobs" | "feed_poll_attempts" => {
+            "to_jsonb(t)-'lease_token'"
+        }
+        _ => "to_jsonb(t)",
     };
     let sql = format!(
         "SELECT {projection} FROM {table} t WHERE ($1='' OR strpos(lower(({projection})::text),lower($1))>0) ORDER BY {order} LIMIT $2 OFFSET $3"
@@ -797,11 +1170,23 @@ async fn overview(pool: &PgPool) -> Result<Value> {
     let entries = feeds.as_array().unwrap();
     status["counts"] = counts;
     let active: Vec<_> = entries.iter().filter(|e| e["enabled"] == true).collect();
-    let full = active.iter().filter(|e| {
-        e["body_retrieval_allowed"] == true && e["body_model_allowed"] == true
-            && e["article_evidence_allowed"] == true
-    }).count();
-    let brief = active.iter().filter(|e| e["feed_brief_allowed"] == true).count();
+    let full = active
+        .iter()
+        .filter(|e| {
+            e["body_retrieval_allowed"] == true
+                && e["body_model_allowed"] == true
+                && e["article_evidence_allowed"] == true
+        })
+        .count();
+    let brief = active
+        .iter()
+        .filter(|e| {
+            e["feed_brief_allowed"] == true
+                && !(e["body_retrieval_allowed"] == true
+                    && e["body_model_allowed"] == true
+                    && e["article_evidence_allowed"] == true)
+        })
+        .count();
     status["feeds"] = json!({
         "registered":entries.len(), "active":active.len(),
         "healthy":active.iter().filter(|e|e["health"]["state"]=="ok").count(),
@@ -892,6 +1277,51 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
             json!({"actor":who.label,"role":match who.role{Role::Viewer=>"viewer",Role::Editor=>"editor",Role::Administrator=>"administrator"}}),
         ),
         "overview" => overview(pool).await,
+        "analytics_status" => {
+            crate::analytics::status(pool, req["hours"].as_i64().unwrap_or(24)).await
+        }
+        "analytics_trace" => crate::analytics::trace(pool, required(req, "id")?).await,
+        "operation" => {
+            who.allow(Role::Editor)?;
+            crate::operations::inspect(pool, required(req, "id")?)
+                .await?
+                .context("Operation not found")
+        }
+        "edition_explain" => {
+            let slot = req["slot"]
+                .as_str()
+                .map(str::parse::<chrono::DateTime<chrono::Utc>>)
+                .transpose()
+                .context("Edition slot must be an RFC 3339 timestamp")?;
+            let plans: Vec<Value> = sqlx::query_scalar(
+                "SELECT to_jsonb(p) FROM (SELECT slot,id,state,detail,updated_at FROM newsroom_edition_plans
+                   WHERE ($1::timestamptz IS NULL OR slot=$1) ORDER BY slot DESC LIMIT 4) p")
+                .bind(slot).fetch_all(pool).await?;
+            let inventory: Vec<Value> = sqlx::query_scalar(
+                "SELECT to_jsonb(v) FROM (SELECT edition_slot, status, count(*) AS stories
+                   FROM newsroom_assignment_versions x JOIN newsroom_assignments a
+                     ON a.id=x.assignment_id AND a.current_version=x.version
+                   WHERE ($1::timestamptz IS NULL OR edition_slot=$1)
+                     AND edition_slot >= now()-interval '24 hours'
+                   GROUP BY edition_slot,status ORDER BY edition_slot DESC,status LIMIT 40) v",
+            )
+            .bind(slot)
+            .fetch_all(pool)
+            .await?;
+            Ok(json!({"plans":plans,"inventory":inventory}))
+        }
+        "job_explain" => {
+            who.allow(Role::Editor)?;
+            let key = required(req, "id")?;
+            let result: Option<Value> = sqlx::query_scalar(
+                "SELECT jsonb_build_object('job',to_jsonb(j),'assignment',to_jsonb(v)-'evidence',
+                  'events',COALESCE((SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM newsroom_events e
+                     WHERE e.job_key=j.key AND e.id IN (SELECT id FROM newsroom_events WHERE job_key=j.key ORDER BY id DESC LIMIT 30)), '[]'::jsonb))
+                 FROM newsroom_jobs j JOIN newsroom_assignment_versions v
+                  ON v.assignment_id=j.assignment_id AND v.version=j.version WHERE j.key=$1")
+                .bind(key).fetch_optional(pool).await?;
+            result.context("Job not found")
+        }
         "settings" => {
             who.allow(Role::Editor)?;
             settings(pool).await
@@ -899,10 +1329,13 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
         "setting_set" | "setting_reset" => {
             set_setting(pool, who, req, action == "setting_reset").await
         }
-        "openrouter_configure" => configure_openrouter(pool, who, req).await,
-        "openrouter_verify" => verify_openrouter(pool, who).await,
-        "gemini_configure" => configure_gemini(pool, who, req).await,
-        "gemini_verify" => verify_gemini(pool, who).await,
+        "openrouter_configure" => configure_provider(pool, who, req, model::OPENROUTER_KEY).await,
+        "openrouter_verify" => verify_provider(pool, who, model::OPENROUTER_KEY).await,
+        "gemini_configure" => configure_provider(pool, who, req, model::GEMINI_KEY).await,
+        "gemini_verify" => verify_provider(pool, who, model::GEMINI_KEY).await,
+        "credential_history" | "credential_rollback" => {
+            credential_history(pool, who, req, action == "credential_rollback").await
+        }
         "feeds" => list_feeds(pool).await,
         "feed_save" | "feed_create" | "feed_enable" | "feed_disable" | "feed_reset" => {
             update_feed(pool, who, req, action).await
@@ -915,6 +1348,8 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("UPDATE feed_poll_jobs SET due_at=now(),updated_at=now() WHERE source_id=$1 AND lease_token IS NULL")
+                .bind(id).execute(&mut *tx).await?;
             audit(&mut tx, who, action, id, Value::Null, json!("due")).await?;
             tx.commit().await?;
             Ok(json!({"scheduled":true}))
@@ -946,11 +1381,21 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
                 ),
             }
         }
-        "tables" => Ok(json!(
-            TABLES.iter().map(|(name, _)| name).collect::<Vec<_>>()
-        )),
-        "table" => table_rows(pool, req).await,
+        "tables" => {
+            who.allow(Role::Administrator)?;
+            Ok(json!(
+                TABLES.iter().map(|(name, _)| name).collect::<Vec<_>>()
+            ))
+        }
+        "table" => {
+            who.allow(Role::Administrator)?;
+            table_rows(pool, req).await
+        }
         "sql" => {
+            ensure!(
+                !crate::secret_store::configured(),
+                "SQL console is disabled with protected credential storage"
+            );
             ensure!(
                 who.ssh_owner,
                 "SQL console requires an SSH administrator session"
@@ -990,31 +1435,26 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
             tx.commit().await?;
             Ok(json!({"queued":true}))
         }
-        "stage_now" | "publish_due" => {
+        "stage_now" | "publish_due" | "poll_all" => {
             who.allow(Role::Administrator)?;
-            runtime_config::refresh(pool, true).await?;
-            ensure!(runtime_config::setting("RED_LETTER_NEWSROOM_MODE").as_deref() == Some("publish"), "Publication mode is shadow");
+            let kind = match action {
+                "stage_now" => "stage",
+                "publish_due" => "publish",
+                _ => "poll",
+            };
             let mut tx = pool.begin().await?;
-            audit(&mut tx, who, action, "current edition", Value::Null, json!("requested")).await?;
-            tx.commit().await?;
-            if action == "stage_now" { newsroom::stage(pool, true, false).await }
-            else { Ok(json!({"published":crate::publication::activate_staged(pool).await.map_err(|e| anyhow::anyhow!("{}",e.1["message"]))?})) }
-        }
-        "poll_all" => {
-            who.allow(Role::Administrator)?;
-            runtime_config::refresh(pool, true).await?;
-            let mut tx = pool.begin().await?;
+            let id = crate::operations::request(&mut tx, kind, &who.label).await?;
             audit(
                 &mut tx,
                 who,
                 action,
-                "feeds",
+                &id,
                 Value::Null,
-                json!("requested"),
+                json!({"state":"pending"}),
             )
             .await?;
             tx.commit().await?;
-            discovery::poll(pool, true).await
+            Ok(json!({"operationId":id,"state":"pending"}))
         }
         "restore" => {
             who.allow(Role::Administrator)?;
@@ -1075,6 +1515,45 @@ pub async fn run(pool: &PgPool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_verification_uses_the_bound_origin_and_never_accepts_url_secrets() {
+        assert_eq!(
+            custom_metadata_url("https://api.example.test/v1/chat/completions")
+                .unwrap()
+                .as_str(),
+            "https://api.example.test/v1/models"
+        );
+        assert_eq!(
+            custom_metadata_url("https://api.example.test:8443/v1/embeddings")
+                .unwrap()
+                .as_str(),
+            "https://api.example.test:8443/v1/models"
+        );
+        assert_eq!(
+            custom_metadata_url("https://api.example.test/v1")
+                .unwrap()
+                .as_str(),
+            "https://api.example.test/v1/models"
+        );
+        for endpoint in [
+            "http://localhost/v1/embeddings",
+            "https://user@api.example.test/v1/embeddings",
+            "https://api.example.test/v1/embeddings?token=fixture",
+        ] {
+            assert!(custom_metadata_url(endpoint).is_err());
+        }
+    }
+
+    #[test]
+    fn fixed_keys_are_validated_without_accepting_cross_provider_values() {
+        let openrouter = "sk-or-fixture-012345678901234567890123456789";
+        let gemini = "gemini-fixture-012345678901234567890123456789";
+        assert!(validate_fixed_key(model::OPENROUTER_KEY, openrouter).is_ok());
+        assert!(validate_fixed_key(model::OPENROUTER_KEY, gemini).is_err());
+        assert!(validate_fixed_key(model::GEMINI_KEY, gemini).is_ok());
+        assert!(validate_fixed_key(model::GEMINI_KEY, "bad\\nkey").is_err());
+    }
+
     #[test]
     fn validates_settings_and_rejects_unknown_keys() {
         assert!(validate_setting("RED_LETTER_EDITOR_TARGET", &json!(100)).is_ok());

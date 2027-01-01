@@ -146,6 +146,19 @@ export async function getArticle(value: string): Promise<ReadResult<Article>> {
     ? (read(`/v1/articles/${value}`, article) as Promise<ReadResult<Article>>)
     : { status: 'missing' };
 }
+const cardLookup = z.array(z.object({
+  id,
+  status: z.enum(['ok', 'missing', 'withdrawn', 'unavailable']),
+  card: card.optional(),
+}));
+export async function getArticleCards(values: string[]) {
+  if (!values.length) return { status: 'ok' as const, data: [] };
+  if (values.length > 12 || values.some((value) => !id.safeParse(value).success))
+    return { status: 'unavailable' as const };
+  const query = new URLSearchParams({ ids: values.join(',') });
+  const result = await read(`/v1/article-cards?${query}`, cardLookup);
+  return result.status === 'ok' ? result : { status: 'unavailable' as const };
+}
 export async function getLive(value: string): Promise<ReadResult<LiveEvent>> {
   return id.safeParse(value).success
     ? (read(`/v1/live/${value}`, live) as Promise<ReadResult<LiveEvent>>)
