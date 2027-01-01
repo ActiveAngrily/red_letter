@@ -8,7 +8,7 @@ const data = {}
 const esc = s => String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const fmt = n => Number.isFinite(n) ? n.toLocaleString('en-US') : '—'
 const hour = d => new Date(d).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})
-let page, period = 24, metric = 'reports'
+let page, period = 6, metric = 'reports'
 const labels = {reports:'Reports',clusters:'Clusters',polls:'Feed polls',approvals:'Approvals',calls:'Model calls'}
 $('nav').innerHTML = pages.map((p,i)=> (i===1?'<small>Newsroom</small>':i===4?'<small>Infrastructure</small>':'')+
   '<a href="#'+p+'">'+icon(p)+p+'</a>').join('')
@@ -69,7 +69,7 @@ function overview(a, snapshot){
  if(last>row.last){row.last=last;row.status=s.outcome}
  return acc
  },{})).sort((a,b)=>b.last.localeCompare(a.last))
- return `${progress}<div class="eyebrow">${timeline.length?'Last 24 hours':'Live totals'}</div><div class="kpis">${cards}</div>
+ return `${progress}<div class="eyebrow">${timeline.length?'Last '+fmt(a.windowHours)+' hours':'Live totals'}</div><div class="kpis">${cards}</div>
  <div class="split"><section class="panel" id="chart"></section>
  <section class="panel"><div class="panelhead"><h2>Source health</h2><a href="#Sources" aria-label="View sources">${icon('arrow')}</a></div>
  <div class="donutwrap"><div class="donut" style="background:conic-gradient(${ring})"><div><strong>${fmt(health.registered)}</strong><small>Feeds</small></div></div>
@@ -81,9 +81,17 @@ function overview(a, snapshot){
  </tbody></table></div>${stages.length?'':`<p>${Object.entries(snapshot.jobs||{}).map(([k,v])=>esc(k)+' '+fmt(v)).join(' · ')||'No stage activity available.'}</p>`}</section>`
 }
 function chart(){
- const rows=(data.analytics?.timeline||[]).slice(-period)
+ const timeline=data.analytics?.timeline||[]
+ const windowHours=data.analytics?.windowHours||6
+ const windows=[3,6,12,24].filter(n=>n<=windowHours)
+ if(!windows.includes(period))period=windows[windows.length-1]||windowHours
+ const rows=timeline.slice(-period)
  if(!rows.length){
-  $('#chart').innerHTML=`<div class="panelhead"><h2>Newsroom throughput</h2></div><div class="chart-empty">${analyticsLoading?'Loading hourly history…':'Hourly history unavailable. Refresh to retry.'}</div>`
+  const queue=Object.entries(data.overview?.jobs||{})
+  const max=Math.max(1,...queue.map(([,n])=>n))
+  $('#chart').innerHTML=`<div class="panelhead"><h2>Newsroom job queue</h2></div>
+  <div class="queue-chart">${queue.map(([state,count])=>`<div class="queue-row"><span>${esc(state)}</span><div class="queue-track"><div style="width:${100*count/max}%;background:${state==='held'?'#e3a137':state==='succeeded'?'#158779':'#4361d8'}"></div></div><b>${fmt(count)}</b></div>`).join('')||'<p>No queue data available.</p>'}</div>
+  <div class="foot">${analyticsLoading?'Loading hourly history…':'Hourly history unavailable. Refresh to retry.'}</div>`
   return
  }
  const other=metric==='reports'?'clusters':'reports'
@@ -91,7 +99,7 @@ function chart(){
  const max=Math.max(4,Math.ceil(Math.max(...values(metric),...values(other))/4)*4)
  const color=colors[['reports','clusters','approvals','calls'].indexOf(metric)]
  const secondary=metric==='reports'?colors[1]:colors[0]
- $('#chart').innerHTML=`<div class="panelhead"><h2>Newsroom throughput</h2><select aria-label="Chart window">${[6,12,24].map(n=>'<option value="'+n+'" '+(n===period?'selected':'')+'>Last '+n+' hours</option>').join('')}</select></div>
+ $('#chart').innerHTML=`<div class="panelhead"><h2>Newsroom throughput</h2><select aria-label="Chart window">${windows.map(n=>'<option value="'+n+'" '+(n===period?'selected':'')+'>Last '+n+' hours</option>').join('')}</select></div>
  <div class="key"><i style="background:${color}"></i>${labels[metric]}<i style="background:${secondary}"></i>${labels[other]}</div>
  <div class="plot">${[4,3,2,1,0].map(n=>'<div class="gridline" style="top:'+(4-n)*25+'%"><span>'+fmt(max*n/4)+'</span></div>').join('')}
  <svg viewBox="0 0 600 180" preserveAspectRatio="none" role="img" aria-label="Hourly ${labels[metric]} and ${labels[other]}">${trend(values(metric),color,'primary',600,180,max)}${trend(values(other),secondary,'secondary',600,180,max,false)}</svg>
@@ -111,7 +119,8 @@ function chart(){
 }
 function draw(){
  if(!loaded.has(page))return
- const display={...data,analytics:{...data.compact,...data.analytics}}
+ const analytics=data.analytics?.complete?{...data.compact,...data.analytics}:{...data.analytics,...data.compact}
+ const display={...data,analytics}
  root.innerHTML=page==='Overview'?overview(display.analytics,data.overview):renderView(page,display)
  if(page==='Overview')chart()
  document.body.classList.add('connected')
@@ -139,12 +148,12 @@ async function enrich(force=false){
   const full=await fetchView('analytics')
   if(full&&typeof full==='object')data.analytics=full
  }catch(e){
-  if(page==='Overview'||page==='Operations')$('#notice').textContent='Detailed diagnostics unavailable. Live summary data remains available.'
+  if(['Overview','Operations','Pipeline','Models'].includes(page))$('#notice').textContent='Detailed diagnostics unavailable. Live summary data remains available.'
  }finally{
   analyticsLoading=false
   if(page==='Overview'&&loaded.has(page))draw()
   if(['Operations','Pipeline','Models'].includes(page)&&loaded.has(page)&&!root.querySelector('details[open]')&&!root.querySelector('input')?.value&&!root.querySelector('select')?.value)draw()
-  if(data.analytics?.complete===false&&(page==='Overview'||page==='Operations'))$('#notice').textContent='Diagnostics returned a partial report. Available metrics are shown.'
+  if(data.analytics?.complete===false&&['Overview','Operations','Pipeline','Models'].includes(page))$('#notice').textContent='Diagnostics returned a partial report. Available metrics are shown.'
  }
 }
 async function refresh(force=true){

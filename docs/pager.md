@@ -91,6 +91,8 @@ The second command selects an available port and prints the local URL. Stop the
 local process with Ctrl+C. The terminal interface remains available for settings,
 credential rotation, feed changes, and other privileged operations. The webview
 shows live summary data even if the detailed diagnostics query is unavailable.
+Detailed web diagnostics cover six hours to keep database load bounded; the
+terminal export supports longer windows up to 720 hours.
 
 ## Daily operations
 

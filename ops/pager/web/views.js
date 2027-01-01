@@ -79,7 +79,7 @@ function pipeline(data) {
 }
 function models(data) {
   const a = object(data.analytics), calls = array(a.models), quotas = array(a.quotas), deferrals = array(a.modelDeferrals);
-  return heading('Models', 'Model usage, quotas and provider deferrals.') +
+  return heading('Models', `Model usage, quotas and provider deferrals${a.windowHours ? ` over the last ${a.windowHours} hours` : ''}.`) +
     metrics([['Calls in window', calls.reduce((n,r) => n + (Number(r.calls) || 0), 0)], ['Model groups', calls.length], ['Deferral groups', deferrals.length]]) +
     tools(['Usage', 'Quotas', 'Deferrals']) +
     section('Model usage', rows(calls, r => [r.role, r.model].filter(Boolean).join(' · ') || 'Model', r => `${number(r.calls)} calls`, 'lifecycle', 'Usage')) +

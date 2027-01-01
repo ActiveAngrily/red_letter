@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -23,6 +23,15 @@ gateway = load("gateway", "ops/pager/pager-gateway.py")
 
 
 class PagerTests(unittest.TestCase):
+    def test_web_views_use_read_only_summary_requests(self):
+        transport = Mock()
+        transport.request.return_value = {"counts": {"reports": 12}, "recentEvents": [{"detail": "private"}]}
+        self.assertEqual(pager.web_view_request("Overview", transport), {"counts": {"reports": 12}})
+        transport.request.assert_called_once_with("overview")
+        transport.reset_mock()
+        pager.web_view_request("Models", transport)
+        transport.request.assert_called_once_with("analytics_status", hours=24)
+
     def test_host_is_not_an_ssh_option_or_shell_command(self):
         for host in ("-oProxyCommand=bad", "user@host;id", "host\nother"):
             with self.assertRaises(ValueError):

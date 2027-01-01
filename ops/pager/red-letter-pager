@@ -470,6 +470,8 @@ def web_view_request(view, transport):
         return {key: value[key] for key in ("counts", "feeds", "jobs", "editions", "mode") if key in value}
     if view in ("Pipeline", "Models"):
         return transport.request("analytics_status", hours=24)
+    if view == "Analytics":
+        return diagnostics(transport, 6)
     return view_request(view, transport, hours=24)
 
 
