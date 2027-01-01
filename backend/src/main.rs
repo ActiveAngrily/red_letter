@@ -1,5 +1,5 @@
 mod admin;
-mod runtime_config;
+mod analytics;
 mod cli;
 mod contract;
 mod coverage;
@@ -7,9 +7,12 @@ mod discovery;
 mod feeds;
 mod model;
 mod newsroom;
+mod operations;
 mod publication;
 mod reader;
 mod retrieval;
+mod runtime_config;
+mod secret_store;
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -26,6 +29,14 @@ use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::{env, time::Duration};
 
 const LOCK_ID: i64 = 20541001;
+
+fn environment_is_production(value: Option<&str>) -> bool {
+    !matches!(value, Some("development" | "staging"))
+}
+
+pub(crate) fn is_production() -> bool {
+    environment_is_production(env::var("RED_LETTER_ENVIRONMENT").ok().as_deref())
+}
 const SECTIONS: [&str; 8] = [
     "frontpage",
     "world",
@@ -159,6 +170,9 @@ async fn bootstrap_local_roles() -> Result<()> {
         ("red_letter_owner", "DB_OWNER_PASSWORD"),
         ("red_letter_reader", "DB_READER_PASSWORD"),
         ("red_letter_publisher", "DB_PUBLISHER_PASSWORD"),
+        ("red_letter_worker", "DB_WORKER_PASSWORD"),
+        ("red_letter_scheduler", "DB_SCHEDULER_PASSWORD"),
+        ("red_letter_admin", "DB_ADMIN_PASSWORD"),
     ] {
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)")
@@ -166,6 +180,13 @@ async fn bootstrap_local_roles() -> Result<()> {
                 .fetch_one(&mut *tx)
                 .await?;
         if !exists {
+            if matches!(
+                role,
+                "red_letter_worker" | "red_letter_scheduler" | "red_letter_admin"
+            ) && env::var_os(key).is_none()
+            {
+                continue;
+            }
             let secret =
                 env::var(key).with_context(|| format!("{key} is required for local bootstrap"))?;
             let literal: String = sqlx::query_scalar("SELECT quote_literal($1::text)")
@@ -182,6 +203,22 @@ async fn bootstrap_local_roles() -> Result<()> {
     )
     .execute(&mut *tx)
     .await?;
+    for role in [
+        "red_letter_worker",
+        "red_letter_scheduler",
+        "red_letter_admin",
+    ] {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
+                .bind(role)
+                .fetch_one(&mut *tx)
+                .await?;
+        if exists {
+            sqlx::query(&format!("GRANT USAGE ON SCHEMA public TO {role}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -244,9 +281,46 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "011_publication_assignment_version.sql",
             include_str!("../migrations/011_publication_assignment_version.sql"),
         ),
-        ("012_administration.sql", include_str!("../migrations/012_administration.sql")),
-        ("013_model_usage_index.sql", include_str!("../migrations/013_model_usage_index.sql")),
-        ("014_article_citations.sql", include_str!("../migrations/014_article_citations.sql")),
+        (
+            "012_administration.sql",
+            include_str!("../migrations/012_administration.sql"),
+        ),
+        (
+            "013_model_usage_index.sql",
+            include_str!("../migrations/013_model_usage_index.sql"),
+        ),
+        (
+            "014_article_citations.sql",
+            include_str!("../migrations/014_article_citations.sql"),
+        ),
+        (
+            "030_source_authorization.sql",
+            include_str!("../migrations/030_source_authorization.sql"),
+        ),
+        (
+            "031_credential_bindings.sql",
+            include_str!("../migrations/031_credential_bindings.sql"),
+        ),
+        (
+            "032_pipeline_analytics.sql",
+            include_str!("../migrations/032_pipeline_analytics.sql"),
+        ),
+        (
+            "033_secret_store.sql",
+            include_str!("../migrations/033_secret_store.sql"),
+        ),
+        (
+            "034_ingestion_history.sql",
+            include_str!("../migrations/034_ingestion_history.sql"),
+        ),
+        (
+            "035_admin_operations.sql",
+            include_str!("../migrations/035_admin_operations.sql"),
+        ),
+        (
+            "036_newsroom_recovery.sql",
+            include_str!("../migrations/036_newsroom_recovery.sql"),
+        ),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
@@ -255,6 +329,9 @@ async fn migrate(pool: &PgPool) -> Result<()> {
                 .await?;
         if !applied {
             sqlx::raw_sql(sql).execute(&mut *tx).await?;
+            if name == "030_source_authorization.sql" {
+                retrieval::backfill_authorizations(&mut tx).await?;
+            }
             sqlx::query("INSERT INTO schema_migrations VALUES ($1)")
                 .bind(name)
                 .execute(&mut *tx)
@@ -327,14 +404,145 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "red_letter_publisher",
             "GRANT SELECT ON published_media_assets, published_article_citations, reviewed_draft_citations TO",
         ),
-        ("READER_ROLE", "red_letter_reader", "GRANT SELECT ON admin_settings, admin_feed_overrides TO"),
-        ("PUBLISHER_ROLE", "red_letter_publisher", "GRANT SELECT ON admin_settings, admin_feed_overrides, admin_secrets TO"),
+        (
+            "READER_ROLE",
+            "red_letter_reader",
+            "GRANT SELECT ON admin_settings, admin_feed_overrides TO",
+        ),
+        (
+            "READER_ROLE",
+            "red_letter_reader",
+            "GRANT SELECT (article_id,revision,snapshot_ids,image_candidate_ids) ON article_revision_evidence TO",
+        ),
+        (
+            "READER_ROLE",
+            "red_letter_reader",
+            "GRANT SELECT (id,source_id,canonical_url,policy_version,text_authorization_version,body_model_allowed,article_evidence_allowed,completeness,images_discovered) ON source_snapshots TO",
+        ),
+        (
+            "READER_ROLE",
+            "red_letter_reader",
+            "GRANT SELECT (id,snapshot_id,asset_id,alt,caption,credit,original_url,rights,provenance,storage_allowed,publication_allowed) ON source_snapshot_images TO",
+        ),
+        (
+            "READER_ROLE",
+            "red_letter_reader",
+            "GRANT SELECT (id,revoked_at) ON media_assets TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT ON admin_settings, admin_feed_overrides TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON ops_stage_runs, ops_pipeline_events, ops_feed_poll_attempts TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON feed_poll_jobs, feed_poll_attempts, discovery_work_leases, discovery_membership_checks TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT DELETE ON discovery_work_leases TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT ON feed_report_observations, discovery_membership_events TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT USAGE, SELECT ON SEQUENCE discovery_membership_events_id_seq TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT ON credential_active, credential_versions TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON ops_admin_operations TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
+            "GRANT SELECT, INSERT, UPDATE ON newsroom_job_attempts TO",
+        ),
     ] {
         let role = env::var(key).unwrap_or_else(|_| default.into());
         let identifier = format!("\"{}\"", role.replace('"', "\"\""));
         sqlx::query(&format!("{grants} {identifier}"))
             .execute(&mut *tx)
             .await?;
+        // The newsroom needs the existing publisher's data grants during the
+        // compatibility window, except access to legacy plaintext credentials.
+        if key == "PUBLISHER_ROLE" && !grants.contains("admin_secrets") {
+            let worker_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='red_letter_worker')",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if worker_exists {
+                sqlx::query(&format!("{grants} red_letter_worker"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+    let publisher = env::var("PUBLISHER_ROLE").unwrap_or_else(|_| "red_letter_publisher".into());
+    let publisher = format!("\"{}\"", publisher.replace('"', "\"\""));
+    let legacy_grant = if secret_store::configured() {
+        format!("REVOKE ALL ON admin_secrets FROM {publisher}")
+    } else {
+        format!("GRANT SELECT ON admin_secrets TO {publisher}")
+    };
+    sqlx::query(&legacy_grant).execute(&mut *tx).await?;
+    for (role, grants) in [
+        (
+            "red_letter_scheduler",
+            &[
+                "GRANT SELECT, INSERT, UPDATE ON articles, editions, live_events, briefing, article_aliases, staged_editions TO",
+                "GRANT INSERT ON article_revisions, live_revisions, article_revision_evidence TO",
+                "GRANT SELECT ON article_revision_evidence, source_snapshots, source_snapshot_images, media_assets, news_drafts TO",
+                "GRANT UPDATE (id) ON source_snapshots, source_snapshot_images, media_assets, newsroom_drafts, newsroom_reviews TO",
+                "GRANT SELECT, UPDATE ON newsroom_assignments, newsroom_assignment_versions, newsroom_edition_plans TO",
+                "GRANT SELECT ON newsroom_assignment_sources, newsroom_jobs, newsroom_drafts, newsroom_reviews, newsroom_dependencies TO",
+                "GRANT SELECT, INSERT ON newsroom_events TO",
+                "GRANT USAGE, SELECT ON SEQUENCE newsroom_events_id_seq TO",
+                "GRANT SELECT ON admin_settings, admin_feed_overrides, published_media_assets, published_article_citations, reviewed_draft_citations TO",
+            ][..],
+        ),
+        (
+            "red_letter_admin",
+            &[
+                "GRANT SELECT ON feed_reports, feed_health, feed_sightings, feed_report_revisions, discovery_clusters, discovery_cluster_snapshots, discovery_cluster_reports, discovery_snapshot_reports, report_embeddings, source_snapshots, source_retrieval_observations, source_snapshot_images, media_assets, newsroom_assignments, newsroom_assignment_versions, newsroom_assignment_sources, newsroom_jobs, newsroom_drafts, newsroom_reviews, newsroom_events, newsroom_dependencies, newsroom_model_calls, newsroom_edition_plans, staged_editions, editions, articles, article_revisions, article_revision_evidence, article_aliases, live_events, briefing, admin_audit, schema_migrations, ops_stage_runs, ops_pipeline_events, ops_feed_poll_attempts, ops_admin_operations, feed_poll_jobs, feed_poll_attempts, feed_report_observations, discovery_membership_events, discovery_membership_checks TO",
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON admin_settings, admin_feed_overrides TO",
+                "GRANT SELECT, INSERT, UPDATE ON admin_access_tokens, credential_active, credential_versions TO",
+                "GRANT SELECT ON newsroom_job_attempts TO",
+                "GRANT INSERT ON admin_audit, ops_admin_operations TO",
+                "GRANT USAGE, SELECT ON SEQUENCE admin_audit_id_seq TO",
+                "GRANT SELECT, UPDATE ON feed_health, feed_poll_jobs, newsroom_jobs, newsroom_assignment_versions TO",
+            ][..],
+        ),
+    ] {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=$1)")
+                .bind(role)
+                .fetch_one(&mut *tx)
+                .await?;
+        if exists {
+            for grant in grants {
+                sqlx::query(&format!("{grant} {role}"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -342,7 +550,7 @@ async fn migrate(pool: &PgPool) -> Result<()> {
 
 async fn serve(publisher: bool, address: &str) -> Result<()> {
     let pool = pool()?;
-    runtime_config::initialize(&pool, publisher, true).await?;
+    runtime_config::initialize(&pool, false, true).await?;
     let contract = contract::Contract::new(publisher)?;
     let specification = contract.spec.clone();
     let router = if publisher {
@@ -405,25 +613,43 @@ async fn shutdown() {
 }
 
 async fn serve_preview() -> Result<()> {
+    if is_production() {
+        bail!("Preview access is disabled in production");
+    }
     let pool = pool()?;
     runtime_config::initialize(&pool, false, true).await?;
     let app = reader::preview_router(pool).layer(middleware::map_response(
         |mut response: Response| async {
-            response.headers_mut().insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
-            response.headers_mut().insert(header::HeaderName::from_static("x-robots-tag"), "noindex".parse().unwrap());
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+            response.headers_mut().insert(
+                header::HeaderName::from_static("x-robots-tag"),
+                "noindex".parse().unwrap(),
+            );
             response
         },
     ));
     // This read-only preview is never exposed on the published Reader API.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8082").await?;
     eprintln!("Serving staged edition preview on container loopback");
-    axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown())
+        .await?;
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if is_production()
+        && matches!(
+            args.first().map(String::as_str),
+            Some("seed" | "stage" | "smoke")
+        )
+    {
+        bail!("Fixture and direct staging commands are disabled in production");
+    }
     match args.first().map(String::as_str) {
         Some("reader") => {
             serve(
@@ -444,16 +670,38 @@ async fn main() -> Result<()> {
             bootstrap_local_roles().await?;
             migrate(&pool()?).await
         }
+        Some("secret-store-migrate") => {
+            println!("{}", secret_store::migrate(&pool()?).await?);
+            Ok(())
+        }
         Some("scheduler") => {
             let pool = pool()?;
-            runtime_config::initialize(&pool, true, true).await?;
+            runtime_config::initialize(&pool, false, true).await?;
             publication::schedule(&pool, args.get(1).is_some_and(|arg| arg == "--once")).await
         }
         Some(
             "newsroom-worker" | "newsroom-run" | "newsroom-status" | "newsroom-poll"
             | "newsroom-cluster" | "newsroom-editor" | "newsroom-writer" | "newsroom-stage",
-        ) => { let pool = pool()?; runtime_config::initialize(&pool, true, true).await?; newsroom::run(&pool, &args).await },
+        ) => {
+            let pool = pool()?;
+            runtime_config::initialize(&pool, true, true).await?;
+            newsroom::run(&pool, &args).await
+        }
         Some("admin-api") => admin::run(&pool()?).await,
+        Some("analytics-status") => {
+            let hours = args
+                .get(1)
+                .map(|value| value.parse::<i64>())
+                .transpose()?
+                .unwrap_or(24);
+            println!("{}", analytics::status(&pool()?, hours).await?);
+            Ok(())
+        }
+        Some("analytics-trace") => {
+            let id = args.get(1).context("analytics-trace <run-id>")?;
+            println!("{}", analytics::trace(&pool()?, id).await?);
+            Ok(())
+        }
         Some("init-env") => cli::init_env(),
         Some("seed" | "stage" | "probe" | "smoke") => cli::run(&args).await,
         _ => bail!(
@@ -465,6 +713,15 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_is_the_default_for_unknown_environments() {
+        assert!(environment_is_production(None));
+        assert!(environment_is_production(Some("production")));
+        assert!(environment_is_production(Some("prod")));
+        assert!(!environment_is_production(Some("development")));
+        assert!(!environment_is_production(Some("staging")));
+    }
 
     #[test]
     fn editions_roll_over_at_utc_boundaries() {

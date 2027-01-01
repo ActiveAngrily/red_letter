@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Terminal dashboard and owner tools for Red Letter."""
+import argparse
+import concurrent.futures
+import curses
+import getpass
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+GATEWAY = "/home/redletter/.red-letter/current/pager-gateway.py"
+PROVIDERS = {"gemini": "RED_LETTER_GEMINI_KEY", "openrouter": "RED_LETTER_OPENROUTER_KEY"}
+STAGES = {"poll": "RED_LETTER_POLL_PAUSED", "embedding": "RED_LETTER_EMBEDDING_PAUSED",
+          "models": "RED_LETTER_MODEL_PAUSED"}
+VIEWS = ("Overview", "Pipeline", "Sources", "Models", "Editions", "Analytics", "Operations", "Config", "Data", "History")
+
+
+def safe_host(value):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,252}", value) or value.count("@") > 1:
+        raise ValueError("Use an SSH host or user@host from your SSH configuration.")
+    return value
+
+
+class Transport:
+    def __init__(self, host, identity=None):
+        self.host = safe_host(host)
+        self.identity = identity
+
+    def ssh(self, tty=False):
+        args = ["ssh", "-t" if tty else "-T", "-o", "StrictHostKeyChecking=yes",
+                "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=15"]
+        if self.identity:
+            args += ["-i", self.identity, "-o", "IdentitiesOnly=yes"]
+        return args + [self.host]
+
+    def request(self, action, secret=False, **params):
+        request_id = str(uuid.uuid4())
+        envelope = {"version": 1, "requestId": request_id, "action": action, "params": params}
+        try:
+            result = subprocess.run(self.ssh() + ["python3", "-I", GATEWAY],
+                input=json.dumps(envelope), text=True, capture_output=True, timeout=220, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise RuntimeError("SSH request failed or timed out. Run doctor for connection details.") from None
+        if result.returncode:
+            message = "SSH request failed. Run doctor for connection details."
+            if not secret and result.stderr:
+                message += " " + " ".join(result.stderr.split())[:220]
+            raise RuntimeError(message)
+        try:
+            response = json.loads(result.stdout)
+        except ValueError:
+            raise RuntimeError("The server did not return a Pager response. Check its release.") from None
+        if response.get("version") != 1 or response.get("requestId") != request_id:
+            raise RuntimeError("Pager protocol mismatch. Check the server release.")
+        if not response.get("ok"):
+            raise RuntimeError("Credential update failed. Check the provider and retry." if secret else
+                               response.get("error", "Request failed"))
+        return response.get("data")
+
+    def shell(self, azure=False):
+        command = self.ssh(tty=True)
+        if azure:
+            command += ['if command -v az >/dev/null 2>&1; then exec "${SHELL:-/bin/bash}" -l; '
+                        'else echo "Azure CLI is not installed on the VM." >&2; exit 1; fi']
+        return subprocess.call(command)
+
+
+def print_json(value):
+    print(json.dumps(value, indent=2, ensure_ascii=False, default=str))
+
+
+def confirm(message):
+    if not sys.stdin.isatty() or input(message + " [y/N] ").strip().lower() != "y":
+        raise RuntimeError("Cancelled.")
+
+
+def az_json(arguments):
+    result = subprocess.run(["az", *arguments, "--output", "json"], text=True,
+                            capture_output=True, timeout=90, check=False)
+    if result.returncode:
+        raise RuntimeError("Azure CLI request failed. Check your login and resource context.")
+    return json.loads(result.stdout)
+
+
+def repair_access(args):
+    address = ipaddress.ip_address(args.ip)
+    if address.version != 4 or not address.is_global:
+        raise ValueError("Enter the intended public IPv4 address.")
+    subscription = az_json(["account", "show"])["id"]
+    common = ["--subscription", subscription]
+    vm = az_json(["vm", "show", "-g", args.resource_group, "-n", args.vm, *common])
+    nsg = az_json(["network", "nsg", "show", "-g", args.resource_group, "-n", args.nsg, *common])
+    nsg_id = nsg["id"].lower()
+    associated = False
+    for interface in vm.get("networkProfile", {}).get("networkInterfaces", []):
+        nic = az_json(["network", "nic", "show", "--ids", interface["id"], *common])
+        attached = (nic.get("networkSecurityGroup") or {}).get("id", "").lower()
+        associated |= attached == nsg_id
+        for config in nic.get("ipConfigurations", []):
+            subnet_id = (config.get("subnet") or {}).get("id")
+            if subnet_id:
+                subnet = az_json(["network", "vnet", "subnet", "show", "--ids", subnet_id, *common])
+                associated |= (subnet.get("networkSecurityGroup") or {}).get("id", "").lower() == nsg_id
+    if not associated:
+        raise RuntimeError("The selected NSG is not attached to the selected VM or its subnet.")
+    rule_args = ["network", "nsg", "rule", "show", "-g", args.resource_group,
+                 "--nsg-name", args.nsg, "-n", args.rule, *common]
+    rule = az_json(rule_args)
+    ports = rule.get("destinationPortRanges") or [rule.get("destinationPortRange")]
+    prefixes = rule.get("sourceAddressPrefixes") or [rule.get("sourceAddressPrefix")]
+    if (rule.get("direction", "").lower() != "inbound" or rule.get("access", "").lower() != "allow"
+            or rule.get("protocol", "").lower() != "tcp" or ports != ["22"] or len(prefixes) != 1):
+        raise RuntimeError("The rule must allow inbound TCP port 22 from one IPv4 address.")
+    try:
+        prior = ipaddress.ip_network(prefixes[0], strict=False)
+    except (ValueError, TypeError):
+        raise RuntimeError("The current rule is not a single IPv4 address.") from None
+    if prior.version != 4 or prior.prefixlen != 32:
+        raise RuntimeError("The current rule is broader than one IPv4 address. Review it manually.")
+    target = str(address) + "/32"
+    print(f"Subscription {subscription}\nVM {args.vm}   NSG {args.nsg}   Rule {args.rule}")
+    print(f"Source {prior} → {target}. The previous address will lose this rule's SSH access.")
+    if str(prior) == target:
+        print("The rule already matches.")
+        return
+    if not sys.stdin.isatty() or input("Type replace to apply: ").strip() != "replace":
+        raise RuntimeError("Cancelled.")
+    az_json(["network", "nsg", "rule", "update", "-g", args.resource_group, "--nsg-name", args.nsg,
+             "-n", args.rule, "--source-address-prefixes", target, *common])
+    updated = az_json(rule_args)
+    actual = updated.get("sourceAddressPrefixes") or [updated.get("sourceAddressPrefix")]
+    if actual not in ([target], [str(address)]):
+        raise RuntimeError("Azure did not report the expected rule. Inspect the rule before retrying.")
+    print("SSH rule updated. Run doctor to verify the connection.")
+
+
+def edit_json(value):
+    editor = shlex.split(os.environ.get("EDITOR", "vi"))
+    if not editor:
+        raise ValueError("Set EDITOR to a terminal editor.")
+    with tempfile.NamedTemporaryFile(mode="w+", suffix=".json", encoding="utf-8") as file:
+        json.dump(value, file, indent=2, ensure_ascii=False)
+        file.write("\n")
+        file.flush()
+        if subprocess.call([*editor, file.name]):
+            raise RuntimeError("Editor exited unsuccessfully.")
+        file.seek(0)
+        return json.load(file)
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="red-letter-pager", description=__doc__)
+    p.add_argument("--env", choices=("prod", "staging"), default="prod")
+    p.add_argument("--host", help="SSH host alias or user@host")
+    p.add_argument("--identity", "-i", help="SSH identity file")
+    groups = p.add_subparsers(dest="group")
+    groups.add_parser("status").add_argument("--json", action="store_true")
+    groups.add_parser("doctor")
+    azure = groups.add_parser("azure")
+    azure.add_argument("arguments", nargs=argparse.REMAINDER)
+    for group, actions in {"vm": ("shell", "azure-shell"), "feed": ("list", "test", "due", "enable", "disable", "reset", "edit", "add"),
+                           "config": ("show", "edit", "reset"), "secret": ("rotate", "verify", "unset", "history", "rollback"),
+                           "pipeline": ("pause", "resume"), "job": ("explain", "retry"),
+                           "edition": ("explain", "stage", "publish"), "analytics": ("status", "trace"),
+                           "deploy": ("status",), "operation": ("show",), "data": ("tables", "rows"), "access": ("repair",)}.items():
+        g = groups.add_parser(group)
+        sub = g.add_subparsers(dest="action", required=True)
+        for action in actions:
+            a = sub.add_parser(action)
+            if (group, action) in {("feed", "test"), ("feed", "due"), ("feed", "enable"), ("feed", "disable"),
+                                   ("feed", "reset"), ("feed", "edit"), ("job", "explain"), ("job", "retry"),
+                                   ("analytics", "trace"), ("data", "rows"), ("operation", "show")}:
+                a.add_argument("id")
+            if group == "config":
+                a.add_argument("key", nargs="?" if action == "show" else None)
+            if group == "secret":
+                a.add_argument("provider", choices=PROVIDERS)
+                if action == "rollback":
+                    a.add_argument("version")
+            if group == "pipeline":
+                a.add_argument("stage", choices=STAGES)
+            if (group, action) == ("analytics", "status"):
+                a.add_argument("--hours", type=int, default=24)
+            if (group, action) == ("edition", "explain"):
+                a.add_argument("--slot")
+            if (group, action) == ("data", "rows"):
+                a.add_argument("--search", default="")
+                a.add_argument("--offset", type=int, default=0)
+            if (group, action) == ("access", "repair"):
+                for flag in ("resource-group", "vm", "nsg", "rule", "ip"):
+                    a.add_argument("--" + flag, required=True)
+    return p
+
+
+def execute(args, transport):
+    group, action = args.group, getattr(args, "action", None)
+    if group == "status":
+        return transport.request("overview")
+    if group == "doctor":
+        result = {"host": transport.host, "ssh": "unverified", "azureCli": bool(shutil.which("az"))}
+        try:
+            result["gateway"] = transport.request("ping")
+            result["ssh"] = "connected"
+            result["server"] = transport.request("host_status")
+        except RuntimeError as error:
+            result["ssh"] = str(error)
+        return result
+    if group == "azure":
+        arguments = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
+        if not arguments:
+            raise ValueError("Use azure -- <Azure CLI arguments>.")
+        return subprocess.call(["az", *arguments])
+    if group == "vm":
+        return transport.shell(azure=action == "azure-shell")
+    if group == "feed":
+        if action == "list":
+            return transport.request("feeds")
+        if action in ("test", "due"):
+            return transport.request("feed_" + action, id=args.id)
+        if action in ("enable", "disable", "reset"):
+            confirm(f"{action.capitalize()} feed {args.id} on {transport.host}?")
+            return transport.request("feed_" + action, id=args.id)
+        if action == "edit":
+            feeds = transport.request("feeds")
+            original = next((f for f in feeds if f["id"] == args.id), None)
+            if original is None:
+                raise ValueError("Feed not found.")
+            entry = {k: v for k, v in original.items() if k not in ("health", "enabled", "override")}
+            enabled = original["enabled"]
+        else:
+            entry = {"id": "new-feed", "publisher": "", "section": "world", "url": "https://", "poll_minutes": 60}
+            enabled = True
+        edited = edit_json(entry)
+        if not isinstance(edited, dict) or not isinstance(edited.get("id"), str):
+            raise ValueError("The feed must be a JSON object with an ID.")
+        if action == "edit" and edited["id"] != args.id:
+            raise ValueError("An existing feed ID cannot be changed.")
+        print_json(edited)
+        confirm(f"Save this feed and its permission settings on {transport.host}?")
+        return transport.request("feed_save" if action == "edit" else "feed_create",
+                                 id=edited["id"], entry=edited, enabled=enabled)
+    if group == "config":
+        if action == "show":
+            settings = transport.request("settings")
+            return [row for row in settings if not args.key or row["key"] == args.key]
+        settings = transport.request("settings")
+        row = next((s for s in settings if s["key"] == args.key), None)
+        if row and row.get("type") == "secret":
+            raise ValueError("Use secret rotate or secret unset for credentials.")
+        if action == "reset":
+            confirm(f"Reset {args.key} on {transport.host}?")
+            return transport.request("setting_reset", key=args.key)
+        if row:
+            print_json(row)
+        elif not args.key.startswith("custom."):
+            raise ValueError("Unknown setting. Custom metadata must use the custom. prefix.")
+        value = input("New value as JSON: ")
+        value = json.loads(value)
+        confirm(f"Save {args.key} on {transport.host}?")
+        return transport.request("setting_set", key=args.key, value=value)
+    if group == "secret":
+        if action == "history":
+            return transport.request("credential_history", key=PROVIDERS[args.provider])
+        if action == "rollback":
+            if not re.fullmatch(r"[0-9a-f]{64}", args.version):
+                raise ValueError("Use the full version from secret history.")
+            confirm(f"Verify and restore the selected {args.provider} credential on {transport.host}?")
+            return transport.request("credential_rollback", key=PROVIDERS[args.provider], version=args.version, secret=True)
+        if action == "verify":
+            return transport.request(args.provider + "_verify", secret=True)
+        if action == "unset":
+            confirm(f"Unset the {args.provider} credential on {transport.host}?")
+            return transport.request("setting_reset", key=PROVIDERS[args.provider], secret=True)
+        if not sys.stdin.isatty():
+            raise ValueError("Credential entry requires an interactive terminal.")
+        confirm(f"Replace the {args.provider} credential on {transport.host}?")
+        key = getpass.getpass(f"{args.provider} API key (hidden): ")
+        try:
+            if not key or any(c.isspace() for c in key):
+                raise ValueError("The credential is empty or contains whitespace.")
+            return transport.request(args.provider + "_configure", secret=True, key=key)
+        finally:
+            del key
+    if group == "pipeline":
+        confirm(f"{action.capitalize()} {args.stage} on {transport.host}?")
+        return transport.request("setting_set", key=STAGES[args.stage], value=action == "pause")
+    if group == "job":
+        if action == "explain":
+            return transport.request("job_explain", id=args.id)
+        confirm(f"Retry held job {args.id} on {transport.host}?")
+        return transport.request("retry_job", id=args.id)
+    if group == "edition":
+        if action == "explain":
+            return transport.request("edition_explain", **({"slot": args.slot} if args.slot else {}))
+        confirm(f"{action.capitalize()} the due edition on {transport.host}?")
+        return transport.request("stage_now" if action == "stage" else "publish_due")
+    if group == "analytics":
+        return transport.request("analytics_status", hours=args.hours) if action == "status" else \
+            transport.request("analytics_trace", id=args.id)
+    if group == "deploy":
+        return transport.request("host_status")
+    if group == "operation":
+        return transport.request("operation", id=args.id)
+    if group == "data":
+        return transport.request("tables") if action == "tables" else transport.request(
+            "table", table=args.id, search=args.search, offset=args.offset, limit=50)
+    if group == "access":
+        repair_access(args)
+        return None
+    raise ValueError("Choose a command or open the interactive dashboard.")
+
+
+def view_request(view, transport):
+    actions = {"Overview": "overview", "Pipeline": "analytics_status", "Sources": "feeds",
+               "Models": "settings", "Editions": "edition_explain", "Analytics": "analytics_status",
+               "Operations": "host_status", "Config": "settings", "Data": "tables"}
+    if view == "History":
+        value = transport.request("table", table="admin_audit", limit=50)
+    elif view == "Operations":
+        value = transport.request("table", table="ops_admin_operations", limit=50)
+    else:
+        value = transport.request(actions[view])
+    if view == "Models":
+        return [r for r in value if r.get("group") in ("Models", "Model", "Editor", "Writer", "Validator", "Embedding")
+                or any(part in r.get("key", "") for part in ("MODEL", "GEMINI", "OPENROUTER", "WRITER", "VALIDATOR"))]
+    if view == "Config":
+        return [r for r in value if r.get("type") != "secret"]
+    return value
+
+
+def rows_for(value):
+    if isinstance(value, list):
+        return [(str(i + 1), row) for i, row in enumerate(value)]
+    if isinstance(value, dict) and isinstance(value.get("rows"), list):
+        return rows_for(value["rows"])
+    if isinstance(value, dict):
+        return [(str(key), val) for key, val in value.items()]
+    return [("value", value)] if value is not None else []
+
+
+def summary(label, value):
+    if isinstance(value, dict):
+        fields = ("id", "key", "source_id", "stage", "status", "state", "outcome", "value", "headline", "action")
+        parts = [f"{key}={str(value[key])[:65]}" for key in fields if key in value and value[key] is not None]
+        return f"{label}  " + "  ".join(parts or [f"{len(value)} fields"])
+    if isinstance(value, list):
+        return f"{label}  {len(value)} entries"
+    return f"{label}  {value}"
+
+
+def dashboard(screen, transport):
+    curses.curs_set(0)
+    screen.keypad(True)
+    screen.timeout(200)
+    index, selected, scroll, search = 0, 0, 0, ""
+    detail, status, value, future = False, "", None, None
+    pending_view, last_load = None, 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        while True:
+            view = VIEWS[index]
+            if future and future.done():
+                try:
+                    result = future.result()
+                    if pending_view == view:
+                        value, status = result, ""
+                except (RuntimeError, OSError, ValueError) as error:
+                    if pending_view == view:
+                        status = str(error)
+                future, last_load = None, time.monotonic()
+            if not future and (value is None or time.monotonic() - last_load > 30):
+                pending_view = view
+                future = pool.submit(view_request, view, transport)
+            rows = rows_for(value)
+            if search:
+                rows = [(k, v) for k, v in rows if search.lower() in summary(k, v).lower()]
+            selected = min(max(0, selected), max(0, len(rows) - 1))
+            height, width = screen.getmaxyx()
+            screen.erase()
+            def put(y, x, text, attr=0):
+                if 0 <= y < height and 0 <= x < width - 1:
+                    try:
+                        screen.addnstr(y, x, str(text).replace("\n", " "), width - x - 1, attr)
+                    except curses.error:
+                        pass
+            put(0, 1, f"RED LETTER PAGER    {transport.host}    {time.strftime('%H:%M UTC', time.gmtime())}", curses.A_BOLD)
+            put(1, 1, "  ".join((f"[{name}]" if i == index else name) for i, name in enumerate(VIEWS)))
+            put(2, 1, "─" * max(1, width - 3))
+            if detail and rows:
+                lines = json.dumps(rows[selected][1], indent=2, ensure_ascii=False, default=str).splitlines()
+                for y, line in enumerate(lines[scroll:scroll + max(0, height - 6)], 3):
+                    put(y, 2, line)
+            else:
+                available = max(1, height - 6)
+                start = max(0, selected - available + 1)
+                for y, (label, row) in enumerate(rows[start:start + available], 3):
+                    put(y, 2, summary(label, row), curses.A_REVERSE if start + y - 3 == selected else 0)
+            put(height - 2, 1, status or ("Loading…" if future else f"{view}   {len(rows)} rows"))
+            put(height - 1, 1, "← → views   ↑ ↓ select   Enter details   / search   r refresh   : command   q quit")
+            screen.refresh()
+            try:
+                key = screen.get_wch()
+            except curses.error:
+                continue
+            if key == "q":
+                if detail:
+                    detail, scroll = False, 0
+                else:
+                    return
+            elif key in (curses.KEY_RIGHT, curses.KEY_LEFT, "\t") and not detail:
+                index = (index + (-1 if key == curses.KEY_LEFT else 1)) % len(VIEWS)
+                selected, scroll, search, value, last_load = 0, 0, "", None, 0
+            elif key in (curses.KEY_UP, curses.KEY_DOWN):
+                delta = -1 if key == curses.KEY_UP else 1
+                if detail:
+                    scroll = max(0, scroll + delta)
+                else:
+                    selected = max(0, selected + delta)
+            elif key in ("\n", "\r", curses.KEY_ENTER):
+                detail, scroll = not detail, 0
+            elif key == "r":
+                value, last_load = None, 0
+            elif key in ("/", ":"):
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    if key == "/":
+                        search = input("Search view: ").strip()
+                        selected = 0
+                    else:
+                        line = input("pager> ").strip()
+                        if line:
+                            parsed = parser().parse_args(shlex.split(line))
+                            if parsed.group is None or parsed.group == "azure" or parsed.group == "vm":
+                                raise ValueError("Open shell and Azure commands from the regular terminal.")
+                            result = execute(parsed, transport)
+                            if result is not None:
+                                print_json(result)
+                            input("Press Enter to return to Pager. ")
+                        value, last_load = None, 0
+                except (ValueError, RuntimeError, OSError, SystemExit) as error:
+                    status = str(error)
+                finally:
+                    curses.reset_prog_mode()
+                    screen.refresh()
+
+
+def main():
+    args = parser().parse_args()
+    host = args.host or (os.environ.get("RED_LETTER_STAGING_SSH_HOST") if args.env == "staging" else
+                         os.environ.get("RED_LETTER_PROD_SSH_HOST", "redletter@redletter.page"))
+    if not host:
+        raise ValueError("Set RED_LETTER_STAGING_SSH_HOST or use --host for staging.")
+    transport = Transport(host, args.identity or os.environ.get("RED_LETTER_SSH_IDENTITY"))
+    if args.group is None:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            print_json(transport.request("overview"))
+        else:
+            curses.wrapper(dashboard, transport)
+        return 0
+    result = execute(args, transport)
+    if args.group in ("azure", "vm"):
+        return result
+    if result is not None:
+        print_json(result)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"Red Letter Pager: {error}", file=sys.stderr)
+        sys.exit(1)

@@ -6,7 +6,7 @@ Production is hosted at [redletter.page](https://redletter.page). Caddy runs on 
 
 The `prod` branch triggers [production CI](../.github/workflows/production.yml). GitHub Actions tests backend and reader code, runs the administration integration check, builds the application image and publishes a SHA-addressed release. The VM checks public release metadata every five minutes, validates the release asset digests, loads the image and activates the Compose configuration. A pull request runs checks; it does not deploy.
 
-The host release files live in `/home/redletter/.red-letter/releases`. The `current` symlink selects the installed release. Inspect the host over SSH.
+The verified release and recovery procedure, including the required one-time host bootstrap, is in [Release and recovery](release-recovery.md). The host release files live in `/home/redletter/.red-letter/releases`. The `current` symlink selects the installed release. Inspect the host over SSH.
 
 ```sh
 ssh -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page
@@ -109,4 +109,4 @@ The production registry starts with 270 endpoints on a fixed hourly successful p
 
 Check the Overview and Newsroom views to determine whether an issue is missing a section, waiting for evidence, awaiting review, staged or published. Free model budgets can delay work until the next window. Shadow mode keeps review private. Publish mode enables verified scheduled and correction publication.
 
-Monitor container health, disk usage, memory, Azure free allowance and OpenRouter model-call usage. Back up both database and media volumes regularly. The production image can be rolled back to a previous release, although schema changes may require a compatible application version and tested backup. The release poller removes unneeded application image tags after activation.
+Monitor container health, disk usage, memory, Azure free allowance and OpenRouter model-call usage. Back up both database and media volumes regularly. The production image can be rolled back to a previous release, although schema changes may require a compatible application version and tested backup. The release runner retains the current release, recent rollback candidates and any pinned release. See [Release and recovery](release-recovery.md) before changing release state.

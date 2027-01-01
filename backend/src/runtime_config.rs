@@ -13,9 +13,131 @@ use std::{
 #[derive(Default)]
 struct Snapshot {
     settings: BTreeMap<String, Value>,
-    secrets: BTreeMap<String, String>,
+    secrets: BTreeMap<String, StoredCredential>,
+    allow_credentials: bool,
+    store_only: bool,
     registry: Option<Value>,
     available: bool,
+}
+
+// The key identifies the permitted consumer. The origin identifies the only
+// destination to which the credential may be sent. A null value masks the
+// corresponding environment variable, including after a process restart.
+struct StoredCredential {
+    value: Option<String>,
+    origin: Option<String>,
+}
+
+pub enum Credential {
+    Absent,
+    Unset,
+    Bound(String),
+}
+
+impl Credential {
+    pub fn into_option(self) -> Option<String> {
+        match self {
+            Self::Bound(value) => Some(value),
+            Self::Absent | Self::Unset => None,
+        }
+    }
+}
+
+pub fn is_credential(key: &str) -> bool {
+    matches!(
+        key,
+        "RED_LETTER_OPENROUTER_KEY"
+            | "RED_LETTER_GEMINI_KEY"
+            | "RED_LETTER_EMBEDDING_KEY"
+            | "RED_LETTER_SYNTHESIS_KEY"
+            | "RED_LETTER_EDITOR_KEY"
+            | "RED_LETTER_WRITER_KEY"
+            | "RED_LETTER_VALIDATOR_KEY"
+            | "RED_LETTER_EDITION_KEY"
+    )
+}
+
+/// Return the normalized HTTPS origin, including any non-default port.
+pub fn credential_origin(endpoint: &str) -> Result<String> {
+    let url = url::Url::parse(endpoint).context("Invalid credential destination")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Credential destination must use HTTPS without credentials, query or fragment"
+    );
+    Ok(url.origin().ascii_serialization())
+}
+
+fn fixed_origin(key: &str) -> Option<&'static str> {
+    match key {
+        "RED_LETTER_OPENROUTER_KEY" => Some("https://openrouter.ai"),
+        "RED_LETTER_GEMINI_KEY" => Some("https://generativelanguage.googleapis.com"),
+        _ => None,
+    }
+}
+
+/// Environment credentials are bound to their matching environment URL.
+/// A database URL override can never silently redirect an environment key.
+pub fn environment_credential_origin(key: &str) -> Option<String> {
+    if let Some(origin) = fixed_origin(key) {
+        return Some(origin.to_owned());
+    }
+    if !is_credential(key) {
+        return None;
+    }
+    let url_key = format!("{}_URL", key.strip_suffix("_KEY")?);
+    let endpoint = env::var(&url_key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            if matches!(
+                key,
+                "RED_LETTER_EDITOR_KEY"
+                    | "RED_LETTER_WRITER_KEY"
+                    | "RED_LETTER_VALIDATOR_KEY"
+                    | "RED_LETTER_EDITION_KEY"
+            ) {
+                env::var("RED_LETTER_SYNTHESIS_URL").ok()
+            } else {
+                None
+            }
+        })?;
+    credential_origin(endpoint.trim()).ok()
+}
+
+fn resolve_credential(
+    key: &str,
+    endpoint: &str,
+    stored: Option<&StoredCredential>,
+    environment: Option<(String, Option<String>)>,
+) -> Result<Credential> {
+    ensure!(is_credential(key), "Unknown credential purpose");
+    let (value, origin) = match stored {
+        Some(record) => match &record.value {
+            Some(value) if value.trim().is_empty() => return Ok(Credential::Unset),
+            Some(value) => (value.clone(), record.origin.clone()),
+            None => return Ok(Credential::Unset),
+        },
+        None => match environment {
+            Some(pair) => pair,
+            None => return Ok(Credential::Absent),
+        },
+    };
+    let origin = origin
+        .context("Credential has no verified destination. Re-enter it for the intended endpoint")?;
+    ensure!(
+        credential_origin(endpoint)? == origin,
+        "Credential destination does not match its bound origin"
+    );
+    ensure!(
+        !value.trim().is_empty() && !value.chars().any(char::is_control),
+        "Invalid credential"
+    );
+    Ok(Credential::Bound(value))
 }
 static SNAPSHOT: OnceLock<RwLock<Snapshot>> = OnceLock::new();
 fn cache() -> &'static RwLock<Snapshot> {
@@ -27,11 +149,34 @@ impl Snapshot {
         if !self.available && self.registry.is_some() && key == "RED_LETTER_NEWSROOM_MODE" {
             return Some("shadow".into());
         }
-        self.secrets.get(key).cloned()
-            .or_else(|| self.settings.get(key).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())))
+        if is_credential(key) {
+            return None;
+        }
+        self.settings
+            .get(key)
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            })
             .or_else(|| env::var(key).ok())
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
+    }
+
+    fn credential(&self, key: &str, endpoint: &str) -> Result<Credential> {
+        if !self.allow_credentials {
+            return Ok(Credential::Absent);
+        }
+        let environment = if self.store_only || self.secrets.contains_key(key) {
+            None
+        } else {
+            env::var(key)
+                .ok()
+                .map(|value| (value, environment_credential_origin(key)))
+                .filter(|(value, _)| !value.trim().is_empty())
+        };
+        resolve_credential(key, endpoint, self.secrets.get(key), environment)
     }
 }
 
@@ -42,6 +187,16 @@ pub fn setting(key: &str) -> Option<String> {
 pub fn read_settings<T>(read: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> T) -> T {
     let snapshot = cache().read().unwrap();
     read(&|key| snapshot.setting(key))
+}
+
+/// Read configuration and its bound credentials from one consistent snapshot.
+pub fn read_provider_settings<T>(
+    read: impl FnOnce(&dyn Fn(&str) -> Option<String>, &dyn Fn(&str, &str) -> Result<Credential>) -> T,
+) -> T {
+    let snapshot = cache().read().unwrap();
+    read(&|key| snapshot.setting(key), &|key, endpoint| {
+        snapshot.credential(key, endpoint)
+    })
 }
 
 pub fn custom_settings() -> Value {
@@ -125,8 +280,22 @@ pub async fn refresh(pool: &PgPool, include_secrets: bool) -> Result<()> {
     let settings: Vec<(String, Value)> = sqlx::query_as("SELECT key,value FROM admin_settings")
         .fetch_all(&mut *tx)
         .await?;
-    let secrets: Vec<(String, String)> = if include_secrets {
-        sqlx::query_as("SELECT key,value FROM admin_secrets")
+    let store_only = crate::secret_store::configured();
+    let secrets: Vec<(String, Option<String>, Option<String>)> = if include_secrets && store_only {
+        let refs: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT a.purpose,a.version,v.origin FROM credential_active a LEFT JOIN credential_versions v ON v.purpose=a.purpose AND v.version=a.version")
+            .fetch_all(&mut *tx).await?;
+        refs.into_iter()
+            .map(|(purpose, version, origin)| {
+                let value = version
+                    .as_deref()
+                    .map(|v| crate::secret_store::read_version(&purpose, v))
+                    .transpose()?;
+                Ok((purpose, value, origin))
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else if include_secrets {
+        sqlx::query_as("SELECT key,value,origin FROM admin_secrets")
             .fetch_all(&mut *tx)
             .await?
     } else {
@@ -136,7 +305,12 @@ pub async fn refresh(pool: &PgPool, include_secrets: bool) -> Result<()> {
     tx.commit().await?;
     *cache().write().unwrap() = Snapshot {
         settings: settings.into_iter().collect(),
-        secrets: secrets.into_iter().collect(),
+        secrets: secrets
+            .into_iter()
+            .map(|(key, value, origin)| (key, StoredCredential { value, origin }))
+            .collect(),
+        allow_credentials: include_secrets,
+        store_only,
         registry: Some(registry),
         available: true,
     };
@@ -170,6 +344,108 @@ pub fn available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_credentials_do_not_fall_back_to_environment() {
+        let revoked = StoredCredential {
+            value: Some(String::new()),
+            origin: None,
+        };
+        let resolved = resolve_credential(
+            "RED_LETTER_GEMINI_KEY",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            Some(&revoked),
+            Some((
+                "fixture-old-key".into(),
+                Some("https://generativelanguage.googleapis.com".into()),
+            )),
+        );
+        assert!(matches!(resolved, Ok(Credential::Unset)));
+    }
+
+    #[test]
+    fn credential_binding_checks_the_normalized_origin_before_returning_a_key() {
+        let stored = StoredCredential {
+            value: Some("fixture-key".into()),
+            origin: Some("https://api.example.test".into()),
+        };
+        let key = "RED_LETTER_WRITER_KEY";
+        assert!(matches!(
+            resolve_credential(
+                key,
+                "https://api.example.test:443/v1/chat/completions",
+                Some(&stored),
+                None
+            ),
+            Ok(Credential::Bound(_))
+        ));
+        for destination in [
+            "https://other.example.test/v1/chat/completions",
+            "https://api.example.test:8443/v1/chat/completions",
+            "http://api.example.test/v1/chat/completions",
+            "https://api.example.test@other.example.test/v1",
+            "https://api.example.test/v1?key=value",
+        ] {
+            assert!(resolve_credential(key, destination, Some(&stored), None).is_err());
+        }
+    }
+
+    #[test]
+    fn unset_and_legacy_credentials_never_fall_back_to_environment() {
+        let key = "RED_LETTER_WRITER_KEY";
+        let endpoint = "https://api.example.test/v1/chat/completions";
+        let environment = || {
+            Some((
+                "old-fixture-key".into(),
+                Some("https://api.example.test".into()),
+            ))
+        };
+        let unset = StoredCredential {
+            value: None,
+            origin: None,
+        };
+        assert!(matches!(
+            resolve_credential(key, endpoint, Some(&unset), environment()),
+            Ok(Credential::Unset)
+        ));
+        let legacy = StoredCredential {
+            value: Some("legacy-fixture-key".into()),
+            origin: None,
+        };
+        assert!(resolve_credential(key, endpoint, Some(&legacy), environment()).is_err());
+        assert!(
+            resolve_credential(key, endpoint, None, Some(("fixture-key".into(), None))).is_err()
+        );
+        assert!(matches!(
+            resolve_credential(key, endpoint, None, environment()),
+            Ok(Credential::Bound(_))
+        ));
+        assert!(matches!(
+            resolve_credential(key, endpoint, None, None),
+            Ok(Credential::Absent)
+        ));
+    }
+
+    #[test]
+    fn fixed_credentials_are_bound_to_their_provider_origins() {
+        let env = Some((
+            "fixture-key".into(),
+            fixed_origin("RED_LETTER_OPENROUTER_KEY").map(str::to_owned),
+        ));
+        assert!(
+            resolve_credential(
+                "RED_LETTER_OPENROUTER_KEY",
+                "https://generativelanguage.googleapis.com/v1beta",
+                None,
+                env
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_credential("NOT_A_CREDENTIAL", "https://api.example.test", None, None).is_err()
+        );
+    }
+
     #[test]
     fn overrides_preserve_other_default_feeds_and_disabled_entries() {
         let base = json!([{"id":"one","url":"original"},{"id":"two"}]);

@@ -1,7 +1,11 @@
-use crate::{ApiResult, Problem, SECTIONS, publication::{self, PreviewSelection}, slot, timestamp, utc};
+use crate::{
+    ApiResult, Problem, SECTIONS,
+    publication::{self, PreviewSelection},
+    slot, timestamp, utc,
+};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
@@ -16,6 +20,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/v1/editions/current", get(edition))
         .route("/v1/sections/{section}", get(section))
         .route("/v1/articles/{identifier}", get(article))
+        .route("/v1/article-cards", get(article_cards))
         .route("/v1/live/{identifier}", get(live))
         .route("/v1/catch-up", get(catch_up))
         .with_state(pool.clone())
@@ -28,6 +33,7 @@ pub(crate) fn preview_router(pool: PgPool) -> Router {
         .route("/v1/editions/current", get(preview_edition))
         .route("/v1/sections/{section}", get(preview_section))
         .route("/v1/articles/{identifier}", get(preview_article))
+        .route("/v1/article-cards", get(preview_article_cards))
         .route("/v1/live/{identifier}", get(live))
         .route("/v1/catch-up", get(catch_up))
         .route("/v1/media/{asset_id}", get(crate::retrieval::preview_media))
@@ -49,14 +55,84 @@ pub fn valid_id(id: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn rights_unavailable(_: anyhow::Error) -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "rights_unavailable",
+        "Publication permissions are temporarily unavailable.",
+    )
+}
+
+fn image_candidate(image: &Value) -> Option<String> {
+    let url = url::Url::parse(image["url"].as_str()?).ok()?;
+    url.query_pairs()
+        .find(|(key, _)| key == "candidate")
+        .map(|(_, value)| value.into_owned())
+}
+
+async fn public_record(
+    db: &mut PgConnection,
+    mut content: Value,
+    snapshots: &[String],
+    candidates: &[String],
+    registry: &Value,
+) -> ApiResult<Option<Value>> {
+    if !crate::retrieval::public_text_allowed(db, snapshots, registry)
+        .await
+        .map_err(rights_unavailable)?
+    {
+        return Ok(None);
+    }
+    // Suppress only the specific image whose grant has been revoked.
+    let mut allowed = std::collections::HashSet::new();
+    for candidate in candidates {
+        if crate::retrieval::public_image_allowed(db, snapshots, candidate, registry)
+            .await
+            .map_err(rights_unavailable)?
+        {
+            allowed.insert(candidate.clone());
+        }
+    }
+    let visible = |image: &Value| image_candidate(image).is_some_and(|id| allowed.contains(&id));
+    if !content["image"].is_null() && !visible(&content["image"]) {
+        content["image"] = Value::Null;
+    }
+    if let Some(inline) = content["inlineMedia"].as_array_mut() {
+        inline.retain(|item| visible(&item["image"]));
+    }
+    Ok(Some(content))
+}
+
 pub async fn articles(db: &mut PgConnection, ids: &[String]) -> ApiResult<HashMap<String, Value>> {
-    let rows = sqlx::query_as::<_, (String, Value)>(
-        "SELECT id, content FROM articles WHERE id = ANY($1) AND withdrawal IS NULL",
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let registry = crate::retrieval::rights_registry(db)
+        .await
+        .map_err(rights_unavailable)?;
+    let rows: Vec<(String, Value, Option<Vec<String>>, Option<Vec<String>>)> = sqlx::query_as(
+        "SELECT a.id,a.content,e.snapshot_ids,e.image_candidate_ids FROM articles a
+         LEFT JOIN article_revision_evidence e ON e.article_id=a.id AND e.revision=a.revision
+         WHERE a.id=ANY($1) AND a.withdrawal IS NULL",
     )
     .bind(ids)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
-    Ok(rows.into_iter().collect())
+    let mut public = HashMap::new();
+    for (id, content, snapshots, candidates) in rows {
+        let (Some(snapshots), Some(candidates)) = (snapshots, candidates) else {
+            if publication::legacy_fixture_allowed(db).await? {
+                public.insert(id, content);
+            }
+            continue;
+        };
+        if let Some(content) =
+            public_record(db, content, &snapshots, &candidates, &registry).await?
+        {
+            public.insert(id, content);
+        }
+    }
+    Ok(public)
 }
 
 pub fn ids(value: &Value) -> Vec<String> {
@@ -71,7 +147,15 @@ pub fn ids(value: &Value) -> Vec<String> {
 
 fn card(context: &Value) -> Value {
     let mut result = serde_json::Map::new();
-    for key in ["id", "headline", "kind", "publishedAt", "summary", "image", "sectionSlugs"] {
+    for key in [
+        "id",
+        "headline",
+        "kind",
+        "publishedAt",
+        "summary",
+        "image",
+        "sectionSlugs",
+    ] {
         result.insert(key.into(), context[key].clone());
     }
     Value::Object(result)
@@ -84,8 +168,12 @@ fn edition_response(
     mut response: Value,
 ) -> ApiResult {
     let mut grouped = serde_json::Map::new();
-    for (name, group_list) in all_groups.as_object().into_iter().flatten()
-        .filter(|(name, _)| section.as_ref().is_none_or(|key| key == *name)) {
+    for (name, group_list) in all_groups
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| section.as_ref().is_none_or(|key| key == *name))
+    {
         let mut seen = std::collections::HashSet::new();
         let mut coverage = Vec::new();
         let public: Vec<_> = group_list
@@ -96,7 +184,9 @@ fn edition_response(
                 let cards: Vec<_> = ids(&group["articleIds"])
                     .iter()
                     .filter_map(|id| records.get(id))
-                    .filter(|article| name == "frontpage" || ids(&article["sectionSlugs"]).contains(name))
+                    .filter(|article| {
+                        name == "frontpage" || ids(&article["sectionSlugs"]).contains(name)
+                    })
                     .filter(|article| {
                         let signature = crate::coverage::Coverage::new(article);
                         if !seen.insert(article["id"].as_str().unwrap_or("").to_owned())
@@ -144,31 +234,45 @@ async fn current(pool: &PgPool, section: Option<String>) -> ApiResult {
     let groups: Value = row.try_get("groups")?;
     let records = articles(&mut tx, &edition_references(&groups, section.as_deref())).await?;
     let scheduled: DateTime<Utc> = row.try_get("scheduled_at")?;
-    edition_response(&groups, &records, section, json!({
-        "id":row.try_get::<String,_>("id")?,
-        "scheduledAt":timestamp(scheduled), "publishedAt":timestamp(row.try_get("published_at")?),
-        "isDelayed":scheduled < slot(Utc::now())
-    }))
+    edition_response(
+        &groups,
+        &records,
+        section,
+        json!({
+            "id":row.try_get::<String,_>("id")?,
+            "scheduledAt":timestamp(scheduled), "publishedAt":timestamp(row.try_get("published_at")?),
+            "isDelayed":scheduled < slot(Utc::now())
+        }),
+    )
 }
 
 async fn preview_current(pool: &PgPool, section: Option<String>) -> ApiResult {
-    let Some(preview) = publication::read_staged_preview(pool, PreviewSelection::Edition).await? else {
+    let Some(preview) = publication::read_staged_preview(pool, PreviewSelection::Edition).await?
+    else {
         return current(pool, section).await;
     };
     let groups = &preview.edition["groupsBySection"];
     let mut tx = snapshot(pool).await?;
     let mut records = articles(&mut tx, &edition_references(groups, section.as_deref())).await?;
     for entry in preview.entries {
-        let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?.to_owned();
+        let id = entry.article["id"]
+            .as_str()
+            .ok_or_else(Problem::invalid)?
+            .to_owned();
         records.insert(id, entry.article);
     }
     if records.is_empty() {
         return current(pool, section).await;
     }
-    edition_response(groups, &records, section, json!({
-        "id":preview.edition["id"], "scheduledAt":preview.edition["scheduledAt"],
-        "publishedAt":timestamp(Utc::now()), "isDelayed":false, "isPreview":true
-    }))
+    edition_response(
+        groups,
+        &records,
+        section,
+        json!({
+            "id":preview.edition["id"], "scheduledAt":preview.edition["scheduledAt"],
+            "publishedAt":timestamp(Utc::now()), "isDelayed":false, "isPreview":true
+        }),
+    )
 }
 
 async fn preview_edition(State(pool): State<PgPool>) -> ApiResult {
@@ -186,7 +290,9 @@ async fn preview_article(State(pool): State<PgPool>, Path(id): Path<String>) -> 
     if !valid_id(&id) {
         return Err(Problem::invalid());
     }
-    if let Some(preview) = publication::read_staged_preview(&pool, PreviewSelection::Article(&id)).await? {
+    if let Some(preview) =
+        publication::read_staged_preview(&pool, PreviewSelection::Article(&id)).await?
+    {
         if let Some(entry) = preview.entries.into_iter().next() {
             return Ok(Json(entry.article));
         }
@@ -210,8 +316,8 @@ async fn article(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResul
         return Err(Problem::invalid());
     }
     let mut tx = snapshot(&pool).await?;
-    let (mut content, withdrawal): (Value, Option<Value>) = sqlx::query_as(
-        "SELECT content, withdrawal FROM articles WHERE id = $1 OR
+    let (canonical_id, withdrawal): (String, Option<Value>) = sqlx::query_as(
+        "SELECT id,withdrawal FROM articles WHERE id = $1 OR
          id = (SELECT article_id FROM article_aliases WHERE alias = $1)
          ORDER BY (id = $1) DESC LIMIT 1",
     )
@@ -228,13 +334,27 @@ async fn article(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResul
         error.1["withdrawal"] = notice;
         return Err(error);
     }
+    let Some(mut content) = articles(&mut tx, std::slice::from_ref(&canonical_id))
+        .await?
+        .remove(&canonical_id)
+    else {
+        return Err(Problem::new(
+            StatusCode::GONE,
+            "publication_ineligible",
+            "This article is no longer available because its supporting material is ineligible.",
+        ));
+    };
     if content.get("paragraphCitations").is_none() {
         let refs = sqlx::query_as(
             "SELECT paragraph,position,source_id FROM published_article_citations
              WHERE article_id=$1 AND revision=$2 ORDER BY paragraph,position",
         )
         .bind(content["id"].as_str())
-        .bind(content["revision"].as_i64().and_then(|revision| i32::try_from(revision).ok()))
+        .bind(
+            content["revision"]
+                .as_i64()
+                .and_then(|revision| i32::try_from(revision).ok()),
+        )
         .fetch_all(&mut *tx)
         .await?;
         publication::attach_legacy_citations(&mut content, &refs);
@@ -248,6 +368,58 @@ async fn article(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResul
     .await?;
     content["relatedLiveId"] = json!(event);
     Ok(Json(content))
+}
+
+fn card_projection(article: &Value) -> serde_json::Map<String, Value> {
+    ["id", "headline", "summary", "sectionSlugs", "kind", "publishedAt", "image"]
+        .into_iter()
+        .filter_map(|key| article.get(key).map(|value| (key.into(), value.clone())))
+        .collect()
+}
+
+// Saved-story lookups share one consistent rights snapshot and never return
+// article bodies. Canonical IDs are supplied by the reader's saved list.
+async fn article_cards(State(pool): State<PgPool>, Query(query): Query<HashMap<String, String>>) -> ApiResult {
+    let value = query.get("ids").ok_or_else(Problem::invalid)?;
+    let ids: Vec<String> = value.split(',').map(str::to_owned).collect();
+    if ids.is_empty() || ids.len() > 12 || ids.iter().any(|id| !valid_id(id)) {
+        return Err(Problem::invalid());
+    }
+    let mut tx = snapshot(&pool).await?;
+    let states: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT id,withdrawal IS NOT NULL FROM articles WHERE id=ANY($1)"
+    ).bind(&ids).fetch_all(&mut *tx).await?;
+    let public = articles(&mut tx, &ids).await?;
+    let result: Vec<_> = ids.iter().map(|id| {
+        if let Some(article) = public.get(id) {
+            let card = card_projection(article);
+            json!({"id":id,"status":"ok","card":card})
+        } else {
+            let state = match states.iter().find(|(key,_)| key == id) {
+                Some((_,true)) => "withdrawn",
+                Some(_) => "unavailable",
+                None => "missing",
+            };
+            json!({"id":id,"status":state})
+        }
+    }).collect();
+    Ok(Json(json!(result)))
+}
+
+async fn preview_article_cards(State(pool): State<PgPool>, Query(query): Query<HashMap<String, String>>) -> ApiResult {
+    let Json(mut cards) = article_cards(State(pool.clone()), Query(query)).await?;
+    if let Some(items) = cards.as_array_mut() {
+        for item in items {
+            if item["status"] != "missing" { continue; }
+            let Some(id) = item["id"].as_str() else { continue; };
+            if let Some(preview) = publication::read_staged_preview(&pool, PreviewSelection::Article(id)).await? {
+                if let Some(entry) = preview.entries.first() {
+                    *item = json!({"id":id,"status":"ok","card":card_projection(&entry.article)});
+                }
+            }
+        }
+    }
+    Ok(Json(cards))
 }
 
 async fn live(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResult {
@@ -265,6 +437,9 @@ async fn live(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResult {
         .and_then(|value| value.remove("relatedArticleIds"))
         .unwrap_or_default());
     let records = articles(&mut tx, &references).await?;
+    if references.iter().any(|id| !records.contains_key(id)) {
+        return Err(Problem::missing());
+    }
     content["relatedArticles"] = json!(
         references
             .iter()
@@ -286,6 +461,19 @@ async fn live(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResult {
     Ok(Json(content))
 }
 
+async fn live_copy_allowed(db: &mut PgConnection, id: &str) -> ApiResult<bool> {
+    let content: Option<Value> = sqlx::query_scalar("SELECT content FROM live_events WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&mut *db)
+        .await?;
+    let Some(content) = content else {
+        return Ok(false);
+    };
+    let references = ids(&content["relatedArticleIds"]);
+    let records = articles(db, &references).await?;
+    Ok(references.iter().all(|id| records.contains_key(id)))
+}
+
 async fn catch_up(State(pool): State<PgPool>) -> ApiResult<Response> {
     let mut tx = snapshot(&pool).await?;
     let row: Option<(Value, Vec<String>, DateTime<Utc>)> =
@@ -293,16 +481,32 @@ async fn catch_up(State(pool): State<PgPool>) -> ApiResult<Response> {
             .fetch_optional(&mut *tx)
             .await?;
     if let Some((content, excluded, changed)) = row {
-        let items: Vec<_> = content["items"]
+        let targets: Vec<String> = content["items"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|item| {
-                item["id"]
-                    .as_str()
-                    .is_some_and(|id| !excluded.iter().any(|e| e == id))
-            })
+            .filter(|item| item["target"]["kind"] == "article")
+            .filter_map(|item| item["target"]["id"].as_str().map(str::to_owned))
             .collect();
+        let public = articles(&mut tx, &targets).await?;
+        let mut items = Vec::new();
+        for item in content["items"].as_array().into_iter().flatten() {
+            if !item["id"]
+                .as_str()
+                .is_some_and(|id| !excluded.iter().any(|e| e == id))
+            {
+                continue;
+            }
+            let target = &item["target"];
+            let eligible = match (target["kind"].as_str(), target["id"].as_str()) {
+                (Some("article"), Some(id)) => public.contains_key(id),
+                (Some("live"), Some(id)) => live_copy_allowed(&mut tx, id).await?,
+                _ => false,
+            };
+            if eligible {
+                items.push(item);
+            }
+        }
         if !items.is_empty() {
             return Ok(Json(
                 json!({"id":content["id"],"updatedAt":timestamp(changed),"items":items}),

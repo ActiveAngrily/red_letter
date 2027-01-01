@@ -9,8 +9,9 @@ Type=oneshot
 User=redletter
 Group=redletter
 SupplementaryGroups=docker
-ExecStart=/home/redletter/.red-letter/current/deploy-release.sh
-TimeoutStartSec=15min
+ExecStart=/usr/local/libexec/red-letter/deploy-release
+Environment=XDG_CACHE_HOME=/home/redletter/.red-letter/cache
+TimeoutStartSec=45min
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

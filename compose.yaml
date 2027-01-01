@@ -7,6 +7,7 @@ x-backend: &backend
     dockerfile: backend/Dockerfile
 
 x-content-environment: &content-environment
+  RED_LETTER_ENVIRONMENT: development
   RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
   RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
   RED_LETTER_MEDIA_BASE_URL: ${RED_LETTER_MEDIA_BASE_URL:-http://127.0.0.1:${READER_PORT:-8080}}
