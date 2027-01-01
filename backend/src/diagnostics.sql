@@ -363,6 +363,8 @@ SELECT jsonb_build_object(
                count(*) FILTER (WHERE usable>=2 AND full_pages=0 AND briefs=usable) AS briefs_only,
                count(*) FILTER (WHERE usable>=2 AND full_pages>0) AS review_independence
         FROM evidence_holds GROUP BY edition_slot ORDER BY edition_slot DESC LIMIT 14) h),'[]'),
+    'evidenceRecoveries',(SELECT count(*) FROM newsroom_events,bounds
+        WHERE event='extractor_recovery_queued' AND occurred_at>=since AND occurred_at<now()),
     'publisherPages',coalesce((SELECT jsonb_agg(p ORDER BY reports DESC,source_id) FROM publisher_pages p),'[]'),
     'heldJobs',coalesce((SELECT jsonb_agg(j) FROM (
         SELECT key,kind,state,updated_at FROM newsroom_jobs WHERE state='held'

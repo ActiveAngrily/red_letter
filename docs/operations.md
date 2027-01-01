@@ -106,6 +106,9 @@ feed audit. Their endpoints retain adaptive failure backoff.
 Check `evidenceHolds` and `publisherPages` in an analytics report before
 retrying held writer assignments. These show which holds have only brief
 evidence and which publishers regularly return incomplete or restricted pages.
+The editor automatically requeues qualifying evidence-only holds once per
+improved page extractor, within the edition's available capacity. Each recovery
+still needs current independent evidence and a successful editorial review.
 
 Monitor container health, disk usage, Azure allowance and model usage. Daily
 encrypted backups currently remain on the VM unless copied separately.

@@ -28,7 +28,7 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 const EXTRACT_VERSION: &str = "reader-dom-2";
-const SCOPED_VERSION: &str = "reader-dom-3";
+pub(crate) const SCOPED_VERSION: &str = "reader-dom-3";
 
 fn publisher_body(host: Option<&str>) -> Option<&'static str> {
     match host {
@@ -36,6 +36,11 @@ fn publisher_body(host: Option<&str>) -> Option<&'static str> {
         Some("www.livemint.com") => Some(".storyBox .taboola-readmore .storyContent"),
         _ => None,
     }
+}
+
+pub(crate) fn improved_publisher_extractor(url: &str, version: &str) -> bool {
+    version != SCOPED_VERSION
+        && Url::parse(url).ok().is_some_and(|url| publisher_body(url.host_str()).is_some())
 }
 const MAX_PAGE: usize = 4 * 1024 * 1024;
 const MAX_IMAGE: usize = 8 * 1024 * 1024;

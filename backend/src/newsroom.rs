@@ -352,6 +352,110 @@ fn evidence_priority(candidate: &Value, history: &HashMap<String, bool>) -> u8 {
     rank
 }
 
+// Revisit evidence-only holds once per improved extractor and assignment version.
+// Keep the existing commission, capacity, independence and coverage checks.
+async fn recover_evidence_holds(pool: &PgPool, edition_slot: DateTime<Utc>, target: usize) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(EDITOR_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let existing: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT v.kind,v.commission FROM newsroom_assignment_versions v
+         JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+         WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded')",
+    )
+    .bind(edition_slot)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut room = target
+        .saturating_sub(existing.iter().filter(|(kind, _)| kind != "urgent").count())
+        .min(24);
+    if room == 0 {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let mut coverage: Vec<_> = existing.iter().map(|(_, c)| Coverage::new(c)).collect();
+    let candidates: Vec<(String, String, i32, Value, Value)> = sqlx::query_as(
+        "SELECT j.key,j.assignment_id,j.version,v.commission,
+           jsonb_agg(jsonb_build_object('reportId',s.report_id,'url',p.requested_url,
+                 'extractor',p.extraction_version,'unavailable',p.http_metadata->>'pageUnavailable'))
+         FROM newsroom_jobs j JOIN newsroom_assignment_versions v USING(assignment_id,version)
+         JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+         JOIN newsroom_assignment_sources s ON s.assignment_id=j.assignment_id AND s.version=j.version
+         JOIN source_snapshots p ON p.id=s.snapshot_id
+         WHERE j.kind='writer' AND j.state='held' AND j.reason='Insufficient independent retrieved sources'
+           AND v.status='held' AND v.kind<>'urgent' AND v.edition_slot=$1
+           AND v.deadline>now() AND v.evidence IS NULL
+           AND s.outcome IN ('usable','usable_alternate')
+           AND NOT EXISTS (SELECT FROM newsroom_drafts d WHERE d.assignment_id=j.assignment_id AND d.version=j.version)
+           AND NOT EXISTS (SELECT FROM newsroom_events e WHERE e.job_key=j.key
+                AND e.event='extractor_recovery_queued' AND e.detail->>'extractor'=$2)
+         GROUP BY j.key,j.assignment_id,j.version,v.commission,v.priority
+         HAVING count(*)>=2
+            AND count(*) FILTER (WHERE p.retrieval_method IN ('static_html','publisher_api'))=0
+            AND bool_or(p.retrieval_method='publisher_feed' AND p.http_metadata->>'pageUnavailable'='incomplete'
+                         AND p.extraction_version<>$2)
+         ORDER BY v.priority DESC,j.key",
+    )
+    .bind(edition_slot)
+    .bind(retrieval::SCOPED_VERSION)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (key, assignment, version, commission, evidence) in candidates {
+        if room == 0 {
+            break;
+        }
+        let sources = arr(&evidence)?;
+        if !sources.iter().any(|s| {
+            s["unavailable"] == "incomplete"
+                && retrieval::improved_publisher_extractor(
+                    s["url"].as_str().unwrap_or(""), s["extractor"].as_str().unwrap_or(""),
+                )
+        }) {
+            continue;
+        }
+        let Some(reports) = commission["reports"].as_array() else {
+            continue;
+        };
+        let usable: Vec<_> = reports.iter()
+            .filter(|r| sources.iter().any(|s| s["reportId"] == r["id"])
+                && report_available(r, edition_slot))
+            .cloned()
+            .collect();
+        let signature = Coverage::new(&commission);
+        if independent_count(&usable) < 2 || coverage.iter().any(|c| signature.same_as(c)) {
+            continue;
+        }
+        let updated = sqlx::query(
+            "UPDATE newsroom_jobs SET state='pending',attempts=0,failure_count=0,
+             first_started_at=NULL,lease_token=NULL,lease_until=NULL,due_at=now(),reason=NULL,updated_at=now()
+             WHERE key=$1 AND state='held' AND reason='Insufficient independent retrieved sources'",
+        )
+        .bind(&key)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            continue;
+        }
+        let updated = sqlx::query(
+            "UPDATE newsroom_assignment_versions SET status='commissioned',updated_at=now()
+             WHERE assignment_id=$1 AND version=$2 AND status='held'",
+        )
+        .bind(&assignment)
+        .bind(version)
+        .execute(&mut *tx)
+        .await?;
+        ensure!(updated.rows_affected() == 1, "Recovery assignment changed");
+        event(&mut tx, Some(&assignment), Some(&key), "extractor_recovery_queued",
+              &json!({"extractor":retrieval::SCOPED_VERSION,"editionSlot":timestamp(edition_slot)})).await?;
+        coverage.push(signature);
+        room -= 1;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 fn balanced_editor_candidates(
     mut available: Vec<(bool, Value)>,
     counts: &HashMap<String, i64>,
@@ -397,6 +501,8 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
         1000,
     );
     let target = model::commission_target(requested);
+    // Recovery is independent of a new model decision or current API quota.
+    recover_evidence_holds(pool, edition_slot, target).await?;
     let occupied: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM newsroom_assignment_versions v JOIN newsroom_assignments a
          ON a.id=v.assignment_id AND a.current_version=v.version

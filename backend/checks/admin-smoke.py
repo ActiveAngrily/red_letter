@@ -63,6 +63,91 @@ def call(action, expected=True, token=None, **fields):
     return response.get("data")
 
 
+def test_evidence_recovery():
+    def sql(query):
+        return docker("exec", DB, "psql", "-U", "postgres", "-d", "red_letter",
+                      "-v", "ON_ERROR_STOP=1", "-At", "-c", query).strip()
+
+    # Held stories exercise stale and current extractors, shared ownership,
+    # overlapping coverage, an expired assignment and edition capacity.
+    sql("""
+        DO $$
+        DECLARE
+            i integer;
+            suffix text;
+            story_headline text;
+            cutoff timestamptz := date_trunc('day', now()) +
+                CASE WHEN extract(hour from now())<12 THEN interval '12 hours' ELSE interval '1 day' END;
+        BEGIN
+            FOR i IN 1..6 LOOP
+                suffix := 'recovery-'||i;
+                story_headline := 'Fixture evidence for event '||CASE WHEN i=4 THEN '1' ELSE i::text END;
+                INSERT INTO feed_reports(id,url,source_id,publisher,headline,summary,section,independence_group)
+                VALUES
+                  (suffix||'-ht','https://www.hindustantimes.com/'||suffix,
+                   'hindustantimes-india','Hindustan Times',story_headline,
+                   'The first publisher reported the event and provided its own supporting details.',
+                   'india','ht-media'),
+                  (suffix||'-guardian','https://www.theguardian.com/'||suffix,
+                   'guardian-world','The Guardian',story_headline,
+                   'The second publisher independently reported a separate detail about the same event.',
+                   'world',CASE WHEN i=2 THEN 'ht-media' ELSE 'guardian' END);
+                INSERT INTO source_snapshots(id,report_id,source_id,publisher,requested_url,canonical_url,
+                    fetched_url,title,retrieval_method,extraction_version,http_metadata,blocks,
+                    body_hash,version_hash,report_metadata_hash,policy_version,
+                    body_model_allowed,article_evidence_allowed,completeness)
+                SELECT 'ss-'||id,id,source_id,publisher,url,url,url,feed_reports.headline,'publisher_feed',
+                    CASE WHEN i=3 AND source_id='hindustantimes-india' THEN 'reader-dom-3' ELSE 'reader-dom-2' END,
+                    '{"pageUnavailable":"incomplete"}','[]','body','version','metadata','policy',true,true,'complete'
+                FROM feed_reports WHERE id IN (suffix||'-ht',suffix||'-guardian');
+                INSERT INTO discovery_clusters(id,anchor_report_id,last_activity_at,headline,section)
+                VALUES(suffix,suffix||'-ht',now(),story_headline,'india');
+                INSERT INTO discovery_cluster_snapshots(id,cluster_id,version,fingerprint,headline,section,
+                    last_activity_at,publisher_count,independent_count,possible_duplicates)
+                VALUES('snap-'||suffix,suffix,1,suffix,story_headline,'india',now(),2,2,false);
+                INSERT INTO newsroom_assignments(id,article_id,cluster_id,angle_key,current_version)
+                VALUES('assign-'||suffix,'article-'||suffix,suffix,'primary',1);
+                INSERT INTO newsroom_assignment_versions(assignment_id,version,cluster_snapshot_id,edition_slot,
+                    deadline,kind,priority,sections,commission,status)
+                SELECT 'assign-'||suffix,1,'snap-'||suffix,cutoff,
+                    CASE WHEN i=5 THEN now()-interval '1 minute' ELSE cutoff END,
+                    'news',101-i,ARRAY['india'],
+                    jsonb_build_object('headline',story_headline,'kind','news','reports',
+                       jsonb_agg(jsonb_build_object('id',id,'sourceId',source_id,'publisher',publisher,
+                           'headline',feed_reports.headline,'summary',summary,'url',url,
+                           'discoveredAt',discovered_at,'publishedAt',NULL::timestamptz,'independenceGroup',independence_group))),
+                    'held' FROM feed_reports WHERE id IN(suffix||'-ht',suffix||'-guardian');
+                INSERT INTO newsroom_assignment_sources(assignment_id,version,report_id,position,selected,snapshot_id,outcome)
+                VALUES ('assign-'||suffix,1,suffix||'-ht',0,true,'ss-'||suffix||'-ht','usable'),
+                       ('assign-'||suffix,1,suffix||'-guardian',1,true,'ss-'||suffix||'-guardian','usable');
+                INSERT INTO newsroom_jobs(key,kind,assignment_id,version,state,priority,attempts,failure_count,reason)
+                VALUES('writer:'||suffix,'writer','assign-'||suffix,1,'held',101-i,5,5,
+                       'Insufficient independent retrieved sources');
+            END LOOP;
+        END $$;
+    """)
+    # No current cluster pointers exist, so there is no external model request.
+    call("setting_set", key="RED_LETTER_MODEL_PROFILE", value="gemini-free")
+    call("setting_set", key="RED_LETTER_EDITOR_TARGET", value=1)
+    run_binary("newsroom-editor")
+    assert sql("SELECT key FROM newsroom_jobs WHERE state='pending'") == "writer:recovery-1"
+    assert sql("SELECT attempts||':'||failure_count FROM newsroom_jobs WHERE key='writer:recovery-1'") == "0:0"
+    assert sql("SELECT status FROM newsroom_assignment_versions WHERE assignment_id='assign-recovery-1'") == "commissioned"
+    call("setting_set", key="RED_LETTER_EDITOR_TARGET", value=10)
+    run_binary("newsroom-editor")
+    assert sql("SELECT key FROM newsroom_jobs WHERE state='pending' ORDER BY key") == "writer:recovery-1\nwriter:recovery-6"
+    assert call("analytics_dump", hours=1)["evidenceRecoveries"] == 2
+    # A subsequent failure cannot retry the same extractor and assignment version.
+    sql("""UPDATE newsroom_jobs SET state='held',reason='Insufficient independent retrieved sources'
+           WHERE key IN ('writer:recovery-1','writer:recovery-6');
+           UPDATE newsroom_assignment_versions SET status='held' WHERE assignment_id IN ('assign-recovery-1','assign-recovery-6');
+           UPDATE newsroom_assignment_versions SET deadline=now()-interval '1 minute'
+           WHERE assignment_id='assign-recovery-4';""")
+    run_binary("newsroom-editor")
+    assert sql("SELECT count(*) FROM newsroom_jobs WHERE state='pending'") == "0"
+    assert call("analytics_dump", hours=1)["evidenceRecoveries"] == 2
+
+
 def main():
     docker("network", "create", NAME)
     try:
@@ -198,6 +283,7 @@ def main():
             assert report["feedHealth"]["registered"] == registered
             assert isinstance(report["evidenceHolds"], list)
             assert isinstance(report["publisherPages"], list)
+            assert report["evidenceRecoveries"] == 0
             assert report["feedHealth"]["hostBackoff"] == 0
             assert report["paused"]["MODEL"] is True
             assert report["modelDeferrals"][0]["reason_code"] == "daily_limit"
@@ -283,8 +369,9 @@ def main():
         assert (
             check.returncode != 0 and "permission denied" in check.stderr
         ), check.stderr
+        test_evidence_recovery()
         print(
-            "Administration integration passed: migration, feed edits, configuration, credentials, token permissions, audit and worker runtime override"
+            "Administration integration passed: migration, feed edits, configuration, credentials, token permissions, audit, worker runtime override and evidence recovery"
         )
     finally:
         docker("rm", "-f", DB)
