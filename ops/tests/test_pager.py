@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -27,6 +28,54 @@ class PagerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pager.Transport(host)
         self.assertEqual(pager.Transport("redletter@redletter.page").host, "redletter@redletter.page")
+
+    def test_repair_reopens_only_the_existing_single_address_rule(self):
+        args = SimpleNamespace(resource_group="news", vm="news-vm", nsg="news-nsg",
+                               rule="TemporarySetupSSH", ip="8.8.8.8")
+        prior = pager.ipaddress.ip_network("1.1.1.1/32")
+        scope = ("subscription", ["--subscription", "subscription"], ["rule-show"], prior, "deny", "vm-id")
+        with patch.object(pager, "ssh_rule", return_value=scope), \
+             patch.object(pager, "set_ssh_rule") as update, \
+             patch.object(pager.sys.stdin, "isatty", return_value=True), \
+             patch("builtins.input", return_value="replace"):
+            pager.repair_access(args)
+        update.assert_called_once_with(args, scope[1], scope[2],
+                                       pager.ipaddress.ip_network("8.8.8.8/32"), "allow")
+
+    def test_private_ssh_closure_verifies_interface_and_azure_vm_identity(self):
+        transport = pager.Transport("red-letter-prod")
+        interfaces = json.dumps([{"ifname": "tailscale0", "addr_info": [{"local": "100.64.0.2"}]}])
+        output = f"100.64.0.1 54321 100.64.0.2 22\n{interfaces}\nvm-id"
+        with patch.object(pager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output, "")):
+            self.assertTrue(pager.private_ssh_verified(transport, "vm-id"))
+            self.assertFalse(pager.private_ssh_verified(transport, "another-vm"))
+        public_output = output.replace("100.64.0.1", "8.8.8.8")
+        with patch.object(pager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, public_output, "")):
+            self.assertFalse(pager.private_ssh_verified(transport, "vm-id"))
+
+    def test_close_refuses_to_remove_public_access_without_private_connection(self):
+        args = SimpleNamespace(resource_group="news", vm="news-vm", nsg="news-nsg",
+                               rule="TemporarySetupSSH")
+        transport = pager.Transport("red-letter-prod")
+        prior = pager.ipaddress.ip_network("1.1.1.1/32")
+        scope = ("subscription", ["--subscription", "subscription"], ["rule-show"], prior, "allow", "vm-id")
+        with patch.object(pager, "ssh_rule", return_value=scope), \
+             patch.object(pager, "private_ssh_verified", return_value=False), \
+             patch.object(pager, "set_ssh_rule") as update:
+            with self.assertRaises(RuntimeError):
+                pager.close_access(args, transport)
+            update.assert_not_called()
+        with patch.object(pager, "ssh_rule", return_value=scope), \
+             patch.object(pager, "private_ssh_verified", return_value=True), \
+             patch.object(pager, "confirm"), patch.object(pager, "set_ssh_rule") as update:
+            pager.close_access(args, transport)
+            update.assert_called_once_with(args, scope[1], scope[2], prior, "deny")
+        with patch.object(pager, "ssh_rule", return_value=scope), \
+             patch.object(pager, "private_ssh_verified", side_effect=[True, False]), \
+             patch.object(pager, "confirm"), patch.object(pager, "set_ssh_rule") as update:
+            with self.assertRaises(RuntimeError):
+                pager.close_access(args, transport)
+            self.assertEqual([call.args[-1] for call in update.call_args_list], ["deny", "allow"])
 
     def test_rotation_uses_stdin_and_never_command_arguments(self):
         transport = pager.Transport("redletter@example.test", "identity")

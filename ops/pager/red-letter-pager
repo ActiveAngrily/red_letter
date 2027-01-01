@@ -94,10 +94,7 @@ def az_json(arguments):
     return json.loads(result.stdout)
 
 
-def repair_access(args):
-    address = ipaddress.ip_address(args.ip)
-    if address.version != 4 or not address.is_global:
-        raise ValueError("Enter the intended public IPv4 address.")
+def ssh_rule(args):
     subscription = az_json(["account", "show"])["id"]
     common = ["--subscription", subscription]
     vm = az_json(["vm", "show", "-g", args.resource_group, "-n", args.vm, *common])
@@ -120,30 +117,85 @@ def repair_access(args):
     rule = az_json(rule_args)
     ports = rule.get("destinationPortRanges") or [rule.get("destinationPortRange")]
     prefixes = rule.get("sourceAddressPrefixes") or [rule.get("sourceAddressPrefix")]
-    if (rule.get("direction", "").lower() != "inbound" or rule.get("access", "").lower() != "allow"
+    access = rule.get("access", "").lower()
+    if (rule.get("direction", "").lower() != "inbound" or access not in ("allow", "deny")
             or rule.get("protocol", "").lower() != "tcp" or ports != ["22"] or len(prefixes) != 1):
-        raise RuntimeError("The rule must allow inbound TCP port 22 from one IPv4 address.")
+        raise RuntimeError("The rule must control inbound TCP port 22 for one IPv4 address.")
     try:
         prior = ipaddress.ip_network(prefixes[0], strict=False)
     except (ValueError, TypeError):
         raise RuntimeError("The current rule is not a single IPv4 address.") from None
     if prior.version != 4 or prior.prefixlen != 32:
         raise RuntimeError("The current rule is broader than one IPv4 address. Review it manually.")
-    target = str(address) + "/32"
+    return subscription, common, rule_args, prior, access, vm["vmId"]
+
+
+def set_ssh_rule(args, common, rule_args, target, access):
+    az_json(["network", "nsg", "rule", "update", "-g", args.resource_group, "--nsg-name", args.nsg,
+             "-n", args.rule, "--source-address-prefixes", str(target), "--access", access.capitalize(), *common])
+    updated = az_json(rule_args)
+    actual = updated.get("sourceAddressPrefixes") or [updated.get("sourceAddressPrefix")]
+    if (actual not in ([str(target)], [str(target.network_address)])
+            or updated.get("access", "").lower() != access):
+        raise RuntimeError("Azure did not report the expected rule. Inspect the rule before retrying.")
+
+
+def repair_access(args):
+    address = ipaddress.ip_address(args.ip)
+    if address.version != 4 or not address.is_global:
+        raise ValueError("Enter the intended public IPv4 address.")
+    subscription, common, rule_args, prior, access, _ = ssh_rule(args)
+    target = ipaddress.ip_network(str(address) + "/32")
     print(f"Subscription {subscription}\nVM {args.vm}   NSG {args.nsg}   Rule {args.rule}")
-    print(f"Source {prior} → {target}. The previous address will lose this rule's SSH access.")
-    if str(prior) == target:
+    print(f"{access.capitalize()} {prior} → Allow {target}.")
+    if prior == target and access == "allow":
         print("The rule already matches.")
         return
     if not sys.stdin.isatty() or input("Type replace to apply: ").strip() != "replace":
         raise RuntimeError("Cancelled.")
-    az_json(["network", "nsg", "rule", "update", "-g", args.resource_group, "--nsg-name", args.nsg,
-             "-n", args.rule, "--source-address-prefixes", target, *common])
-    updated = az_json(rule_args)
-    actual = updated.get("sourceAddressPrefixes") or [updated.get("sourceAddressPrefix")]
-    if actual not in ([target], [str(address)]):
-        raise RuntimeError("Azure did not report the expected rule. Inspect the rule before retrying.")
-    print("SSH rule updated. Run doctor to verify the connection.")
+    set_ssh_rule(args, common, rule_args, target, "allow")
+    print("SSH rule updated. Run doctor using the public recovery SSH alias.")
+
+
+def private_ssh_verified(transport, vm_id):
+    try:
+        result = subprocess.run(
+            transport.ssh() + [
+                'printf "%s\\n" "$SSH_CONNECTION"; ip -j addr show dev tailscale0 && '
+                'curl -fsS --max-time 5 --noproxy "*" -H Metadata:true '
+                '"http://169.254.169.254/metadata/instance/compute/vmId?api-version=2025-04-07&format=text"'
+            ],
+            text=True, capture_output=True, timeout=30, check=False,
+        )
+        connection, interfaces, actual_vm = result.stdout.strip().split("\n", 2)
+        client, _, server, port = connection.split()
+        private = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+        addresses = {
+            entry["local"] for interface in json.loads(interfaces)
+            if interface["ifname"] == "tailscale0" for entry in interface.get("addr_info", [])
+        }
+        return (result.returncode == 0 and port == "22" and server in addresses
+                and actual_vm.lower() == vm_id.lower()
+                and all(any(ipaddress.ip_address(ip) in network for network in private)
+                        for ip in (client, server)))
+    except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def close_access(args, transport):
+    subscription, common, rule_args, prior, access, vm_id = ssh_rule(args)
+    if access == "deny":
+        print("The temporary public SSH rule is already closed.")
+        return
+    if not private_ssh_verified(transport, vm_id):
+        raise RuntimeError("Connect Pager over the verified private SSH route before closing public access.")
+    print(f"Subscription {subscription}\nVM {args.vm}   NSG {args.nsg}   Rule {args.rule}")
+    confirm(f"Close the temporary public SSH rule for {prior}?")
+    set_ssh_rule(args, common, rule_args, prior, "deny")
+    if not private_ssh_verified(transport, vm_id):
+        set_ssh_rule(args, common, rule_args, prior, "allow")
+        raise RuntimeError("Private SSH could not be reverified. The previous public rule was restored.")
+    print("Temporary public SSH rule closed. Private SSH is available.")
 
 
 def edit_json(value):
@@ -226,7 +278,7 @@ def parser():
                            "config": ("show", "edit", "reset"), "secret": ("rotate", "verify", "unset", "history", "rollback"),
                            "pipeline": ("pause", "resume"), "job": ("explain", "retry"),
                            "edition": ("explain", "stage", "publish"), "analytics": ("status", "trace", "dump"),
-                           "deploy": ("status",), "operation": ("show",), "data": ("tables", "rows"), "access": ("repair",)}.items():
+                           "deploy": ("status",), "operation": ("show",), "data": ("tables", "rows"), "access": ("repair", "close")}.items():
         g = groups.add_parser(group)
         sub = g.add_subparsers(dest="action", required=True)
         for action in actions:
@@ -254,9 +306,11 @@ def parser():
                 a.add_argument("--search", default="")
                 a.add_argument("--offset", type=int, default=0)
                 a.add_argument("--limit", type=int, choices=range(1,51), default=20)
-            if (group, action) == ("access", "repair"):
-                for flag in ("resource-group", "vm", "nsg", "rule", "ip"):
+            if group == "access":
+                for flag in ("resource-group", "vm", "nsg", "rule"):
                     a.add_argument("--" + flag, required=True)
+                if action == "repair":
+                    a.add_argument("--ip", required=True)
     return p
 
 
@@ -375,7 +429,10 @@ def execute(args, transport):
         return transport.request("tables") if action == "tables" else transport.request(
             "table", table=args.id, search=args.search, offset=args.offset, limit=args.limit)
     if group == "access":
-        repair_access(args)
+        if action == "repair":
+            repair_access(args)
+        else:
+            close_access(args, transport)
         return None
     raise ValueError("Choose a command or open the interactive dashboard.")
 

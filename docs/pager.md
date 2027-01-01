@@ -26,6 +26,46 @@ fingerprint through your trusted VM access channel before adding a new host
 key. The staging host can be set with `RED_LETTER_STAGING_SSH_HOST`.
 No private key or API key belongs in a command argument.
 
+## Private production SSH
+
+Enroll the workstation and VM in the owner's Tailscale network. Use the
+VM's private address and existing OpenSSH public-key authentication.
+The workstation authenticates to the private network through the owner's
+account. OpenSSH separately verifies the server host key and the authorized
+client key. Keep the VM's public reader available through HTTPS.
+
+After verifying a new private SSH connection, use these entries in the
+workstation's SSH configuration, filling in the VM's private address and
+the existing identity file path.
+
+```sshconfig
+Host redletter.page red-letter-prod
+    HostName <private-vm-address>
+    User redletter
+    HostKeyAlias redletter.page
+    IdentityFile <absolute-identity-file-path>
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+
+Host red-letter-recovery
+    HostName redletter.page
+    User redletter
+    HostKeyAlias redletter.page
+    IdentityFile <absolute-identity-file-path>
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+```
+
+The usual `red-letter-pager doctor` and dashboard use the private route.
+Keep host-key checking enabled when switching addresses. Tailscale's
+device address remains stable across changes in the workstation's public
+IP. If the private network requires reauthentication, complete it with the
+owner's account.
+
+The temporary public SSH rule can remain defined in the disabled (Deny)
+state for emergency recovery. Pager verifies a private SSH connection, its
+VPN interface address and the Azure VM identity before closing the rule.
+
 The dashboard uses arrow keys to switch views and select rows. Enter opens
 details, `/` searches the current view, `r` refreshes, `:` opens the
 command prompt and `q` exits. The same commands work directly in a shell.
@@ -98,7 +138,19 @@ If Azure CLI is installed on the VM and separately authenticated,
 Azure access and Docker access are powerful host privileges. Use the shell
 only for deliberate operations.
 
-`access repair` can replace a single-address SSH NSG rule after checking its
-association with the VM and asking for confirmation. Supply the subscription
-through the active Azure CLI context and the exact resource names. This
-changes who can reach SSH, so verify the displayed old and new addresses.
+`access repair` temporarily opens an existing single-address SSH NSG rule
+for the specified public IPv4 address. It also supports a disabled (Deny)
+rule. `access close` restores that rule to Deny after verifying the private
+connection. Supply the subscription through the active Azure CLI context
+and confirm the displayed VM, NSG and address.
+
+```sh
+az login --use-device-code
+red-letter-pager access repair --resource-group <resource-group> \
+  --vm <vm-name> --nsg <nsg-name> --rule TemporarySetupSSH --ip <current-public-ip>
+red-letter-pager --host red-letter-recovery doctor
+
+red-letter-pager doctor
+red-letter-pager access close --resource-group <resource-group> \
+  --vm <vm-name> --nsg <nsg-name> --rule TemporarySetupSSH
+```

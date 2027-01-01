@@ -6,7 +6,7 @@ Production is hosted at [redletter.page](https://redletter.page). Caddy runs on 
 
 The `prod` branch triggers [production CI](../.github/workflows/production.yml). GitHub Actions tests backend and reader code, runs the administration integration check, builds the application image and publishes a SHA-addressed release. The VM checks public release metadata every five minutes, validates the release asset digests, loads the image and activates the Compose configuration. A pull request runs checks; it does not deploy.
 
-The verified release and recovery procedure, including the required one-time host bootstrap, is in [Release and recovery](release-recovery.md). The host release files live in `/home/redletter/.red-letter/releases`. The `current` symlink selects the installed release. Inspect the host over SSH.
+The verified release and recovery procedure, including the required one-time host bootstrap, is in [Release and recovery](release-recovery.md). The host release files live in `/home/redletter/.red-letter/releases`. The `current` symlink selects the installed release. Inspect the host using the private SSH route documented in [Pager](pager.md#private-production-ssh).
 
 ```sh
 ssh -i .deployment/azure-prod -o IdentitiesOnly=yes redletter@redletter.page
