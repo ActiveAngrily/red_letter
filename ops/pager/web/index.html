@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Red Letter Pager</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:,">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header>
+<button id="menu" aria-label="Toggle navigation"></button>
+<div class="brand"><span class="brand-mark" aria-hidden="true">r<span></span></span>Red Letter <span>Pager</span></div>
+<button id="search">Search workspace <kbd>⌘ K</kbd></button>
+<div class="env">SSH workspace</div>
+<button id="help" aria-label="Keyboard shortcuts"></button>
+</header>
+<aside><div class="space">Newsroom</div><nav></nav><div class="bottom"><div class="connection">SSH gateway</div><small id="sync">Connecting…</small></div></aside>
+<main><div class="tools"><h1>Overview</h1><button id="refresh">Refresh</button></div>
+<div id="notice" role="status"></div><div id="content" aria-live="polite"></div></main>
+<dialog><form method="dialog"><button aria-label="Close" class="close">×</button></form><div id="modal"></div></dialog>
+</body></html>

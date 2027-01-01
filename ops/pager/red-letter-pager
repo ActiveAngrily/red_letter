@@ -272,6 +272,9 @@ def parser():
     groups = p.add_subparsers(dest="group")
     groups.add_parser("status").add_argument("--json", action="store_true")
     groups.add_parser("doctor")
+    web = groups.add_parser("web", help="Open the local read-only web dashboard")
+    web.add_argument("--port", type=int, default=8765, help="Loopback port (0 selects an available port)")
+    web.add_argument("--no-browser", action="store_true", help="Print the address without opening a browser")
     azure = groups.add_parser("azure")
     azure.add_argument("arguments", nargs=argparse.REMAINDER)
     for group, actions in {"vm": ("shell", "azure-shell"), "feed": ("list", "test", "due", "enable", "disable", "reset", "edit", "add"),
@@ -437,12 +440,12 @@ def execute(args, transport):
     raise ValueError("Choose a command or open the interactive dashboard.")
 
 
-def view_request(view, transport):
+def view_request(view, transport, hours=168):
     actions = {"Overview": "overview", "Pipeline": "analytics_status", "Sources": "feeds",
                "Models": "settings", "Editions": "edition_explain", "Analytics": "analytics_status",
                "Operations": "host_status", "Config": "settings", "Data": "tables"}
     if view == "Analytics":
-        value = diagnostics(transport, 168)
+        value = diagnostics(transport, hours)
         return {key: value[key] for key in ("issues", "generatedAt", "feedHealth", "publication", "evidenceHolds", "publisherPages", "evidenceRecoveries", "quotas",
             "leases", "database", "server") if key in value} | value
     if view == "History":
@@ -458,6 +461,16 @@ def view_request(view, transport):
     if view == "Config":
         return [r for r in value if r.get("type") != "secret"]
     return value
+
+
+
+def web_view_request(view, transport):
+    if view == "Overview":
+        value = transport.request("overview")
+        return {key: value[key] for key in ("counts", "feeds", "jobs", "editions", "mode") if key in value}
+    if view in ("Pipeline", "Models"):
+        return transport.request("analytics_status", hours=24)
+    return view_request(view, transport, hours=24)
 
 
 def rows_for(value):
@@ -598,6 +611,9 @@ def main():
         if repo_identity.is_file():
             identity = str(repo_identity)
     transport = Transport(host, identity)
+    if args.group == "web":
+        from web_server import serve
+        return serve(lambda view: web_view_request(view, transport), args.port, not args.no_browser)
     if args.group is None:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print_json(transport.request("overview"))

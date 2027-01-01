@@ -80,14 +80,14 @@ After [host bootstrap and deployment](docs/release-recovery.md), verify the host
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-install -m 755 ops/pager/red-letter-pager "$HOME/.local/bin/red-letter-pager"
+ln -sfn "$PWD/ops/pager/red-letter-pager" "$HOME/.local/bin/red-letter-pager"
 export PATH="$HOME/.local/bin:$PATH"
 export RED_LETTER_SSH_IDENTITY="$PWD/.deployment/azure-prod"
 red-letter-pager doctor
 red-letter-pager status --json
 ```
 
-Run `red-letter-pager` to open the dashboard. To inspect the latest edition and save seven days of diagnostics to `week.json`, run the following commands.
+Run `red-letter-pager` for the terminal dashboard or `red-letter-pager web` for the local browser dashboard. To inspect the latest edition and save seven days of diagnostics to `week.json`, run the following commands.
 
 ```sh
 red-letter-pager edition explain

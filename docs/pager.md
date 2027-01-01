@@ -11,7 +11,7 @@ run these commands from the repository root on your workstation.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-install -m 755 ops/pager/red-letter-pager "$HOME/.local/bin/red-letter-pager"
+ln -sfn "$PWD/ops/pager/red-letter-pager" "$HOME/.local/bin/red-letter-pager"
 export PATH="$HOME/.local/bin:$PATH"
 export RED_LETTER_SSH_IDENTITY="$PWD/.deployment/azure-prod"
 red-letter-pager doctor
@@ -73,6 +73,24 @@ VPN interface address and the Azure VM identity before closing the rule.
 The dashboard uses arrow keys to switch views and select rows. Enter opens
 details, `/` searches the current view, `r` refreshes, `:` opens the
 command prompt and `q` exits. The same commands work directly in a shell.
+
+## Browser dashboard
+
+Run `red-letter-pager web` from your workstation to open the browser dashboard.
+It reads live data over the same authenticated SSH gateway as the terminal.
+The dashboard listens on `127.0.0.1` only and requires no additional service or
+port on the VM. It displays source and edition records, pipeline activity, model
+usage, and host diagnostics. Use the refresh button to fetch a new snapshot.
+
+```sh
+red-letter-pager web --port 8765
+red-letter-pager web --port 0 --no-browser
+```
+
+The second command selects an available port and prints the local URL. Stop the
+local process with Ctrl+C. The terminal interface remains available for settings,
+credential rotation, feed changes, and other privileged operations. The webview
+shows live summary data even if the detailed diagnostics query is unavailable.
 
 ## Daily operations
 
