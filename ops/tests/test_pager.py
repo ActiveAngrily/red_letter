@@ -55,3 +55,80 @@ class PagerTests(unittest.TestCase):
     def test_operation_and_credential_commands_parse(self):
         self.assertEqual(pager.parser().parse_args(["operation", "show", "id"]).id, "id")
         self.assertEqual(pager.parser().parse_args(["secret", "rollback", "gemini", "a" * 64]).provider, "gemini")
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_weekly_dump_is_private_and_never_replaces_files(self):
+        import tempfile
+        from unittest.mock import Mock
+        transport = Mock()
+        transport.request.return_value = {"schemaVersion": 1, "windowHours": 168, "issues": [],
+            "server": {"container": "sha256:test running healthy", "releaseTimer": "active",
+                       "backup": {"latestAgeSeconds": 60}, "ingressStatus": "200", "services": {"watchdog.timer": "active"}}}
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "week.json"
+            args = pager.parser().parse_args(["analytics", "dump", "--output", str(output)])
+            result = pager.execute(args, transport)
+            transport.request.assert_called_once_with("analytics_dump", hours=168)
+            self.assertEqual(result["issues"], [])
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(output.read_text())["windowHours"], 168)
+            with self.assertRaises(FileExistsError):
+                pager.execute(args, transport)
+            link = Path(temp) / "link"
+            link.symlink_to(output)
+            with self.assertRaises(FileExistsError):
+                pager.save_report(transport.request.return_value, link)
+
+    def test_bad_window_and_partial_report_fail_closed(self):
+        from unittest.mock import Mock
+        transport = Mock()
+        for hours in (0, -1, 721):
+            with self.assertRaises(ValueError):
+                pager.diagnostics(transport, hours)
+        transport.request.assert_not_called()
+        transport.request.return_value = {"unknown": "response"}
+        with self.assertRaises(RuntimeError):
+            pager.diagnostics(transport, 168)
+
+    def test_host_problems_reach_the_dashboard(self):
+        from unittest.mock import Mock
+        transport = Mock()
+        transport.request.return_value = {"schemaVersion": 1, "issues": ["held_jobs"],
+            "server": {"disk": {"totalBytes": 1000, "freeBytes": 20}, "services": {"backup.service": "failed"}}}
+        issues = pager.view_request("Analytics", transport)["issues"]
+        self.assertIn("held_jobs", issues)
+        self.assertIn("low_disk_space", issues)
+        self.assertIn("backup.service_unhealthy", issues)
+        self.assertIn("container_health_unconfirmed", issues)
+        self.assertIn("held_jobs", pager.summary("issues", issues))
+
+
+    def test_gateway_preserves_host_diagnostics_when_database_unavailable(self):
+        with patch.object(gateway.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "fixture-private-error")), \
+             patch.object(gateway, "host_status", return_value={"container": "running"}):
+            report = gateway.dispatch("analytics_dump", {"hours": 168})
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["server"]["container"], "running")
+        self.assertIn("database_report_unavailable", report["issues"])
+        self.assertNotIn("fixture-private-error", json.dumps(report))
+        with self.assertRaises(ValueError):
+            gateway.dispatch("analytics_dump", {"hours": True})
+
+    def test_backup_manifest_status_ignores_incomplete_snapshot(self):
+        import datetime
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            candidate = root / "20270101T000000Z-aaaaaaaa"
+            candidate.mkdir()
+            manifest = {"format": 1, "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "commit": "a" * 40, "files": {part: "b" * 64 for part in gateway.BACKUP_PARTS}}
+            (candidate / "manifest.json").write_text(json.dumps(manifest))
+            with patch.object(gateway, "BACKUP_DIR", root):
+                self.assertEqual(gateway.backup_status()["completeManifests"], 0)
+                for part in gateway.BACKUP_PARTS:
+                    (candidate / part).write_bytes(b"encrypted fixture")
+                result = gateway.backup_status()
+            self.assertEqual(result["completeManifests"], 1)
+            self.assertIsNotNone(result["latestAgeSeconds"])

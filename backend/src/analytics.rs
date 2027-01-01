@@ -51,12 +51,15 @@ where
                 }))
     });
     if !idle {
+        let deferred = result.as_ref().err().and_then(|error| error.downcast_ref::<crate::model::Deferred>());
         let outcome = if result.is_ok() {
             "succeeded"
+        } else if deferred.is_some() {
+            "deferred"
         } else {
             "failed"
         };
-        let reason = result.is_err().then_some("stage_failed");
+        let reason = deferred.map(|value| value.code()).or_else(|| result.is_err().then_some("stage_failed"));
         let recorded: Result<()> = async {
             let mut tx = pool.begin().await?;
             let id: String = sqlx::query_scalar(
@@ -77,8 +80,9 @@ where
 }
 
 fn release_id() -> Option<String> {
-    std::env::var("RED_LETTER_RELEASE_SHA")
-        .ok()
+    std::env::var("RED_LETTER_RELEASE_SHA").ok()
+        .or_else(|| std::env::var("RED_LETTER_RELEASE_IMAGE").ok()
+            .and_then(|image| image.strip_prefix("red-letter:").map(str::to_owned)))
         .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 

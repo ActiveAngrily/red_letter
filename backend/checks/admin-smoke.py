@@ -162,6 +162,26 @@ def main():
         call("setting_set", key="RED_LETTER_MODEL_PROFILE", value="gemini-free")
         call("setting_set", key="RED_LETTER_MODEL_PAUSED", value=True)
         call("gemini_configure", key="too-short", expected=False)
+        # Verify the exported diagnostics are useful with populated history and
+        # carry no request body, custom model identifier or secret-store value.
+        docker("exec", DB, "psql", "-U", "postgres", "-d", "red_letter", "-v", "ON_ERROR_STOP=1", "-c",
+               """INSERT INTO ops_model_deferrals(role,model,reason_code,retry_seconds)
+                  VALUES('editor','gemini-3.8-flash','daily_limit',120);
+                  INSERT INTO newsroom_model_calls(role,lineage,input,elapsed_ms,lifecycle,error)
+                  VALUES('writer','{"model":"fixture-private-model"}','{"secret":"fixture-diagnostics-canary"}',
+                         5,'failed','fixture-diagnostics-canary');""")
+        for hours, buckets in ((1, 1), (168, 168), (720, 30)):
+            report = call("analytics_dump", hours=hours)
+            assert report["complete"] and report["windowHours"] == hours
+            assert len(report["timeline"]) == buckets
+            assert report["feedHealth"]["registered"] == 270
+            assert report["paused"]["MODEL"] is True
+            assert report["modelDeferrals"][0]["reason_code"] == "daily_limit"
+            assert report["database"]["invalid_indexes"] == 0
+            assert all(canary not in json.dumps(report) for canary in (
+                "fixture-diagnostics-canary", "fixture-private-model", "fixture-gemini-secret",
+            ))
+        call("analytics_dump", hours=721, expected=False)
         assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PROFILE")["value"] == "gemini-free"
         assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PAUSED")["value"] is True
         call("setting_set", key="RED_LETTER_GEMINI_DAILY_CALLS", value=481, expected=False)

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Versioned, owner-SSH-only interface to the Red Letter administration API."""
+import datetime
 import json
 import os
 import re
@@ -19,7 +20,7 @@ CONTAINER = "red-letter-prod-production-1"
 ACTIONS = {
     "whoami": set(), "overview": set(), "feeds": set(), "settings": set(),
     "tables": set(), "table": {"table", "search", "offset", "limit"},
-    "analytics_status": {"hours"}, "analytics_trace": {"id"},
+    "analytics_status": {"hours"}, "analytics_dump": {"hours"}, "analytics_trace": {"id"},
     "edition_explain": {"slot"}, "job_explain": {"id"},
     "operation": {"id"}, "credential_history": {"key"}, "credential_rollback": {"key", "version"},
     "feed_test": {"id"}, "feed_due": {"id"},
@@ -29,7 +30,7 @@ ACTIONS = {
     "gemini_configure": {"key"}, "gemini_verify": set(),
     "retry_job": {"id"}, "stage_now": set(), "publish_due": set(),
 }
-SECRET_ACTIONS = {"gemini_configure", "setting_set", "credential_rollback"}
+SECRET_ACTIONS = {"gemini_configure", "gemini_verify", "setting_set", "setting_reset", "credential_rollback"}
 
 
 def command_result(command):
@@ -38,6 +39,75 @@ def command_result(command):
         return result.stdout.strip()[:300] if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
+
+
+BACKUP_DIR = Path("/var/backups/red-letter")
+BACKUP_PARTS = ("database.dump.age", "media.tar.age", "credentials.tar.age", "environment.age")
+
+
+def backup_status():
+    now = datetime.datetime.now(datetime.timezone.utc)
+    completed = []
+    try:
+        for entry in BACKUP_DIR.iterdir():
+            if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", entry.name) or entry.is_symlink():
+                continue
+            try:
+                manifest = entry / "manifest.json"
+                if manifest.is_symlink() or manifest.stat().st_size > 8192:
+                    continue
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                created = datetime.datetime.fromisoformat(data["created"])
+                if (data["format"] != 1 or not re.fullmatch(r"[a-f0-9]{40}", data["commit"])
+                        or created.tzinfo is None or created > now
+                        or set(data["files"]) != set(BACKUP_PARTS)
+                        or not all(re.fullmatch(r"[a-f0-9]{64}", value) for value in data["files"].values())
+                        or not all((entry / part).is_file() and not (entry / part).is_symlink()
+                                   and (entry / part).stat().st_size > 0 for part in BACKUP_PARTS)):
+                    continue
+                completed.append((created, data["commit"]))
+            except (OSError, TypeError, ValueError, KeyError):
+                continue
+    except OSError:
+        return {"completeManifests": None, "latestAgeSeconds": None}
+    if not completed:
+        return {"completeManifests": 0, "latestAgeSeconds": None}
+    created, commit = max(completed)
+    return {"completeManifests": len(completed), "latestAgeSeconds": int((now-created).total_seconds()),
+            "latestCreatedAt": created.isoformat(), "latestRelease": commit}
+
+
+def release_events():
+    path = RELEASE_DIR / "release-state" / "history.jsonl"
+    try:
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 65536))
+            lines = stream.read(65536).splitlines()
+    except OSError:
+        return []
+    observed = []
+    for line in lines[-150:]:
+        try:
+            item = json.loads(line)
+            kind = item.get("event", "")
+            if kind not in ("activated", "activation_failed", "quarantined", "schema_review_required",
+                            "switching", "rolled_back", "rollback_failed", "cleanup_deferred"):
+                continue
+            stamp = datetime.datetime.fromisoformat(item["time"])
+            commit = item.get("commit")
+            observed.append({"event": kind, "time": stamp.isoformat(),
+                "commit": commit if isinstance(commit, str) and re.fullmatch(r"[a-f0-9]{40}", commit) else None})
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return observed[-30:]
+
+
+def partial_diagnostics(hours):
+    return {"schemaVersion": 1, "windowHours": hours,
+            "generatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "complete": False, "issues": ["database_report_unavailable"], "database": None,
+            "server": host_status()}
+
 
 
 def host_status():
@@ -57,6 +127,16 @@ def host_status():
             "{{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}", CONTAINER]),
         "releaseTimer": command_result(["systemctl", "show", "red-letter-release-poll.timer",
             "--property=ActiveState", "--value"]),
+        "services": {unit: command_result(["systemctl", "show", "red-letter-" + unit,
+            "--property=ActiveState" if unit.endswith(".timer") else "--property=Result", "--value"])
+            for unit in ("release-poll.service", "backup.timer", "backup.service", "watchdog.timer", "watchdog.service")},
+        "backup": backup_status(),
+        "releaseEvents": release_events(),
+        "ingressStatus": command_result(["curl", "--noproxy", "*", "--silent", "--output", "/dev/null",
+            "--max-time", "4", "--write-out", "%{http_code}", "--resolve",
+            "redletter.page:443:127.0.0.1", "https://redletter.page/about"]),
+        "lastBackupRun": command_result(["systemctl", "show", "red-letter-backup.service",
+            "--property=ExecMainExitTimestamp", "--value"]),
         "loadAverage": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
         "disk": disk_info,
     }
@@ -71,13 +151,21 @@ def dispatch(action, params):
         raise ValueError("Unsupported action or fields")
     if action == "setting_set" and re.search(r"(?:_KEY|_PASSWORD|_TOKEN)$", str(params.get("key", ""))):
         raise ValueError("Use the credential rotation command")
+    if action == "analytics_dump":
+        hours = params.get("hours", 168)
+        if type(hours) is not int or not 1 <= hours <= 720:
+            raise ValueError("Diagnostic window must be between 1 and 720 hours")
     request = json.dumps({"action": action, **params}, ensure_ascii=False)
     try:
         result = subprocess.run(["redletter-admin", "--json"], input=request, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=200, check=False)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30 if action == "analytics_dump" else 200, check=False)
     except (OSError, subprocess.TimeoutExpired):
+        if action == "analytics_dump":
+            return partial_diagnostics(hours)
         raise ValueError("Administration service unavailable or timed out") from None
     if result.returncode or len(result.stdout.encode()) > MAX_RESPONSE:
+        if action == "analytics_dump":
+            return partial_diagnostics(hours)
         # Provider and setting requests may contain credentials. Never relay their output on failure.
         if action in SECRET_ACTIONS:
             raise ValueError("Credential or setting update failed. Check the configured destination and retry.")
@@ -88,8 +176,15 @@ def dispatch(action, params):
                 message = "".join(c for c in line.removeprefix("Red Letter admin: ") if c.isprintable())[:300]
         raise ValueError(message)
     try:
-        return json.loads(result.stdout)
+        data = json.loads(result.stdout)
+        if action == "analytics_dump":
+            if not isinstance(data, dict) or data.get("schemaVersion") != 1:
+                return partial_diagnostics(hours)
+            data["server"] = host_status()
+        return data
     except ValueError:
+        if action == "analytics_dump":
+            return partial_diagnostics(hours)
         raise ValueError("Invalid administration response") from None
 
 

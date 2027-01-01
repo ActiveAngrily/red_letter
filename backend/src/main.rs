@@ -3,6 +3,7 @@ mod analytics;
 mod cli;
 mod contract;
 mod coverage;
+mod diagnostics;
 mod discovery;
 mod feeds;
 mod model;
@@ -321,6 +322,10 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "036_newsroom_recovery.sql",
             include_str!("../migrations/036_newsroom_recovery.sql"),
         ),
+        (
+            "037_diagnostic_indexes.sql",
+            include_str!("../migrations/037_diagnostic_indexes.sql"),
+        ),
     ] {
         let applied: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE name = $1)")
@@ -437,6 +442,11 @@ async fn migrate(pool: &PgPool) -> Result<()> {
         (
             "PUBLISHER_ROLE",
             "red_letter_publisher",
+            "GRANT INSERT, SELECT ON ops_model_deferrals TO",
+        ),
+        (
+            "PUBLISHER_ROLE",
+            "red_letter_publisher",
             "GRANT SELECT, INSERT, UPDATE ON ops_stage_runs, ops_pipeline_events, ops_feed_poll_attempts TO",
         ),
         (
@@ -522,9 +532,10 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             "red_letter_admin",
             &[
                 "GRANT SELECT ON feed_reports, feed_health, feed_sightings, feed_report_revisions, discovery_clusters, discovery_cluster_snapshots, discovery_cluster_reports, discovery_snapshot_reports, report_embeddings, source_snapshots, source_retrieval_observations, source_snapshot_images, media_assets, newsroom_assignments, newsroom_assignment_versions, newsroom_assignment_sources, newsroom_jobs, newsroom_drafts, newsroom_reviews, newsroom_events, newsroom_dependencies, newsroom_model_calls, newsroom_edition_plans, staged_editions, editions, articles, article_revisions, article_revision_evidence, article_aliases, live_events, briefing, admin_audit, schema_migrations, ops_stage_runs, ops_pipeline_events, ops_feed_poll_attempts, ops_admin_operations, feed_poll_jobs, feed_poll_attempts, feed_report_observations, discovery_membership_events, discovery_membership_checks TO",
+                "GRANT SELECT (expires_at) ON discovery_work_leases TO",
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON admin_settings, admin_feed_overrides TO",
                 "GRANT SELECT, INSERT, UPDATE ON admin_access_tokens, credential_active, credential_versions TO",
-                "GRANT SELECT ON newsroom_job_attempts TO",
+                "GRANT SELECT ON newsroom_job_attempts, ops_model_deferrals TO",
                 "GRANT INSERT ON admin_audit, ops_admin_operations TO",
                 "GRANT USAGE, SELECT ON SEQUENCE admin_audit_id_seq TO",
                 "GRANT SELECT, UPDATE ON feed_health, feed_poll_jobs, newsroom_jobs, newsroom_assignment_versions TO",

@@ -17,6 +17,7 @@ services:
       - .env.production
     environment:
       RED_LETTER_ENVIRONMENT: production
+      RED_LETTER_RELEASE_IMAGE: ${RED_LETTER_IMAGE:-red-letter:production}
       RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
       RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
       RED_LETTER_MEDIA_BASE_URL: https://redletter.page

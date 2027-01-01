@@ -57,6 +57,8 @@ const TABLES: &[(&str, &str)] = &[
     ("ops_stage_runs", "started_at DESC,id"),
     ("ops_pipeline_events", "occurred_at DESC,id"),
     ("ops_feed_poll_attempts", "started_at DESC,id"),
+    ("ops_model_deferrals", "occurred_at DESC,id"),
+    ("newsroom_job_attempts", "started_at DESC,job_key,generation"),
     ("ops_admin_operations", "requested_at DESC,id"),
     ("feed_poll_jobs", "due_at,source_id"),
     ("feed_poll_attempts", "started_at DESC,id"),
@@ -1002,7 +1004,9 @@ async fn list_feeds(pool: &PgPool) -> Result<Value> {
     let mut feeds =
         runtime_config::merge_registry(&runtime_config::base_registry()?, &overrides, true)?;
     let health: BTreeMap<String, Value> = sqlx::query_as::<_, (String, Value)>(
-        "SELECT source_id,to_jsonb(h)-'etag'-'last_modified' FROM feed_health h",
+        "SELECT h.source_id,(to_jsonb(h)-'etag'-'last_modified') ||
+          jsonb_build_object('next_poll_at',coalesce(j.due_at,h.next_poll_at),'lease_until',j.lease_until)
+          FROM feed_health h LEFT JOIN feed_poll_jobs j ON j.source_id=h.source_id AND j.feed_url=h.feed_url",
     )
     .fetch_all(&mut *db)
     .await?
@@ -1250,6 +1254,47 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
             json!({"actor":who.label,"role":match who.role{Role::Viewer=>"viewer",Role::Editor=>"editor",Role::Administrator=>"administrator"}}),
         ),
         "overview" => overview(pool).await,
+        "analytics_dump" => {
+            let hours = match req.get("hours") {
+                Some(value) => value.as_i64().context("Expected integer hours")?,
+                None => 168,
+            };
+            let mut report = crate::diagnostics::report(pool, hours).await?;
+            let flags: std::collections::HashMap<String, Value> = sqlx::query_as(
+                "SELECT key,value FROM admin_settings WHERE key LIKE 'RED_LETTER_%_PAUSED'",
+            )
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+            for stage in ["POLL", "EMBEDDING", "MODEL", "EDITOR", "WRITER", "VALIDATOR", "EDITION"] {
+                let key = format!("RED_LETTER_{stage}_PAUSED");
+                let paused = flags.get(&key).and_then(Value::as_bool)
+                    .unwrap_or_else(|| env::var(&key).as_deref() == Ok("true"));
+                report["paused"][stage] = json!(paused);
+                if paused && let Some(issues) = report["issues"].as_array_mut() {
+                    issues.push(json!(format!("{}_paused", stage.to_lowercase())));
+                }
+            }
+            let mut db = pool.acquire().await?;
+            let profile = configured_value(&mut db, "RED_LETTER_MODEL_PROFILE").await?;
+            let mode = configured_value(&mut db, "RED_LETTER_NEWSROOM_MODE").await?;
+            let free = matches!(profile.as_deref(), Some("gemini-free" | "openrouter-gemini-free" | "openrouter-nemotron-free"));
+            report["configuration"] = json!({
+                "modelProfile": if free { "gemini-free" } else { "custom" },
+                "newsroomMode": if mode.as_deref() == Some("publish") { "publish" } else { "shadow" },
+                "editorTarget": configured_value(&mut db, "RED_LETTER_EDITOR_TARGET").await?.and_then(|v| v.parse::<u32>().ok()),
+                "geminiLiteDailyLimit": configured_value(&mut db, "RED_LETTER_GEMINI_DAILY_CALLS").await?.and_then(|v| v.parse::<u32>().ok()).unwrap_or(480).clamp(1,480),
+            });
+            if free && crate::secret_store::configured() {
+                let configured: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM credential_active WHERE purpose='RED_LETTER_GEMINI_KEY' AND version IS NOT NULL)").fetch_one(&mut *db).await?;
+                report["configuration"]["geminiCredentialConfigured"] = json!(configured);
+                if !configured && let Some(issues) = report["issues"].as_array_mut() {
+                    issues.push(json!("gemini_credential_unconfigured"));
+                }
+            }
+            Ok(report)
+        }
         "analytics_status" => {
             crate::analytics::status(pool, req["hours"].as_i64().unwrap_or(24)).await
         }
@@ -1287,7 +1332,7 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
             who.allow(Role::Editor)?;
             let key = required(req, "id")?;
             let result: Option<Value> = sqlx::query_scalar(
-                "SELECT jsonb_build_object('job',to_jsonb(j),'assignment',to_jsonb(v)-'evidence',
+                "SELECT jsonb_build_object('job',to_jsonb(j)-'lease_token','assignment',to_jsonb(v)-'evidence',
                   'events',COALESCE((SELECT jsonb_agg(to_jsonb(e) ORDER BY e.id) FROM newsroom_events e
                      WHERE e.job_key=j.key AND e.id IN (SELECT id FROM newsroom_events WHERE job_key=j.key ORDER BY id DESC LIMIT 30)), '[]'::jsonb))
                  FROM newsroom_jobs j JOIN newsroom_assignment_versions v
@@ -1398,7 +1443,7 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
             who.allow(Role::Editor)?;
             let key = required(req, "id")?;
             let mut tx = pool.begin().await?;
-            let row:Option<(String,i32)>=sqlx::query_as("UPDATE newsroom_jobs j SET state='pending', attempts=0,due_at=now(),reason=NULL,updated_at=now() FROM newsroom_assignments a WHERE j.key=$1 AND j.assignment_id=a.id AND j.version=a.current_version AND j.state='held' AND j.reason IS NOT NULL RETURNING j.assignment_id,j.version").bind(key).fetch_optional(&mut *tx).await?;
+            let row:Option<(String,i32)>=sqlx::query_as("UPDATE newsroom_jobs j SET state='pending', attempts=0,failure_count=0,first_started_at=NULL,due_at=now(),reason=NULL,updated_at=now() FROM newsroom_assignments a WHERE j.key=$1 AND j.assignment_id=a.id AND j.version=a.current_version AND j.state='held' AND j.reason IS NOT NULL RETURNING j.assignment_id,j.version").bind(key).fetch_optional(&mut *tx).await?;
             let (assignment, version) =
                 row.context("Only current jobs held by processing errors can be retried")?;
             sqlx::query("UPDATE newsroom_assignment_versions SET status='commissioned',updated_at=now() WHERE assignment_id=$1 AND version=$2 AND status='held'").bind(assignment).bind(version).execute(&mut *tx).await?;

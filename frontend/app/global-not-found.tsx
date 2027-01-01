@@ -1,7 +1,7 @@
 import './globals.css';
 import MissingStoryPage from '@/components/MissingStoryPage';
 
-export const metadata = { title: 'Page not found | Red Letter' };
+export const metadata = { title: 'Page not found | Red Letter', icons: { icon: '/icon.svg' } };
 
 export default function GlobalNotFound() {
   return (

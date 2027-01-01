@@ -5,7 +5,7 @@ const key = 'red-letter:saved';
 export function savedIds(): string[] {
   const ids = JSON.parse(localStorage.getItem(key) || '[]');
   return Array.isArray(ids)
-    ? ids.filter((id) => typeof id === 'string' && /^[a-z0-9_-]{1,128}$/i.test(id))
+    ? ids.filter((id) => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(id))
     : [];
 }
 const SavedContext = createContext<{ ids: string[] | null; error: boolean }>({ ids: null, error: false });

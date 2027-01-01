@@ -47,10 +47,11 @@ red-letter-pager edition stage
 red-letter-pager operation show <operation-id>
 red-letter-pager job explain <job-key>
 red-letter-pager analytics status --hours 24
+red-letter-pager analytics dump --hours 168 --output week.json
 red-letter-pager analytics trace <run-uuid>
 red-letter-pager deploy status
 red-letter-pager data tables
-red-letter-pager data rows newsroom_jobs --offset 0
+red-letter-pager data rows newsroom_jobs --offset 0 --limit 25
 ```
 
 Feed editing opens a local JSON editor. Review each source's retrieval,
@@ -58,6 +59,11 @@ model-use, publication and image permissions before saving. Database browsing
 is read-only and restricted to supported tables. Pipeline actions are queued
 and return an operation ID. Check its status with `operation show`.
 Publishing still requires the evidence, review and edition gates.
+
+The Analytics view includes diagnostic issues, stage and model outcomes,
+current database pressure, host status and backup freshness. Use an export to
+capture a seven-day timeline for incident investigations. See [diagnostics](diagnostics.md)
+for the available fields, report windows and exit statuses.
 
 ## Credentials
 

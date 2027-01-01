@@ -52,6 +52,13 @@ enum Policy {
     Custom,
 }
 
+fn retired_provider(endpoint: &url::Url) -> bool {
+    endpoint.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        host == "openrouter.ai" || host.ends_with(".openrouter.ai")
+    })
+}
+
 // Older profiles are accepted during rollout so the saved production setting
 // continues to work until it is explicitly changed in Pager.
 fn builtin_profile(profile: Option<&str>) -> bool {
@@ -65,6 +72,22 @@ fn builtin_profile(profile: Option<&str>) -> bool {
 pub struct Deferred {
     pub seconds: i64,
     reason: &'static str,
+}
+impl Deferred {
+    pub(crate) fn code(&self) -> &'static str {
+        match self.reason {
+            "Daily model call budget exhausted" => "daily_limit",
+            "Gemini edition-window budget exhausted" => "edition_limit",
+            "Gemini rate limited" => "minute_limit",
+            "Model provider rate limited" => "provider_429",
+            "Model provider temporarily unavailable" => "provider_unavailable",
+            "Model provider authorization rejected" => "provider_auth",
+            "Model provider circuit is waiting for retry" => "provider_backoff",
+            "Model calls are paused" | "Model role is paused" => "paused",
+            "Gemini API key is unconfigured" => "credential_unconfigured",
+            _ => "other",
+        }
+    }
 }
 impl std::fmt::Display for Deferred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -151,9 +174,7 @@ impl Model {
             );
             let allow_http = get("RED_LETTER_MODEL_ALLOW_HTTP").as_deref() == Some("1");
             ensure!(
-                !endpoint
-                    .host_str()
-                    .is_some_and(|h| h == "openrouter.ai" || h.ends_with(".openrouter.ai")),
+                !retired_provider(&endpoint),
                 "The OpenRouter provider is retired"
             );
             ensure!(
@@ -180,9 +201,14 @@ impl Model {
             } else {
                 GEMINI_PROFILE
             };
+            let minute_limit = match policy {
+                Policy::GeminiFlash => Some(FLASH_MINUTE),
+                Policy::GeminiLite => Some(LITE_MINUTE),
+                Policy::Custom => None,
+            };
             let lineage = json!({"provider":endpoint.origin().ascii_serialization(),"path":endpoint.path(),
                 "model":model,"role":role,"promptVersion":"4","profile":effective_profile,
-                "fallback":attempt > 0,"fallbackAttempt":attempt});
+                "dailyLimit":daily,"minuteLimit":minute_limit,"fallback":attempt > 0,"fallbackAttempt":attempt});
             Ok(Self {
                 endpoint,
                 model,
@@ -238,14 +264,26 @@ async fn reserve(
         .as_str()
         .context("Missing provider identity")?;
     let model = config.model.as_str();
-    let (daily, window, minute, blocked): (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE created_at >= date_trunc('day',now() AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'America/Los_Angeles'),
-         count(*) FILTER (WHERE created_at >= date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')),
-         count(*) FILTER (WHERE created_at > now()-interval '1 minute'),
-         COALESCE(ceil(extract(epoch FROM max(retry_at)-now()))::bigint,0)
+    // Authorization applies to the whole provider. Other retry windows and
+    // usage counters belong only to the model that consumed the reservation.
+    let zone = if config.policy == Policy::Custom {
+        "UTC"
+    } else {
+        "America/Los_Angeles"
+    };
+    let (daily, window, minute, blocked, auth): (i64, i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE lineage->>'model'=$2 AND created_at >= date_trunc('day',now(),$3)),
+         count(*) FILTER (WHERE lineage->>'model'=$2 AND created_at >=
+            date_bin('12 hours', now() AT TIME ZONE $3, TIMESTAMP '2000-01-01') AT TIME ZONE $3),
+         count(*) FILTER (WHERE lineage->>'model'=$2 AND created_at > now()-interval '1 minute'),
+         COALESCE(ceil(extract(epoch FROM max(retry_at)-now()))::bigint,0),
+         COALESCE(bool_or(http_status IN (401,403) AND retry_at > now()),false)
          FROM newsroom_model_calls WHERE created_at >= now()-interval '48 hours'
          AND lineage->>'provider'=$1 AND (lineage->>'model'=$2 OR http_status IN (401,403))"
-    ).bind(provider).bind(model).fetch_one(&mut *tx).await?;
+    ).bind(provider).bind(model).bind(zone).fetch_one(&mut *tx).await?;
+    if auth {
+        return Err(deferred(blocked.max(1), "Model provider authorization rejected"));
+    }
     if blocked > 0 {
         return Err(deferred(
             blocked,
@@ -289,7 +327,8 @@ async fn reserve(
 async fn quota_wait(db: &mut PgConnection, policy: Policy, daily: bool) -> Result<i64> {
     let seconds: i64 = sqlx::query_scalar(
         "SELECT greatest(30,ceil(extract(epoch FROM (
-          CASE WHEN NOT $1 THEN date_bin('12 hours',now(),TIMESTAMPTZ '2000-01-01')+interval '12 hours'
+          CASE WHEN NOT $1 THEN (date_bin('12 hours', now() AT TIME ZONE 'America/Los_Angeles',
+                    TIMESTAMP '2000-01-01')+interval '12 hours') AT TIME ZONE 'America/Los_Angeles'
                WHEN $2 THEN (date_trunc('day',now() AT TIME ZONE 'America/Los_Angeles')+interval '1 day') AT TIME ZONE 'America/Los_Angeles'
                ELSE (date_trunc('day',now() AT TIME ZONE 'UTC')+interval '1 day') AT TIME ZONE 'UTC' END
           )-now())))::bigint"
@@ -299,10 +338,12 @@ async fn quota_wait(db: &mut PgConnection, policy: Policy, daily: bool) -> Resul
 
 /// Record the domain outcome in the same transaction that commits its decision.
 pub(crate) async fn decision(db: &mut PgConnection, call: i64, accepted: usize) -> Result<()> {
-    sqlx::query(
+    // A deterministic fix may recover an earlier writer draft from the ledger.
+    let updated = sqlx::query(
         "UPDATE newsroom_model_calls SET lifecycle=$2,accepted_count=$3,
                  reason_code=CASE WHEN $3=0 THEN 'no_accepted_decisions' ELSE NULL END,
-                 finished_at=clock_timestamp() WHERE id=$1 AND lifecycle='parsed'",
+                 finished_at=clock_timestamp() WHERE id=$1 AND (lifecycle='parsed'
+                   OR (role='writer' AND output IS NOT NULL AND lifecycle IN ('unknown','failed','rejected')))",
     )
     .bind(call)
     .bind(if accepted == 0 {
@@ -313,6 +354,7 @@ pub(crate) async fn decision(db: &mut PgConnection, call: i64, accepted: usize) 
     .bind(i32::try_from(accepted)?)
     .execute(db)
     .await?;
+    ensure!(updated.rows_affected() == 1, "Model decision requires an eligible call");
     Ok(())
 }
 
@@ -425,12 +467,10 @@ pub(crate) async fn call_tracked(
         crate::runtime_config::available(),
         "Live configuration unavailable"
     );
-    let attempts = if free_profile() && role == "editor" {
-        3
-    } else if free_profile() {
-        2
-    } else {
-        1
+    let attempts = match (free_profile(), role) {
+        (true, "editor") => 3,
+        (true, _) => 2,
+        (false, _) => 1,
     };
     for attempt in 0..attempts {
         let config = Model::load(role, attempt)?;
@@ -460,6 +500,16 @@ fn fallback_allowed(error: &anyhow::Error) -> bool {
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_timeout() || e.is_connect())
     })
+}
+
+fn provider_failure(status: u16, retry: i64) -> Option<Deferred> {
+    let (seconds, reason) = match status {
+        401 | 403 => (3600, "Model provider authorization rejected"),
+        429 => (retry, "Model provider rate limited"),
+        408 | 500 | 502 | 503 | 504 => (retry, "Model provider temporarily unavailable"),
+        _ => return None,
+    };
+    Some(Deferred { seconds, reason })
 }
 
 async fn call_with_config(
@@ -502,34 +552,43 @@ async fn call_with_config(
         }
     }
     audit = json!({"inputHash":format!("{:x}",Sha256::digest(encoded.as_bytes())),"context":audit});
-    let call = reserve(pool, &config, role, assignment, &audit).await?;
+    let call = match reserve(pool, &config, role, assignment, &audit).await {
+        Ok(call) => call,
+        Err(error) => {
+            if let Some(deferred) = error.downcast_ref::<Deferred>() {
+                let model = if config.policy == Policy::Custom { "other" } else { &config.model };
+                if sqlx::query("INSERT INTO ops_model_deferrals(role,model,reason_code,retry_seconds) VALUES($1,$2,$3,$4)")
+                    .bind(role).bind(model).bind(deferred.code()).bind(deferred.seconds)
+                    .execute(pool).await.is_err() {
+                    eprintln!("Model deferral analytics recording failed");
+                }
+            }
+            return Err(error);
+        }
+    };
     let start = Instant::now();
     let response = async {
         let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
             .timeout(StdDuration::from_secs(config.timeout as u64)).build()?;
         let mut req = client.post(config.endpoint.clone()).json(&config.body(role, &prompt, &encoded));
         if let Some(key) = &config.key { req = req.bearer_auth(key); }
-        sqlx::query("UPDATE newsroom_model_calls SET lifecycle='dispatched',dispatched_at=clock_timestamp()
+        let dispatch = sqlx::query("UPDATE newsroom_model_calls SET lifecycle='dispatched',dispatched_at=clock_timestamp()
                      WHERE id=$1 AND lifecycle='reserved'").bind(call).execute(pool).await?;
+        ensure!(dispatch.rows_affected() == 1, "Model reservation expired before dispatch");
         let mut res = req.send().await.map_err(|e| e.without_url()).context("Model request failed")?;
         let status = res.status();
         let request_id = limited_string(res.headers().get("x-request-id").and_then(|v| v.to_str().ok()), 200);
         let retry = res.headers().get("retry-after").and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<i64>().ok()).unwrap_or(120).clamp(30, 86400);
+        let failure = provider_failure(status.as_u16(), retry);
         sqlx::query("UPDATE newsroom_model_calls SET lifecycle='received',received_at=clock_timestamp(),
                      http_status=$2,provider_request_id=$3,
-                     retry_at=CASE WHEN $2 IN (401,403) THEN clock_timestamp()+interval '1 hour'
-                                   WHEN $2 IN (429,503) THEN clock_timestamp()+$4*interval '1 second'
-                                   ELSE NULL END WHERE id=$1")
-            .bind(call).bind(i32::from(status.as_u16())).bind(request_id).bind(retry).execute(pool).await?;
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(deferred(3600, "Model provider authorization rejected"));
-        }
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(deferred(retry, "Model provider rate limited"));
-        }
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Err(deferred(retry, "Model provider temporarily unavailable"));
+                     retry_at=clock_timestamp()+$4::bigint*interval '1 second'
+                      WHERE id=$1 AND lifecycle='dispatched'")
+            .bind(call).bind(i32::from(status.as_u16())).bind(request_id)
+            .bind(failure.as_ref().map(|err| err.seconds)).execute(pool).await?;
+        if let Some(error) = failure {
+            return Err(error.into());
         }
         ensure!(status.is_success(), "Model returned HTTP {}", status);
         let mut bytes = Vec::new();
@@ -564,16 +623,27 @@ async fn call_with_config(
             }),
         ),
     };
-    sqlx::query("UPDATE newsroom_model_calls SET output=$2,error=$3,elapsed_ms=$4,lifecycle=$5,
-                 reason_code=$6,finished_at=CASE WHEN $5='failed' THEN clock_timestamp() ELSE NULL END WHERE id=$1")
+    let recorded = sqlx::query("UPDATE newsroom_model_calls SET output=$2,error=$3,elapsed_ms=$4,lifecycle=$5,
+                 reason_code=$6,finished_at=CASE WHEN $5='failed' THEN clock_timestamp() ELSE NULL END
+                 WHERE id=$1 AND lifecycle IN ('reserved','dispatched','received')")
         .bind(call).bind(output).bind(error)
         .bind(start.elapsed().as_millis().min(i64::MAX as u128) as i64)
         .bind(lifecycle).bind(code).execute(pool).await?;
+    ensure!(recorded.rows_affected() == 1, "Model call expired before recording its outcome");
     response.map(|value| (value, call))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_provider_rejects_absolute_dns_names() {
+        for host in ["openrouter.ai", "OpenRouter.ai.", "api.openrouter.ai."] {
+            assert!(retired_provider(&format!("https://{host}/").parse().unwrap()));
+        }
+        assert!(!retired_provider(&GEMINI_URL.parse().unwrap()));
+        assert!(!retired_provider(&"https://myopenrouter.ai".parse().unwrap()));
+    }
 
     #[test]
     fn routes_use_only_fixed_gemini_models() {
@@ -633,6 +703,23 @@ mod tests {
             3600,
             "Model provider authorization rejected"
         )));
+    }
+
+    #[test]
+    fn only_transient_http_failures_allow_fallback() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            let error = provider_failure(status, 90).unwrap();
+            assert_eq!(error.seconds, 90);
+            assert!(fallback_allowed(&error.into()));
+        }
+        for status in [401, 403] {
+            let error = provider_failure(status, 90).unwrap();
+            assert_eq!(error.seconds, 3600);
+            assert!(!fallback_allowed(&error.into()));
+        }
+        for status in [200, 400, 404, 422] {
+            assert!(provider_failure(status, 90).is_none());
+        }
     }
 
     #[test]

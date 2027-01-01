@@ -48,8 +48,18 @@ def create(root, container, recipient, output):
     staging = Path(tempfile.mkdtemp(prefix=".backup-", dir=output.parent))
     try:
         docker = ["docker", "exec", container]
-        has_store = subprocess.run([*docker, "test", "-d", "/var/lib/red-letter/credentials/database"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        # Only a missing directory indicates a legacy install. Docker errors
+        # must never silently produce an empty credential archive.
+        probe = subprocess.run(
+            [*docker, "sh", "-c",
+             'if test -e /var/lib/red-letter/credentials; then '
+             'test -d /var/lib/red-letter/credentials/database && echo present; '
+             'else echo absent; fi'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+        )
+        if probe.stdout not in (b"present\n", b"absent\n"):
+            raise RuntimeError("Cannot determine credential store status")
+        has_store = probe.stdout == b"present\n"
         # pg_dump takes a consistent database snapshot. Media objects are
         # immutable and are stored before their database references commit.
         encrypt([*docker, "sh", "-c",

@@ -65,6 +65,7 @@ Enter for details, `/` to search, `r` to refresh, `:` for the command prompt and
 ./ops/pager/red-letter-pager config show
 ./ops/pager/red-letter-pager edition explain
 ./ops/pager/red-letter-pager analytics status --hours 24
+./ops/pager/red-letter-pager analytics dump --hours 168 --output week.json
 ./ops/pager/red-letter-pager vm shell
 ```
 
@@ -95,5 +96,6 @@ stories depends on eligible sources and successful review.
 
 Monitor container health, disk usage, Azure allowance and model usage. Daily
 encrypted backups currently remain on the VM unless copied separately.
+[Diagnostics](diagnostics.md) explains how to capture and investigate an operational report.
 [Release and recovery](release-recovery.md) describes backup, restore and
 rollback procedures.

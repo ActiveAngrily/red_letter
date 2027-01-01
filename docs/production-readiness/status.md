@@ -1,7 +1,7 @@
 # Implementation status
 
 The production release runs on the existing Azure VM. The live newsroom uses
-the `openrouter-gemini-free` profile, hourly feed polling and scheduled editions.
+the `gemini-free` profile, 15-minute feed polling and scheduled editions.
 Pager connects over the owner’s SSH identity. Release, backup and watchdog
 timers are enabled.
 
@@ -12,7 +12,7 @@ timers are enabled.
 | M2 | Pager terminal UI, private protocol, source and configuration controls, credential history and queued operations | Continue checking owner access after SSH network changes |
 | M3 | Versioned protected credential files, separate process users and PostgreSQL roles | Repeat credential rotation and recovery rehearsals as needed |
 | M4 | Signed release manifests, isolated preflight, journaled rollback, encrypted daily backup and watchdog | Configure automatic off-VM backup copies and external monitoring |
-| M5 | Stage and feed facts, job and model lifecycle records, usage and bounded operational summaries | Add historical rollups, alert routing, retention and quality comparisons |
+| M5 | Stage and feed facts, job and model lifecycle records, model deferrals, usage and seven-day diagnostic exports | Add alert routing, retention and quality comparisons |
 | M6 | Durable feed claims, observation history and evidence permission checks | Measure feed and media performance under sustained production load |
 | M7 | Fenced jobs, bounded retries, claim-level checks, citation normalization and edition capacity summaries | Calibrate provider yield and token budgets, and complete crash-injection checks |
 | M8 | Rights-aware reader projections and batched saved-story lookups | Run 100-story load and browser checks against production-sized data |

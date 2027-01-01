@@ -1,89 +1,82 @@
 <p align="center">
-  <img src="frontend/public/wordmark.svg" alt="Red Letter" width="292" />
+  <picture><source media="(prefers-color-scheme: dark)" srcset="frontend/public/wordmark-dark.svg" /><img src="frontend/public/wordmark.svg" alt="Red Letter" width="292" /></picture>
 </p>
 
-<p align="center">An automated, evidence-led newspaper with a twice-daily editorial edition.</p>
+<p align="center">An automated newspaper with editions at 00:00 and 12:00 UTC.</p>
 
 <p align="center">
-  <a href="https://redletter.page">Read the newspaper</a> ·
-  <a href="docs/development.md">Run locally</a> ·
-  <a href="docs/operations.md">Operate the newsroom</a>
+  <a href="https://redletter.page">Read the paper</a> ·
+  <a href="#run-a-sample-edition">Run locally</a> ·
+  <a href="#how-a-story-reaches-the-front-page">Architecture</a> ·
+  <a href="#operate-the-newsroom">Operations</a>
 </p>
 
-Red Letter discovers news from RSS, groups independent reporting about the same event, commissions selected stories, retrieves permitted source evidence and photographs, and prepares articles through a writer and an independent editorial review. A Rust backend owns the newsroom, evidence, publication, and administration. Next.js renders a responsive newspaper with editorially ordered headlines, sections, live coverage, search, and saved stories.
+![Desktop preview of the Red Letter front page](docs/screenshots/front-page.webp)
 
-## Newspaper
+Red Letter groups reports from independent publishers around the same event. A commissioning editor selects stories for the next edition. A writer drafts each article from permitted source material, and a separate reviewer checks the draft against the evidence before publication.
 
-![Red Letter front page in desktop staging](docs/screenshots/front-page.webp)
+<details>
+<summary>See section coverage and the mobile front page from the local preview</summary>
 
-| Section coverage | Mobile newspaper |
+| Section coverage | Mobile front page |
 | --- | --- |
-| ![A section with compact headlines and expandable coverage](docs/screenshots/section.webp) | <img src="docs/screenshots/mobile.webp" alt="Red Letter mobile front page" width="250" /> |
+| ![Section headlines and expandable coverage](docs/screenshots/section.webp) | <img src="docs/screenshots/mobile.webp" alt="Mobile front page" width="250" /> |
 
-Screenshots show the local reviewed-edition preview. The public site begins displaying editions once verified coverage has been published.
+</details>
 
-## Architecture
+## Run a sample edition
 
-```mermaid
-flowchart TD
-    RSS["RSS sources and aggregators"] --> POLL["Scheduled feed poller"]
-    POLL --> REPORTS["Report metadata and rights"]
-    REPORTS --> EMBED["MiniLM embeddings and event clustering"]
-    EMBED --> EDITOR["Commissioning editor"]
-    EDITOR --> QUEUE["Versioned assignments and leased jobs"]
-    QUEUE --> RETRIEVE["Permitted source retrieval"]
-    RETRIEVE --> EVIDENCE["Immutable evidence and eligible media"]
-    EVIDENCE --> WRITER["Article writer"]
-    WRITER --> REVIEW["Editorial and deterministic review"]
-    REVIEW -->|Rewrite| WRITER
-    REVIEW -->|Approved| LAYOUT["Edition planning"]
-    REVIEW -->|Hold| QUEUE
-    LAYOUT --> SCHEDULER["00:00 / 12:00 UTC publication"]
-    SCHEDULER --> DB[("PostgreSQL + pgvector")]
-    EVIDENCE --> MEDIA[("Managed media volume")]
-    DB --> API["Public reader API"]
-    MEDIA --> API
-    API --> WEB["Next.js newspaper"]
-    PAGER["Red Letter Pager on owner terminal"] --> SSH["Verified SSH"]
-    SSH --> GATEWAY["Private administration gateway"]
-    GATEWAY --> ADMIN["Typed administration API"]
-    ADMIN --> DB
-    ADMIN --> QUEUE
-    DB --> ANALYTICS["Operational facts and decision history"]
-    ANALYTICS --> ADMIN
-```
+Use Docker with Compose and Python 3 from the repository root. This preview uses fictional articles, illustrations and live updates. It runs without a model API key.
 
-| Layer | Implementation |
-| --- | --- |
-| Discovery | RSS polling, deduplication, versioned metadata, MiniLM-L6-v2 vectors, and event snapshots |
-| Editorial | Gemini 3.8 Flash commissioning, Gemini 3.5 Flash-Lite writing and review, bounded Gemini fallbacks, or configured local/custom endpoints |
-| Evidence | Source snapshots, paragraph citations, captioned image candidates, permissions, and provenance |
-| Publication | Verified edition bundles, revisions, corrections, withdrawals, live coverage, and public REST contracts |
-| Reader | Next.js, React, TypeScript, Newsreader typography, and responsive editorial layouts |
-| Storage | PostgreSQL 17 with pgvector, separate database roles, persistent media volume |
-| Operations | Red Letter Pager over SSH, scoped service identities, one application container, Caddy HTTPS, and verified release tooling |
-
-Production polls 270 configured feeds at 15-minute intervals after successful requests, with backoff for failures and publisher retry instructions. The planning target supports 100 stories per edition, subject to source quality, review decisions and model quotas.
-
-## Quick start
-
-Use Docker with Compose and Node.js 22 for frontend development. Commands run from the repository root. For a fresh local environment, generate the database and publisher credentials once.
+For a fresh checkout, generate credentials once. Keep the same `.env` when reusing database volumes.
 
 ```sh
 docker build -f backend/Dockerfile -t red-letter-backend:local .
 (umask 077; set -C; docker run --rm red-letter-backend:local init-env > .env)
-docker compose -f compose.yaml -f compose.frontend.yaml up -d --build --wait
 ```
 
-Open [the local reader](http://127.0.0.1:3000). Start a reviewed sample edition or configure the newsroom using the [development guide](docs/development.md).
+Start a fresh sample project on available ports. The fixture script requires an empty database.
 
-## Production
+```sh
+export READER_PORT=18860 PUBLISHER_PORT=18861 FRONTEND_PORT=3000
+export COMPOSE_PROJECT_NAME=red-letter-check-paper
+docker compose up --build -d --wait db migrate reader publisher
+python3 backend/checks/sample-edition.py "$COMPOSE_PROJECT_NAME"
+docker compose -f compose.yaml -f compose.frontend.yaml up -d --build --wait --no-deps frontend
+```
 
-The Azure VM runs PostgreSQL, the API roles, the worker, scheduler, embedding runtime and Next.js within one Docker container. Caddy provides HTTPS. Each push to `prod` runs checks and packages a versioned release. The new release runner verifies provenance and checks recovery compatibility before activation. The host requires a one-time [release bootstrap](docs/release-recovery.md) before the new runner and backup timers can operate.
+Open the [newspaper](http://127.0.0.1:3000) or explore the [reader API](http://127.0.0.1:18860/docs). To stop the preview and retain its data, run this in the same shell.
 
-The [Pager guide](docs/pager.md) covers the terminal dashboard, source permissions, configuration, credential rotation, analytics, and Azure commands. The [operations guide](docs/operations.md) covers server workflows. The recommended model profile and private API-key commands are in [model setup](docs/model-setup.md).
+```sh
+docker compose -f compose.yaml -f compose.frontend.yaml down
+```
 
-After the host bootstrap and deployment, install the workstation command from the repository root.
+The [development guide](docs/development.md) covers the full newsroom, staging and verification. For live reporting, configure [model providers and credentials](docs/model-setup.md) and review [publisher permissions](docs/source-review.md).
+
+## How a story reaches the front page
+
+```mermaid
+flowchart LR
+    A[RSS reports] --> B[Event clusters] --> C[Commission]
+    C --> D[Source evidence] --> E[Draft] --> F[Review]
+    F -->|Rewrite| E
+    F -->|Approve| G[Edition plan]
+    G --> H[Scheduled release] --> I[Reader API]
+```
+
+| Stage | What happens |
+| --- | --- |
+| Discovery | The [Rust backend](backend/src/) deduplicates reports and combines MiniLM embeddings with timing and publisher identity to group coverage. PostgreSQL with pgvector stores the reports and vectors. |
+| Reporting | Each assignment records the reports available when the editor commissioned it. Source permissions govern text retrieval, model use and image publication. The writer cites passages from stored snapshots. |
+| Publication | The scheduler verifies the edition and releases it atomically. The [Next.js reader](frontend/) uses the [public API](backend/contracts/) to display headlines, sections, live coverage and search results. |
+
+See the [architecture and data model](docs/architecture.md) for component ownership and the [architecture audit](docs/architecture-audit.md) for the implementation review.
+
+## Operate the newsroom
+
+Production runs PostgreSQL, the Rust services, the embedding runtime and Next.js in one container behind Caddy. Red Letter Pager connects to a private administration gateway over SSH.
+
+After [host bootstrap and deployment](docs/release-recovery.md), verify the host key and run these commands from the repository root on your workstation. Adjust the identity path if you use a different SSH key.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -91,36 +84,14 @@ install -m 755 ops/pager/red-letter-pager "$HOME/.local/bin/red-letter-pager"
 export PATH="$HOME/.local/bin:$PATH"
 export RED_LETTER_SSH_IDENTITY="$PWD/.deployment/azure-prod"
 red-letter-pager doctor
-red-letter-pager
+red-letter-pager status --json
 ```
 
-The [production-readiness plan](docs/production-readiness/README.md) and
-[implementation status](docs/production-readiness/status.md) distinguish
-repository checks from live deployment and operational verification.
+Run `red-letter-pager` to open the dashboard. To inspect the latest edition and save seven days of diagnostics to `week.json`, run the following commands.
 
-## Repository
-
-```text
-backend/
-  src/              Rust services, newsroom, validation and administration
-  config/           Feed registries and local model configuration
-  contracts/        Reader and publisher OpenAPI schemas
-  migrations/       Ordered PostgreSQL schema history
-  embeddings/       CPU embedding runtime and pinned assets installer
-  checks/           Unit and integration fixtures
-frontend/           Next.js reader, components and static assets
-ops/                Deployment, Caddy, systemd and SSH console
-docs/               Architecture, setup, operations, source research and brand
-.github/workflows/  Continuous integration and production releases
-Dockerfile          Unified staging and production image
-compose*.yaml       Local, staging and production service definitions
+```sh
+red-letter-pager edition explain
+red-letter-pager analytics dump --hours 168 --output week.json
 ```
 
-## Documentation
-
-- [Architecture and data model](docs/architecture.md)
-- [Local development and verification](docs/development.md)
-- [Model setup and credentials](docs/model-setup.md)
-- [Production and administration](docs/operations.md)
-- [Frontend and brand audit](docs/design.md)
-- [Source review](docs/source-review.md) and [publisher RSS research](docs/source-candidates.md)
+[Pager commands](docs/pager.md) · [Diagnostics](docs/diagnostics.md) · [Server operations](docs/operations.md) · [Production readiness](docs/production-readiness/status.md)

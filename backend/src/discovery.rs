@@ -365,7 +365,9 @@ async fn claim_endpoint(
     }
     let mut states = HashMap::new();
     for row in sqlx::query(
-        "SELECT source_id,feed_url,next_poll_at,etag,last_modified FROM feed_health WHERE source_id=ANY($1)"
+        "SELECT j.source_id,h.feed_url,j.due_at AS next_poll_at,h.etag,h.last_modified
+         FROM feed_poll_jobs j LEFT JOIN feed_health h ON h.source_id=j.source_id AND h.feed_url=j.feed_url
+         WHERE j.source_id=ANY($1)"
     ).bind(&claimed_ids).fetch_all(&mut *tx).await? {
         states.insert(row.try_get("source_id")?, PollState {
             feed_url:row.try_get("feed_url")?, next_poll_at:row.try_get("next_poll_at")?,
@@ -441,6 +443,7 @@ async fn save_poll_result(
             ("modified", reports.len(), added, 0)
         }
         Ok(None) => ("not_modified", 0, 0, 0),
+        Err(_) if outcome.error_code == Some("host_backoff") => ("error", 0, 0, prior),
         Err(_) => ("error", 0, 0, prior.saturating_add(1).min(20)),
     };
     let interval = next_interval(

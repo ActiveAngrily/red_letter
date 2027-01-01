@@ -1035,15 +1035,15 @@ async fn validate_assignment(
             "The newsroom assignment has no approved draft.",
         ));
     };
-    let decision: Option<String> = sqlx::query_scalar(
-        "SELECT decision FROM newsroom_reviews WHERE draft_id = $1
-            AND policy_version='claims-v1' AND context_hash IS NOT NULL
-            AND context_hash=(SELECT context_hash FROM newsroom_drafts WHERE id=$1) FOR SHARE",
+    let decisions: Vec<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(decision='approve' AND policy_version='claims-v1'
+            AND context_hash=(SELECT context_hash FROM newsroom_drafts WHERE id=$1), false)
+         FROM newsroom_reviews WHERE draft_id=$1 FOR SHARE",
     )
     .bind(draft_id)
-    .fetch_optional(&mut *db)
+    .fetch_all(&mut *db)
     .await?;
-    if decision.as_deref() != Some("approve") || saved != entry.json() {
+    if decisions.as_slice() != [true] || saved != entry.json() {
         return Err(Problem::conflict(
             "The submitted article is not the latest approved newsroom draft.",
         ));
@@ -1328,6 +1328,9 @@ async fn prepare_entry(
     }
     validate(Command::Article, &article)?;
     validate_assignment(db, entry, usage, replayed).await?;
+    if replayed {
+        verify_saved_evidence(db, entry).await?;
+    }
     allowed(db, &entry.evidence, &article).await?;
     Ok(BundleEntry {
         article,
@@ -1419,6 +1422,7 @@ fn valid_launch_cutoff(
 pub(crate) enum PreviewSelection<'a> {
     Edition,
     Article(&'a str),
+    Cards(&'a [String]),
     Image(&'a str),
 }
 
@@ -1484,6 +1488,7 @@ pub(crate) async fn read_staged_preview(
         let requested = match selection {
             PreviewSelection::Edition => true,
             PreviewSelection::Article(article) => id == article,
+            PreviewSelection::Cards(keys) => keys.iter().any(|key| key == id),
             PreviewSelection::Image(candidate) => ids(&value["imageCandidateIds"])
                 .iter()
                 .any(|id| id == candidate),
@@ -1668,29 +1673,26 @@ async fn record_evidence(db: &mut PgConnection, entry: &BundleEntry) -> ApiResul
     .bind(entry.assignment_version)
     .execute(&mut *db)
     .await?;
-    let saved: (
-        DateTime<Utc>,
-        Option<String>,
-        Vec<String>,
-        Vec<String>,
-        Option<i32>,
-    ) = sqlx::query_as(
-        "SELECT evidence_at, assignment_id, snapshot_ids, image_candidate_ids, assignment_version
-         FROM article_revision_evidence WHERE article_id = $1 AND revision = $2",
+    verify_saved_evidence(db, entry).await
+}
+
+async fn verify_saved_evidence(db: &mut PgConnection, entry: &BundleEntry) -> ApiResult<()> {
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM article_revision_evidence
+         WHERE article_id=$1 AND revision=$2 AND evidence_at=$3
+           AND assignment_id IS NOT DISTINCT FROM $4 AND snapshot_ids=$5
+           AND image_candidate_ids=$6 AND assignment_version IS NOT DISTINCT FROM $7)",
     )
-    .bind(id)
-    .bind(rev)
+    .bind(entry.article["id"].as_str())
+    .bind(revision(&entry.article)?)
+    .bind(entry.evidence.at)
+    .bind(&entry.assignment)
+    .bind(&entry.evidence.snapshots)
+    .bind(&entry.evidence.images)
+    .bind(entry.assignment_version)
     .fetch_one(db)
     .await?;
-    if saved
-        != (
-            entry.evidence.at,
-            entry.assignment.clone(),
-            entry.evidence.snapshots.clone(),
-            entry.evidence.images.clone(),
-            entry.assignment_version,
-        )
-    {
+    if !matches {
         return Err(Problem::conflict(
             "Published revision evidence cannot be changed.",
         ));

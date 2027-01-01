@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import textwrap
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,8 @@ class Transport:
     def ssh(self, tty=False):
         args = ["ssh", "-t" if tty else "-T", "-o", "StrictHostKeyChecking=yes",
                 "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=15"]
+        if not tty:
+            args += ["-o", "BatchMode=yes"]
         if self.identity:
             args += ["-i", self.identity, "-o", "IdentitiesOnly=yes"]
         return args + [self.host]
@@ -53,13 +56,13 @@ class Transport:
         if result.returncode:
             message = "SSH request failed. Run doctor for connection details."
             if not secret and result.stderr:
-                message += " " + " ".join(result.stderr.split())[:220]
+                message += " " + "".join(c for c in " ".join(result.stderr.split()) if c.isprintable())[:220]
             raise RuntimeError(message)
         try:
             response = json.loads(result.stdout)
         except ValueError:
             raise RuntimeError("The server did not return a Pager response. Check its release.") from None
-        if response.get("version") != 1 or response.get("requestId") != request_id:
+        if not isinstance(response, dict) or response.get("version") != 1 or response.get("requestId") != request_id:
             raise RuntimeError("Pager protocol mismatch. Check the server release.")
         if not response.get("ok"):
             raise RuntimeError("Credential update failed. Check the provider and retry." if secret else
@@ -157,6 +160,53 @@ def edit_json(value):
         return json.load(file)
 
 
+def save_report(data, output):
+    if not isinstance(data, dict) or data.get("schemaVersion") != 1 or not isinstance(data.get("issues"), list):
+        raise ValueError("Invalid diagnostics report. Check the active release.")
+    if output is None:
+        return data
+    # Link the completed private file exclusively. A concurrent export, a symlink
+    # or an existing report must never be silently overwritten.
+    dest = Path(output).expanduser()
+    with tempfile.TemporaryDirectory(dir=dest.parent) as directory:
+        temp = Path(directory) / "report"
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=True, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temp, dest)
+    return {"saved": str(dest), "generatedAt": data.get("generatedAt"),
+            "windowHours": data.get("windowHours"), "complete": data.get("complete"), "issues": data["issues"]}
+
+
+def diagnostics(transport, hours):
+    if not 1 <= hours <= 720:
+        raise ValueError("Use a diagnostic window of 1 to 720 hours.")
+    report = transport.request("analytics_dump", hours=hours)
+    if not isinstance(report, dict) or report.get("schemaVersion") != 1 or not isinstance(report.get("issues"), list):
+        raise RuntimeError("Unsupported diagnostics report. Check the installed release.")
+    server = report.get("server") or {}
+    backup = server.get("backup") or {}
+    if backup.get("latestAgeSeconds") is None:
+        report["issues"].append("backup_run_unconfirmed")
+    elif backup["latestAgeSeconds"] > 30 * 3600:
+        report["issues"].append("backup_overdue")
+    if not (server.get("container") or "").endswith(" running healthy"):
+        report["issues"].append("container_health_unconfirmed")
+    if server.get("releaseTimer") != "active":
+        report["issues"].append("release_timer_unconfirmed")
+    if server.get("ingressStatus") != "200":
+        report["issues"].append("web_ingress_unconfirmed")
+    for name, state in (server.get("services") or {}).items():
+        if state != ("active" if name.endswith(".timer") else "success"):
+            report["issues"].append(name + "_unhealthy")
+    disk = server.get("disk")
+    if disk and disk.get("freeBytes", 0) < max(2 * 1024**3, disk["totalBytes"] // 10):
+        report["issues"].append("low_disk_space")
+    return report
+
+
 def parser():
     p = argparse.ArgumentParser(prog="red-letter-pager", description=__doc__)
     p.add_argument("--env", choices=("prod", "staging"), default="prod")
@@ -170,7 +220,7 @@ def parser():
     for group, actions in {"vm": ("shell", "azure-shell"), "feed": ("list", "test", "due", "enable", "disable", "reset", "edit", "add"),
                            "config": ("show", "edit", "reset"), "secret": ("rotate", "verify", "unset", "history", "rollback"),
                            "pipeline": ("pause", "resume"), "job": ("explain", "retry"),
-                           "edition": ("explain", "stage", "publish"), "analytics": ("status", "trace"),
+                           "edition": ("explain", "stage", "publish"), "analytics": ("status", "trace", "dump"),
                            "deploy": ("status",), "operation": ("show",), "data": ("tables", "rows"), "access": ("repair",)}.items():
         g = groups.add_parser(group)
         sub = g.add_subparsers(dest="action", required=True)
@@ -188,6 +238,9 @@ def parser():
                     a.add_argument("version")
             if group == "pipeline":
                 a.add_argument("stage", choices=STAGES)
+            if (group, action) == ("analytics", "dump"):
+                a.add_argument("--hours", type=int, default=168)
+                a.add_argument("--output", type=Path)
             if (group, action) == ("analytics", "status"):
                 a.add_argument("--hours", type=int, default=24)
             if (group, action) == ("edition", "explain"):
@@ -195,6 +248,7 @@ def parser():
             if (group, action) == ("data", "rows"):
                 a.add_argument("--search", default="")
                 a.add_argument("--offset", type=int, default=0)
+                a.add_argument("--limit", type=int, choices=range(1,51), default=20)
             if (group, action) == ("access", "repair"):
                 for flag in ("resource-group", "vm", "nsg", "rule", "ip"):
                     a.add_argument("--" + flag, required=True)
@@ -237,7 +291,7 @@ def execute(args, transport):
             entry = {k: v for k, v in original.items() if k not in ("health", "enabled", "override")}
             enabled = original["enabled"]
         else:
-            entry = {"id": "new-feed", "publisher": "", "section": "world", "url": "https://", "poll_minutes": 60}
+            entry = {"id": "new-feed", "publisher": "", "section": "world", "url": "https://", "poll_minutes": 15}
             enabled = True
         edited = edit_json(entry)
         if not isinstance(edited, dict) or not isinstance(edited.get("id"), str):
@@ -304,6 +358,8 @@ def execute(args, transport):
         confirm(f"{action.capitalize()} the due edition on {transport.host}?")
         return transport.request("stage_now" if action == "stage" else "publish_due")
     if group == "analytics":
+        if action == "dump":
+            return save_report(diagnostics(transport, args.hours), args.output)
         return transport.request("analytics_status", hours=args.hours) if action == "status" else \
             transport.request("analytics_trace", id=args.id)
     if group == "deploy":
@@ -312,7 +368,7 @@ def execute(args, transport):
         return transport.request("operation", id=args.id)
     if group == "data":
         return transport.request("tables") if action == "tables" else transport.request(
-            "table", table=args.id, search=args.search, offset=args.offset, limit=50)
+            "table", table=args.id, search=args.search, offset=args.offset, limit=args.limit)
     if group == "access":
         repair_access(args)
         return None
@@ -323,10 +379,15 @@ def view_request(view, transport):
     actions = {"Overview": "overview", "Pipeline": "analytics_status", "Sources": "feeds",
                "Models": "settings", "Editions": "edition_explain", "Analytics": "analytics_status",
                "Operations": "host_status", "Config": "settings", "Data": "tables"}
+    if view == "Analytics":
+        value = diagnostics(transport, 168)
+        return {key: value[key] for key in ("issues", "generatedAt", "feedHealth", "publication", "quotas",
+            "leases", "database", "server") if key in value} | value
     if view == "History":
         value = transport.request("table", table="admin_audit", limit=50)
     elif view == "Operations":
-        value = transport.request("table", table="ops_admin_operations", limit=50)
+        value = {"host": transport.request("host_status"),
+                 "operations": transport.request("table", table="ops_admin_operations", limit=50)}
     else:
         value = transport.request(actions[view])
     if view == "Models":
@@ -348,8 +409,10 @@ def rows_for(value):
 
 
 def summary(label, value):
+    if label == "issues" and isinstance(value, list):
+        return "issues  " + (", ".join(value) or "none recorded")
     if isinstance(value, dict):
-        fields = ("id", "key", "source_id", "stage", "status", "state", "outcome", "value", "headline", "action")
+        fields = ("id", "key", "source_id", "stage", "status", "state", "outcome", "value", "headline", "action", "registered", "failing", "overdue", "published", "lastPublished", "release", "expired_newsroom", "invalid_indexes", "connections", "bytes")
         parts = [f"{key}={str(value[key])[:65]}" for key in fields if key in value and value[key] is not None]
         return f"{label}  " + "  ".join(parts or [f"{len(value)} fields"])
     if isinstance(value, list):
@@ -376,7 +439,7 @@ def dashboard(screen, transport):
                     if pending_view == view:
                         status = str(error)
                 future, last_load = None, time.monotonic()
-            if not future and (value is None or time.monotonic() - last_load > 30):
+            if not future and time.monotonic() - last_load > (5 if value is None else 30):
                 pending_view = view
                 future = pool.submit(view_request, view, transport)
             rows = rows_for(value)
@@ -392,10 +455,15 @@ def dashboard(screen, transport):
                     except curses.error:
                         pass
             put(0, 1, f"RED LETTER PAGER    {transport.host}    {time.strftime('%H:%M UTC', time.gmtime())}", curses.A_BOLD)
-            put(1, 1, "  ".join((f"[{name}]" if i == index else name) for i, name in enumerate(VIEWS)))
+            tabs = [f"[{name}]" if i == index else name for i, name in enumerate(VIEWS)]
+            while len("  ".join(tabs)) > width - 2 and len(tabs) > 1:
+                tabs.pop(0 if tabs[0] != f"[{view}]" else -1)
+            put(1, 1, "  ".join(tabs))
             put(2, 1, "─" * max(1, width - 3))
             if detail and rows:
-                lines = json.dumps(rows[selected][1], indent=2, ensure_ascii=False, default=str).splitlines()
+                raw = json.dumps(rows[selected][1], indent=2, ensure_ascii=False, default=str)
+                lines = [line for part in raw.splitlines() for line in textwrap.wrap(part, max(1, width - 4)) or [""]]
+                scroll = min(scroll, max(0, len(lines) - max(1, height - 6)))
                 for y, line in enumerate(lines[scroll:scroll + max(0, height - 6)], 3):
                     put(y, 2, line)
             else:
@@ -438,7 +506,10 @@ def dashboard(screen, transport):
                     else:
                         line = input("pager> ").strip()
                         if line:
-                            parsed = parser().parse_args(shlex.split(line))
+                            command = shlex.split(line)
+                            if command and command[0].startswith("-"):
+                                raise ValueError("Use the regular terminal to change the target host or environment.")
+                            parsed = parser().parse_args(command)
                             if parsed.group is None or parsed.group == "azure" or parsed.group == "vm":
                                 raise ValueError("Open shell and Azure commands from the regular terminal.")
                             result = execute(parsed, transport)
@@ -459,7 +530,12 @@ def main():
                          os.environ.get("RED_LETTER_PROD_SSH_HOST", "redletter@redletter.page"))
     if not host:
         raise ValueError("Set RED_LETTER_STAGING_SSH_HOST or use --host for staging.")
-    transport = Transport(host, args.identity or os.environ.get("RED_LETTER_SSH_IDENTITY"))
+    identity = args.identity or os.environ.get("RED_LETTER_SSH_IDENTITY")
+    if not identity and host == "redletter@redletter.page" and args.env == "prod":
+        repo_identity = Path(__file__).resolve().parents[2] / ".deployment" / "azure-prod"
+        if repo_identity.is_file():
+            identity = str(repo_identity)
+    transport = Transport(host, identity)
     if args.group is None:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print_json(transport.request("overview"))
@@ -471,6 +547,10 @@ def main():
         return result
     if result is not None:
         print_json(result)
+    if args.group == "doctor":
+        return 0 if result["ssh"] == "connected" else 1
+    if args.group == "analytics" and args.action == "dump" and result.get("complete") is False:
+        return 2
     return 0
 
 

@@ -73,4 +73,14 @@ response=$(printf '%s' '{"action":"analytics_status","hours":24}' | docker exec 
   -e RED_LETTER_ADMIN_ACTOR=fixture-owner -e RED_LETTER_ADMIN_REQUIRE_TOKEN=0 \
   "$name" /usr/local/bin/red-letter-admin-entry)
 python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and "models" in r["data"], r' <<<"$response"
+response=$(printf '%s' '{"action":"analytics_dump","hours":168}' | docker exec -i \
+  -e RED_LETTER_ADMIN_ACTOR=fixture-owner -e RED_LETTER_ADMIN_REQUIRE_TOKEN=0 \
+  "$name" /usr/local/bin/red-letter-admin-entry)
+python3 -c 'import json,sys
+reply=json.load(sys.stdin)
+assert reply["ok"], reply
+report=reply["data"]
+assert report["windowHours"]==168 and len(report["timeline"])==168
+assert report["database"]["invalid_indexes"]==0
+assert isinstance(report["issues"],list)' <<<"$response"
 echo 'Runtime isolation passed: authentication, service roles, credential permissions and admin gateway.'

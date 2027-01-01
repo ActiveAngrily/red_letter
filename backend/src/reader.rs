@@ -406,20 +406,55 @@ async fn article_cards(State(pool): State<PgPool>, Query(query): Query<HashMap<S
     Ok(Json(json!(result)))
 }
 
-async fn preview_article_cards(State(pool): State<PgPool>, Query(query): Query<HashMap<String, String>>) -> ApiResult {
+fn apply_preview_card(items: &mut [Value], article: &Value) {
+    for item in items.iter_mut().filter(|item| item["id"] == article["id"]) {
+        if matches!(item["status"].as_str(), Some("missing" | "ok")) {
+            *item = json!({"id":article["id"],"status":"ok","card":card_projection(article)});
+        }
+    }
+}
+
+async fn preview_article_cards(
+    State(pool): State<PgPool>,
+    Query(query): Query<HashMap<String, String>>,
+) -> ApiResult {
     let Json(mut cards) = article_cards(State(pool.clone()), Query(query)).await?;
-    if let Some(items) = cards.as_array_mut() {
-        for item in items {
-            if item["status"] != "missing" { continue; }
-            let Some(id) = item["id"].as_str() else { continue; };
-            if let Some(preview) = publication::read_staged_preview(&pool, PreviewSelection::Article(id)).await? {
-                if let Some(entry) = preview.entries.first() {
-                    *item = json!({"id":id,"status":"ok","card":card_projection(&entry.article)});
-                }
+    let items = cards.as_array_mut().ok_or_else(Problem::invalid)?;
+    let requested: Vec<_> = items
+        .iter()
+        .filter(|item| matches!(item["status"].as_str(), Some("missing" | "ok")))
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect();
+    if !requested.is_empty() {
+        if let Some(preview) =
+            publication::read_staged_preview(&pool, PreviewSelection::Cards(&requested)).await?
+        {
+            for entry in preview.entries {
+                apply_preview_card(items, &entry.article);
             }
         }
     }
     Ok(Json(cards))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_cards_include_approved_revisions_and_respect_public_holds() {
+        let mut cards = ["ok", "missing", "withdrawn", "unavailable"]
+            .map(|state| json!({"id":"story","status":state}));
+        apply_preview_card(
+            &mut cards,
+            &json!({"id":"story","headline":"Revised","body":"Private copy"}),
+        );
+        assert_eq!(cards[0]["card"]["headline"], "Revised");
+        assert!(cards[0]["card"].get("body").is_none());
+        assert_eq!(cards[1], cards[0]);
+        assert_eq!(cards[2]["status"], "withdrawn");
+        assert_eq!(cards[3]["status"], "unavailable");
+    }
 }
 
 async fn live(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResult {

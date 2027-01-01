@@ -760,20 +760,23 @@ async fn finish_job(pool: &PgPool, job: &Job, result: &Result<()>) -> Result<()>
         .err()
         .and_then(|error| error.downcast_ref::<model::Deferred>());
     let mut tx = pool.begin().await?;
-    let failures: Option<i32> = sqlx::query_scalar(
-        "SELECT failure_count FROM newsroom_jobs WHERE key=$1 AND lease_token=$2
-         AND lease_generation=$3 AND state='running' AND lease_until > clock_timestamp() FOR UPDATE"
+    let job_state: Option<(i32, String)> = sqlx::query_as(
+        "SELECT j.failure_count,v.status FROM newsroom_jobs j
+         JOIN newsroom_assignment_versions v ON v.assignment_id=j.assignment_id AND v.version=j.version
+         WHERE j.key=$1 AND j.lease_token=$2 AND j.lease_generation=$3
+           AND j.state='running' AND j.lease_until > clock_timestamp() FOR UPDATE OF j"
     ).bind(&job.key).bind(&job.token).bind(job.generation).fetch_optional(&mut *tx).await?;
-    let Some(failures) = failures else {
+    let Some((failures, assignment_status)) = job_state else {
         return Ok(());
     };
     let (state, outcome, reason, delay, new_failures) = match result {
+        Ok(()) if assignment_status == "held" => ("held", "held", None, 0_i64, failures),
         Ok(()) => ("succeeded", "succeeded", None, 0_i64, failures),
         Err(error) if deferred.is_some() => (
             "pending",
             "deferred",
             Some(error.to_string()),
-            deferred.unwrap().seconds.clamp(30, 24 * 3600),
+            deferred.unwrap().seconds.clamp(30, 25 * 3600),
             failures,
         ),
         Err(error) => {
@@ -805,7 +808,7 @@ async fn finish_job(pool: &PgPool, job: &Job, result: &Result<()>) -> Result<()>
     .bind(&reason)
     .execute(&mut *tx)
     .await?;
-    if state == "held" {
+    if state == "held" && reason.is_some() {
         sqlx::query("UPDATE newsroom_assignment_versions SET status='held',failures=failures || $3::jsonb,updated_at=clock_timestamp()
                      WHERE assignment_id=$1 AND version=$2 AND status NOT IN ('published','superseded')")
             .bind(&job.assignment).bind(job.version).bind(json!([reason])).execute(&mut *tx).await?;
@@ -1276,7 +1279,11 @@ fn check_review_claims(
     sources: &[Value],
     commission: &Value,
 ) -> Result<()> {
-    if review["decision"] != "approve" {
+    let decision = text(&review["decision"], 20)?;
+    ensure!(matches!(decision.as_str(), "approve" | "hold" | "rewrite"), "Invalid review decision");
+    let reasons = unique_texts(&review["reasons"], 30, 2000)?;
+    ensure!(decision == "approve" || !reasons.is_empty(), "Review needs reasons");
+    if decision != "approve" {
         return Ok(());
     }
     let claims = arr(&draft["claims"])?;
@@ -2006,7 +2013,13 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
                         let (review, review_call) =
                             model::call_tracked(pool, "validator", Some(&job.assignment), &input)
                                 .await?;
-                        check_review_claims(&review, &raw, &sources, &commission)?;
+                        if let Err(error) = check_review_claims(&review, &raw, &sources, &commission) {
+                            let mut tx = pool.begin().await?;
+                            lock_job(&mut tx, job).await?;
+                            model::decision(&mut tx, review_call, 0).await?;
+                            tx.commit().await?;
+                            return Err(error);
+                        }
                         let cited: HashSet<_> = raw["paragraphs"]
                             .as_array()
                             .into_iter()
@@ -2026,10 +2039,13 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
                         if review["decision"] == "approve"
                             && pack_independence(&cited_packs, &commission) < 2
                         {
-                            ensure!(
-                                review["primaryScopeVerified"] == true,
-                                "Primary source scope was not independently verified"
-                            );
+                            if review["primaryScopeVerified"] != true {
+                                let mut tx = pool.begin().await?;
+                                lock_job(&mut tx, job).await?;
+                                model::decision(&mut tx, review_call, 0).await?;
+                                tx.commit().await?;
+                                bail!("Primary source scope was not independently verified");
+                            }
                         }
                         save_review(pool, job, &draft_id, &review, review_call, &source_hash)
                             .await?;
@@ -2061,6 +2077,8 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
             let previous: Vec<(i64, Value)> = sqlx::query_as(
                 "SELECT m.id,m.output FROM newsroom_model_calls m
                  WHERE m.role='writer' AND m.assignment_id=$1 AND m.output IS NOT NULL
+                   AND m.lifecycle IN ('parsed','unknown','failed','rejected')
+                   AND NOT EXISTS (SELECT FROM newsroom_drafts d WHERE d.model_call_id=m.id)
                    AND m.input->'context'->'assignment'=$2
                    AND (SELECT jsonb_agg(source->'snapshotId' ORDER BY position)
                         FROM jsonb_array_elements(m.input->'context'->'sources')
@@ -2099,31 +2117,38 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
         };
         if let Some(reason) = raw.get("holdReason").filter(|value| !value.is_null()) {
             let reason = text(reason, 500)?;
-            set_status(pool, job, "held").await?;
-            let mut db = pool.acquire().await?;
+            let mut tx = pool.begin().await?;
+            lock_job(&mut tx, job).await?;
+            model::decision(&mut tx, writer_call, 0).await?;
+            sqlx::query("UPDATE newsroom_assignment_versions SET status='held',updated_at=now() WHERE assignment_id=$1 AND version=$2")
+                .bind(&job.assignment).bind(job.version).execute(&mut *tx).await?;
             event(
-                &mut db,
+                &mut tx,
                 Some(&job.assignment),
                 Some(&job.key),
                 "writer_hold",
                 &json!({"reason":reason}),
             )
             .await?;
+            tx.commit().await?;
             return Ok(());
         }
         raw = normalize_writer_draft(raw, &sources);
         let checked = match check_draft(&raw, &commission, &sources) {
             Ok(c) => c,
             Err(error) => {
-                let mut db = pool.acquire().await?;
+                let mut tx = pool.begin().await?;
+                lock_job(&mut tx, job).await?;
+                model::decision(&mut tx, writer_call, 0).await?;
                 event(
-                    &mut db,
+                    &mut tx,
                     Some(&job.assignment),
                     Some(&job.key),
                     "deterministic_rejection",
                     &json!({"reason":format!("{error:#}")}),
                 )
                 .await?;
+                tx.commit().await?;
                 return Err(error);
             }
         };
@@ -3871,7 +3896,7 @@ mod tests {
             json!({"claims":[{"id":"c","evidence":[{"snapshotId":"ss1","blockIds":["b1"]}]}]});
         let sources = vec![json!({"snapshotId":"ss1","reportId":"r1"})];
         let commission = json!({"reports":[{"id":"r1","sourceId":"s1"}]});
-        let review = json!({"decision":"approve","claimDecisions":[
+        let review = json!({"decision":"approve","reasons":[],"claimDecisions":[
             {"claimId":"c","decision":"support","attributionVerified":true,"reason":"Attributed directly"}]});
         assert!(check_review_claims(&review, &draft, &sources, &commission).is_ok());
         let mut invalid = review.clone();

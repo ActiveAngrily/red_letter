@@ -334,6 +334,7 @@ pub(crate) async fn fetch_endpoint(
     let attempted_at = Utc::now();
     let (body, etag, last_modified, retry_after_seconds) =
         fetch_conditional(pool, client, first, &state).await;
+    let endpoint_error = body.as_ref().err().map(classify_feed_error);
     // XML parsing is bounded by MAX_BYTES, MAX_ITEMS and MAX_XML_ATTRIBUTES and
     // runs off the async executor.
     tokio::task::spawn_blocking(move || {
@@ -343,9 +344,9 @@ pub(crate) async fn fetch_endpoint(
                 let result = match &body {
                     Ok(Some(bytes)) => parse_feed(bytes, &source).map(Some),
                     Ok(None) => Ok(None),
-                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                    Err(_) => Err(anyhow::anyhow!("Feed endpoint request failed")),
                 };
-                let error_code = result.as_ref().err().map(classify_feed_error);
+                let error_code = endpoint_error.or_else(|| result.as_ref().err().map(classify_feed_error));
                 PollResult {
                     source_id: source.id,
                     feed_url: source.url.to_string(),
@@ -492,6 +493,7 @@ async fn fetch_conditional(
     let retry_after = if matches!(response.status().as_u16(), 429 | 503) {
         header(reqwest::header::RETRY_AFTER)
             .and_then(|value| retry_after_seconds(&value, Utc::now()))
+            .or(Some(120))
     } else {
         None
     };
@@ -555,7 +557,9 @@ fn classify_feed_error(error: &anyhow::Error) -> &'static str {
                 return "timeout";
             }
             if let Some(status) = request.status() {
-                return if status.is_server_error() {
+                return if status.as_u16() == 429 {
+                    "http_429"
+                } else if status.is_server_error() {
                     "http_5xx"
                 } else if status.is_client_error() {
                     "http_4xx"
@@ -569,6 +573,15 @@ fn classify_feed_error(error: &anyhow::Error) -> &'static str {
             return "request_error";
         }
         let message = cause.to_string().to_ascii_lowercase();
+        if message.contains("feed host budget deferred") {
+            return "host_backoff";
+        }
+        if message.contains("feed dns timeout") {
+            return "dns_timeout";
+        }
+        if message.contains("feed dns resolved to a non-public address") {
+            return "unsafe_address";
+        }
         if message.contains("redirect") {
             return "redirect";
         }
