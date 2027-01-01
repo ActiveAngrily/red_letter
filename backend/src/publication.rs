@@ -373,7 +373,10 @@ fn validate(command: Command, data: &Value) -> ApiResult<()> {
                     .iter()
                     .flat_map(|group| ids(&group["articleIds"]))
                     .collect();
-                if section.is_empty()
+                if (key == "frontpage" && section.is_empty())
+                    || section
+                        .iter()
+                        .any(|group| ids(&group["articleIds"]).is_empty())
                     || !unique_ids(section)
                     || stories.iter().collect::<HashSet<_>>().len() != stories.len()
                 {
@@ -399,6 +402,33 @@ fn validate(command: Command, data: &Value) -> ApiResult<()> {
         }
         Command::Briefing if !unique_ids(list(&data["items"])?) => return Err(Problem::invalid()),
         _ => {}
+    }
+    Ok(())
+}
+
+// Empty desks are permitted only for the first published edition. Call this
+// under the publisher lock at staging and activation, so a partial plan cannot
+// become a later edition if another publication wins the race.
+async fn validate_desk_coverage(db: &mut PgConnection, data: &Value) -> ApiResult<()> {
+    let groups = data["groupsBySection"]
+        .as_object()
+        .ok_or_else(Problem::invalid)?;
+    let complete = SECTIONS.iter().all(|section| {
+        groups
+            .get(*section)
+            .and_then(Value::as_array)
+            .is_some_and(|g| !g.is_empty())
+    });
+    if complete {
+        return Ok(());
+    }
+    let has_edition: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM editions)")
+        .fetch_one(&mut *db)
+        .await?;
+    if has_edition {
+        return Err(Problem::conflict(
+            "Every desk must be represented after the first edition.",
+        ));
     }
     Ok(())
 }
@@ -1098,6 +1128,7 @@ async fn activate_at(
             "This edition identifier already represents another publication.",
         ));
     }
+    validate_desk_coverage(db, data).await?;
     let now = Utc::now();
     if scheduled != slot(now) {
         return Err(Problem::conflict(
@@ -1128,6 +1159,7 @@ async fn activate_at(
 
 pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool> {
     validate(Command::Stage, data)?;
+    validate_desk_coverage(db, data).await?;
     let scheduled = utc(&data["scheduledAt"])?;
     let current = slot(Utc::now());
     if ![current, current + Duration::hours(12)].contains(&scheduled) {
@@ -1270,6 +1302,8 @@ async fn preview_bundle(
     now: DateTime<Utc>,
     cutoff: DateTime<Utc>,
 ) -> ApiResult<Vec<BundleEntry>> {
+    validate(Command::Stage, edition)?;
+    validate_desk_coverage(db, edition).await?;
     let referenced: HashSet<_> = edition["groupsBySection"]
         .as_object()
         .ok_or_else(Problem::invalid)?
@@ -1305,6 +1339,21 @@ pub(crate) fn is_launch_bundle(bundle: &Value) -> bool {
         .as_array()
         .and_then(|entries| entries.last())
         .is_some_and(|entry| entry.get("launchCutoff").is_some())
+}
+
+fn check_launch_order(saved: &Value, cutoff: DateTime<Utc>) -> ApiResult<()> {
+    if is_launch_bundle(saved) {
+        let last = saved
+            .as_array()
+            .and_then(|entries| entries.last())
+            .ok_or_else(Problem::invalid)?;
+        if utc(&last["launchCutoff"])? > cutoff {
+            return Err(Problem::conflict(
+                "A newer launch edition has already been staged.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn valid_launch_cutoff(
@@ -1493,6 +1542,12 @@ pub(crate) async fn stage_bundle(
         return Err(Problem::conflict(
             "This slot contains a staged launch edition.",
         ));
+    }
+    if let (Some(cutoff), Some(saved)) = (
+        launch_cutoff,
+        prior.as_ref().and_then(|(_, saved)| saved.as_ref()),
+    ) {
+        check_launch_order(saved, cutoff)?;
     }
     if prior
         .as_ref()
@@ -1943,6 +1998,17 @@ mod tests {
         ])));
     }
 
+    #[test]
+    fn older_launch_plans_cannot_replace_newer_ones() {
+        let cutoff = "2026-12-30T15:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        let saved = json!([{"launchCutoff":"2026-12-30T15:30:00Z"}]);
+        assert!(check_launch_order(&saved, cutoff).is_ok());
+        assert!(check_launch_order(&saved, cutoff + Duration::seconds(1)).is_ok());
+        assert!(check_launch_order(&saved, cutoff - Duration::seconds(1)).is_err());
+        assert!(check_launch_order(&json!([{"launchCutoff":"invalid"}]), cutoff).is_err());
+        assert!(check_launch_order(&json!([]), cutoff).is_ok());
+    }
+
     fn article_fixture() -> Value {
         json!({
             "id":"story-1", "revision":1, "headline":"A report", "kind":"news",
@@ -2127,5 +2193,49 @@ mod tests {
             .unwrap()
             .remove("world");
         assert!(validate(Command::Stage, &edition).is_err());
+    }
+
+    #[test]
+    fn first_edition_can_have_empty_desks_but_requires_a_front_page() {
+        let groups: serde_json::Map<_, _> = SECTIONS
+            .iter()
+            .map(|section| {
+                let groups = if *section == "frontpage" || *section == "world" {
+                    json!([{"id":section,"articleIds":["story-1"]}])
+                } else {
+                    json!([])
+                };
+                (section.to_string(), groups)
+            })
+            .collect();
+        let edition =
+            json!({"id":"issue-1","scheduledAt":"2026-12-01T00:00:00Z","groupsBySection":groups});
+        let contract = Contract::new(true).unwrap();
+        let normalized = contract.normalize("EditionInput", edition.clone()).unwrap();
+        assert!(validate(Command::Stage, &normalized).is_ok());
+        assert!(validate(Command::Edition, &normalized).is_ok());
+
+        let mut no_frontpage = edition.clone();
+        no_frontpage["groupsBySection"]["frontpage"] = json!([]);
+        assert!(
+            contract
+                .normalize("EditionInput", no_frontpage.clone())
+                .is_err()
+        );
+        assert!(validate(Command::Stage, &no_frontpage).is_err());
+        let mut missing_desk = edition.clone();
+        missing_desk["groupsBySection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("india");
+        assert!(contract.normalize("EditionInput", missing_desk).is_err());
+        let mut empty_group = edition;
+        empty_group["groupsBySection"]["india"] = json!([{"id":"india","articleIds":[]}]);
+        assert!(
+            contract
+                .normalize("EditionInput", empty_group.clone())
+                .is_err()
+        );
+        assert!(validate(Command::Stage, &empty_group).is_err());
     }
 }
