@@ -31,7 +31,6 @@ The host's protected `/home/redletter/.red-letter/.env.production` file contains
 | PostgreSQL administrator | `POSTGRES_PASSWORD` in the host environment file |
 | Schema owner, reader, publisher | `DB_OWNER_PASSWORD`, `DB_READER_PASSWORD`, `DB_PUBLISHER_PASSWORD` in the host environment file |
 | Private publisher API | `PUBLISHER_TOKEN` in the host environment file |
-| OpenRouter | `RED_LETTER_OPENROUTER_KEY` in the private administration secret store |
 | SSH identity | Local private key in `.deployment/azure-prod` |
 | Delegated console access | Expiring role token, stored as a hash in the database |
 
@@ -44,7 +43,7 @@ stat -c '%a %n' /home/redletter/.red-letter/.env.production
 
 For a new, empty installation, generate random values with the image's `red-letter init-env` command and restrict the file before startup. Existing PostgreSQL passwords also reside in database role definitions, so updating the environment file alone is insufficient for a credential rotation of an initialized installation. Keep credentials and volume backups together securely.
 
-Use the [model setup commands](model-setup.md) to configure or rotate the OpenRouter key. The release workflow uses GitHub's built-in job token, and the VM downloads published releases without a GitHub access token.
+Use the [model setup commands](model-setup.md) to configure or rotate the Gemini key. The release workflow uses GitHub's built-in job token, and the VM downloads published releases without a GitHub access token.
 
 ## Administration terminal
 
@@ -79,19 +78,17 @@ Use the hidden prompts for provider credentials. Failed verification leaves the
 active version unchanged. Never put a key in a command argument or chat.
 
 ```sh
-./ops/pager/red-letter-pager secret rotate openrouter
 ./ops/pager/red-letter-pager secret rotate gemini
 ./ops/pager/red-letter-pager secret verify gemini
 ./ops/pager/red-letter-pager secret history gemini
 ```
 
-The active profile is `openrouter-gemini-free`. The editor uses the free
-OpenRouter route and the writer and reviewer use Gemini. The [model setup](model-setup.md)
-explains the local limits and provider billing checks. Feed permissions are
-independent and should be updated only after confirming the relevant grants.
+The active profile is `gemini-free`. Gemini 3.8 Flash handles commissioning,
+with Gemini 3.5 Flash-Lite for writing and review and bounded Gemini fallbacks.
+See [model setup](model-setup.md) for quota safeguards and credential rotation.
 
 Production registers 270 endpoints, including 46 discovery aggregators.
-Successful polling is spaced at 60-minute intervals, with failure backoff and
+Successful polling is spaced at 15-minute intervals, with failure backoff and
 Retry-After respected. Check `edition explain` and `analytics status` for
 missing desks, waiting evidence, reviews and quota deferrals. The target of 100
 stories depends on eligible sources and successful review.

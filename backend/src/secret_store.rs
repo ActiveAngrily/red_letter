@@ -206,7 +206,6 @@ pub async fn migrate(pool: &PgPool) -> Result<serde_json::Value> {
     }
     // Environment-only legacy keys are imported once with their configured origin.
     for purpose in [
-        "RED_LETTER_OPENROUTER_KEY",
         "RED_LETTER_GEMINI_KEY",
         "RED_LETTER_EMBEDDING_KEY",
         "RED_LETTER_SYNTHESIS_KEY",

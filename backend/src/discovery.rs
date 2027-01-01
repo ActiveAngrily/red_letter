@@ -300,7 +300,7 @@ fn claim_token() -> Result<String> {
 }
 
 fn poll_jitter(source: &str, interval_minutes: i64) -> i64 {
-    // Stable positive jitter spreads hourly starts without violating a source minimum.
+    // Stable positive jitter spreads adaptive polling without violating a source minimum.
     let hash = Sha256::digest(source.as_bytes());
     let spread = (interval_minutes * 60 / 60).clamp(1, 60) as u16;
     i64::from(u16::from_be_bytes([hash[0], hash[1]]) % spread)
@@ -452,7 +452,10 @@ async fn save_poll_result(
         crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL")
             .is_some_and(|v| v == "true"),
     );
-    let delay = (interval * 60 + poll_jitter(&outcome.source_id, interval))
+    let fixed = crate::runtime_config::setting("RED_LETTER_FEED_FIXED_INTERVAL")
+        .is_some_and(|v| v == "true");
+    let jitter = if fixed { 0 } else { poll_jitter(&outcome.source_id, interval) };
+    let delay = (interval * 60 + jitter)
         .max(outcome.retry_after_seconds.unwrap_or(0));
     let next = outcome.completed_at + Duration::seconds(delay);
     crate::analytics::record_poll(
@@ -566,8 +569,22 @@ async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
     let expected = std::sync::Arc::new(expected);
     let jobs: Vec<_> = sources
         .iter()
-        .map(|s| json!({"id":s.id,"url":s.url.as_str()}))
+        .map(|s| json!({"id":s.id,"url":s.url.as_str(),"minutes":s.poll_minutes}))
         .collect();
+    // Bring successful schedules forward when a configured interval is shortened.
+    // Preserve failure backoff and explicit Retry-After delays. Spread overdue
+    // registrations across the new interval to avoid a rollout burst.
+    sqlx::query(
+        "UPDATE feed_poll_jobs j SET due_at=LEAST(j.due_at,GREATEST(
+             h.attempted_at+i.minutes*interval '1 minute',
+             clock_timestamp()+((hashtext(j.source_id)::bigint & 2147483647) % (i.minutes*60))*interval '1 second')),
+             updated_at=clock_timestamp()
+         FROM jsonb_to_recordset($1::jsonb) AS i(id text,url text,minutes bigint), feed_health h
+         WHERE j.source_id=i.id AND h.source_id=i.id AND j.feed_url=i.url AND h.feed_url=i.url
+           AND j.lease_token IS NULL AND h.state='ok' AND h.poll_interval_minutes>i.minutes
+           AND h.next_poll_at<=h.attempted_at+(h.poll_interval_minutes+1)*interval '1 minute'
+           AND j.due_at>clock_timestamp()+i.minutes*interval '1 minute'"
+    ).bind(json!(&jobs)).execute(pool).await?;
     sqlx::query(
         "INSERT INTO feed_poll_jobs(source_id,feed_url,due_at)
          SELECT i.id,i.url,COALESCE(h.next_poll_at,clock_timestamp())

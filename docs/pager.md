@@ -66,7 +66,6 @@ red-letter-pager secret rotate gemini
 red-letter-pager secret verify gemini
 red-letter-pager secret history gemini
 red-letter-pager secret rollback gemini <version-from-history>
-red-letter-pager secret rotate openrouter
 ```
 
 Rotation asks for the new key with terminal echo disabled. The key travels

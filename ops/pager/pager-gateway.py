@@ -26,11 +26,10 @@ ACTIONS = {
     "feed_save": {"id", "entry", "enabled"}, "feed_create": {"id", "entry", "enabled"},
     "feed_enable": {"id"}, "feed_disable": {"id"}, "feed_reset": {"id"},
     "setting_set": {"key", "value", "origin"}, "setting_reset": {"key"},
-    "openrouter_configure": {"key"}, "openrouter_verify": set(),
     "gemini_configure": {"key"}, "gemini_verify": set(),
     "retry_job": {"id"}, "stage_now": set(), "publish_due": set(),
 }
-SECRET_ACTIONS = {"openrouter_configure", "gemini_configure", "setting_set", "credential_rollback"}
+SECRET_ACTIONS = {"gemini_configure", "setting_set", "credential_rollback"}
 
 
 def command_result(command):

@@ -308,7 +308,7 @@ fn definitions() -> Vec<Value> {
             "MODEL_PROFILE",
             "Models",
             "custom",
-            vec!["custom", model::FREE_PROFILE, model::GEMINI_PROFILE],
+            vec![model::GEMINI_PROFILE, "custom"],
             "Provider profile for editorial roles",
         ),
         (
@@ -338,8 +338,7 @@ fn definitions() -> Vec<Value> {
             "description":format!("Pause {role} model calls")}));
     }
     items.push(json!({"key":"RED_LETTER_EDITOR_REVIEW_REVISION","group":"Editor","type":"text","default":"initial","description":"Change to trigger reconsideration under a new editorial revision"}));
-    items.push(json!({"key":model::OPENROUTER_KEY,"group":"Models","type":"secret","default":null,"description":"OpenRouter API key for the free Nemotron profile (masked)"}));
-    items.push(json!({"key":model::GEMINI_KEY,"group":"Models","type":"secret","default":null,"description":"Gemini API key for the free writer and reviewer profile (masked)"}));
+    items.push(json!({"key":model::GEMINI_KEY,"group":"Models","type":"secret","default":null,"description":"Gemini API key for the free editorial profile (masked)"}));
     items.push(json!({"key":"RED_LETTER_EMBEDDING_PAUSED","group":"Automation","type":"boolean","default":false,"description":"Pause all embedding and clustering work"}));
     for role in ROLES {
         for (suffix, kind, desc) in [
@@ -621,9 +620,6 @@ async fn settings(pool: &PgPool) -> Result<Value> {
             };
             let expected = if configured {
                 match key.as_str() {
-                    model::OPENROUTER_KEY => {
-                        runtime_config::credential_origin(model::OPENROUTER_URL).ok()
-                    }
                     model::GEMINI_KEY => runtime_config::credential_origin(model::GEMINI_URL).ok(),
                     _ => configured_endpoint(&mut db, &key)
                         .await
@@ -659,7 +655,10 @@ async fn settings(pool: &PgPool) -> Result<Value> {
             } else {
                 (row["default"].clone(), "default")
             };
-            row["value"] = v;
+            row["value"] = if key == "RED_LETTER_MODEL_PROFILE"
+                && matches!(v.as_str(), Some("openrouter-gemini-free" | "openrouter-nemotron-free")) {
+                json!(model::GEMINI_PROFILE)
+            } else { v };
             row["origin"] = json!(origin);
         }
     }
@@ -685,7 +684,7 @@ async fn set_setting(pool: &PgPool, who: &Identity, req: &Value, reset: bool) ->
     // Verify a replacement before taking locks or replacing a working key.
     let binding = if secret && !reset {
         ensure!(
-            !matches!(key, model::OPENROUTER_KEY | model::GEMINI_KEY),
+            key != model::GEMINI_KEY,
             "Use the provider configuration command to verify this credential"
         );
         let supplied = required(req, "origin")?;
@@ -769,46 +768,23 @@ fn validate_fixed_key(purpose: &str, key: &str) -> Result<()> {
         key.trim() == key && !key.chars().any(char::is_whitespace),
         "Invalid credential"
     );
-    match purpose {
-        model::OPENROUTER_KEY => ensure!(
-            key.starts_with("sk-or-") && key.len() >= 32,
-            "Enter the API key copied from OpenRouter"
-        ),
-        model::GEMINI_KEY => ensure!(
-            key.len() >= 20,
-            "Enter the Gemini API key from the intended Google AI Studio project"
-        ),
-        _ => bail!("Unknown provider"),
-    }
+    ensure!(purpose == model::GEMINI_KEY && key.len() >= 20,
+        "Enter the Gemini API key from the intended Google AI Studio project");
     Ok(())
 }
 
 async fn verify_fixed_key(purpose: &str, key: &str) -> Result<()> {
-    // These destinations are fixed by the provider profile. Never follow a
-    // redirect with credentials, and never include provider response bodies.
+    ensure!(purpose == model::GEMINI_KEY, "Unknown provider");
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-    let request = match purpose {
-        model::OPENROUTER_KEY => client
-            .get("https://openrouter.ai/api/v1/key")
-            .bearer_auth(key),
-        model::GEMINI_KEY => client
-            .get("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite")
-            .header("x-goog-api-key", key),
-        _ => bail!("Unknown provider"),
-    };
-    let response = request
-        .send()
-        .await
-        .map_err(|error| error.without_url())
-        .context("Provider credential verification failed")?;
-    ensure!(
-        response.status().is_success(),
-        "Provider rejected credential verification with HTTP {}",
-        response.status()
-    );
+        .timeout(std::time::Duration::from_secs(15)).build()?;
+    // Metadata checks do not generate content or expose the credential.
+    for model in [model::GEMINI_EDITOR_MODEL, model::GEMINI_MODEL, model::GEMINI_FALLBACK_MODEL] {
+        let response = client.get(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}"))
+            .header("x-goog-api-key", key).send().await
+            .map_err(|error| error.without_url()).context("Provider credential verification failed")?;
+        ensure!(response.status().is_success(), "Provider rejected model metadata verification with HTTP {}", response.status());
+    }
     Ok(())
 }
 
@@ -823,7 +799,6 @@ async fn configure_provider(
     validate_fixed_key(purpose, key)?;
     verify_fixed_key(purpose, key).await?;
     let origin = match purpose {
-        model::OPENROUTER_KEY => runtime_config::credential_origin(model::OPENROUTER_URL)?,
         model::GEMINI_KEY => runtime_config::credential_origin(model::GEMINI_URL)?,
         _ => bail!("Unknown provider"),
     };
@@ -834,14 +809,13 @@ async fn configure_provider(
     let mode = configured_value(&mut tx, "RED_LETTER_NEWSROOM_MODE").await?;
     tx.commit().await?;
     Ok(json!({"configured":true,"verified":true,"origin":origin,
-        "model":if purpose == model::OPENROUTER_KEY {model::NEMOTRON} else {model::GEMINI_MODEL},
+        "model":model::GEMINI_MODEL,
         "profile":profile.unwrap_or_else(|| "custom".into()),"mode":mode.unwrap_or_else(|| "shadow".into())}))
 }
 
 async fn verify_provider(pool: &PgPool, who: &Identity, purpose: &str) -> Result<Value> {
     who.allow(Role::Administrator)?;
     let endpoint = match purpose {
-        model::OPENROUTER_KEY => model::OPENROUTER_URL,
         model::GEMINI_KEY => model::GEMINI_URL,
         _ => bail!("Unknown provider"),
     };
@@ -920,7 +894,7 @@ async fn verify_provider(pool: &PgPool, who: &Identity, purpose: &str) -> Result
     }
     tx.commit().await?;
     Ok(
-        json!({"verified":true,"origin":origin,"model":if purpose == model::OPENROUTER_KEY {model::NEMOTRON} else {model::GEMINI_MODEL}}),
+        json!({"verified":true,"origin":origin,"model":model::GEMINI_MODEL}),
     )
 }
 
@@ -937,8 +911,8 @@ async fn credential_history(
     );
     let purpose = required(req, "key")?;
     ensure!(
-        runtime_config::is_credential(purpose),
-        "Unknown credential purpose"
+        runtime_config::is_credential(purpose) && purpose != "RED_LETTER_OPENROUTER_KEY",
+        "Unknown or retired credential purpose"
     );
     if !restore {
         let rows: Vec<Value> = sqlx::query_scalar(
@@ -966,7 +940,6 @@ async fn credential_history(
     );
     let value = crate::secret_store::read_version(purpose, version)?;
     let expected_endpoint = match purpose {
-        model::OPENROUTER_KEY => model::OPENROUTER_URL.to_owned(),
         model::GEMINI_KEY => model::GEMINI_URL.to_owned(),
         _ => configured_endpoint(&mut *pool.acquire().await?, purpose).await?,
     };
@@ -975,7 +948,7 @@ async fn credential_history(
         "Credential destination does not match its bound origin"
     );
     match purpose {
-        model::OPENROUTER_KEY | model::GEMINI_KEY => {
+        model::GEMINI_KEY => {
             validate_fixed_key(purpose, &value)?;
             verify_fixed_key(purpose, &value).await?;
         }
@@ -983,7 +956,7 @@ async fn credential_history(
     }
     let mut tx = pool.begin().await?;
     lock_admin(&mut tx, false).await?;
-    if !matches!(purpose, model::OPENROUTER_KEY | model::GEMINI_KEY) {
+    if !matches!(purpose, model::GEMINI_KEY) {
         ensure!(
             configured_endpoint(&mut tx, purpose).await? == expected_endpoint,
             "Endpoint changed during verification. Retry the credential update"
@@ -1329,8 +1302,6 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
         "setting_set" | "setting_reset" => {
             set_setting(pool, who, req, action == "setting_reset").await
         }
-        "openrouter_configure" => configure_provider(pool, who, req, model::OPENROUTER_KEY).await,
-        "openrouter_verify" => verify_provider(pool, who, model::OPENROUTER_KEY).await,
         "gemini_configure" => configure_provider(pool, who, req, model::GEMINI_KEY).await,
         "gemini_verify" => verify_provider(pool, who, model::GEMINI_KEY).await,
         "credential_history" | "credential_rollback" => {
@@ -1546,10 +1517,7 @@ mod tests {
 
     #[test]
     fn fixed_keys_are_validated_without_accepting_cross_provider_values() {
-        let openrouter = "sk-or-fixture-012345678901234567890123456789";
         let gemini = "gemini-fixture-012345678901234567890123456789";
-        assert!(validate_fixed_key(model::OPENROUTER_KEY, openrouter).is_ok());
-        assert!(validate_fixed_key(model::OPENROUTER_KEY, gemini).is_err());
         assert!(validate_fixed_key(model::GEMINI_KEY, gemini).is_ok());
         assert!(validate_fixed_key(model::GEMINI_KEY, "bad\\nkey").is_err());
     }

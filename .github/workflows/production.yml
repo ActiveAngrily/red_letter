@@ -27,8 +27,8 @@ jobs:
           assert len(ids) == len(set(ids)), 'Duplicate feed IDs'
           for feed in feeds:
               assert urlparse(feed['url']).scheme == 'https', feed['id']
-              assert feed['poll_minutes'] == 60, feed['id']
-              assert feed['min_poll_minutes'] == 60, feed['id']
+              assert feed['poll_minutes'] == 15, feed['id']
+              assert feed['min_poll_minutes'] == 15, feed['id']
           PY
       - name: Check administration and release tooling
         run: |

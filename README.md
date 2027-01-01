@@ -56,14 +56,14 @@ flowchart TD
 | Layer | Implementation |
 | --- | --- |
 | Discovery | RSS polling, deduplication, versioned metadata, MiniLM-L6-v2 vectors, and event snapshots |
-| Editorial | Supports Nemotron commissioning with Gemini 3.5 Flash-Lite writing and review, an OpenRouter-only profile, or configured local/custom endpoints |
+| Editorial | Gemini 3.8 Flash commissioning, Gemini 3.5 Flash-Lite writing and review, bounded Gemini fallbacks, or configured local/custom endpoints |
 | Evidence | Source snapshots, paragraph citations, captioned image candidates, permissions, and provenance |
 | Publication | Verified edition bundles, revisions, corrections, withdrawals, live coverage, and public REST contracts |
 | Reader | Next.js, React, TypeScript, Newsreader typography, and responsive editorial layouts |
 | Storage | PostgreSQL 17 with pgvector, separate database roles, persistent media volume |
 | Operations | Red Letter Pager over SSH, scoped service identities, one application container, Caddy HTTPS, and verified release tooling |
 
-Production polls 270 configured feeds at approximately hourly successful intervals. The planning target supports 100 stories per edition. The combined free profile budgets OpenRouter editor calls and Gemini writer/reviewer calls separately; output still depends on provider availability, verified sources and review decisions. The OpenRouter-only profile targets up to 10 new commissions per 12-hour window.
+Production polls 270 configured feeds at 15-minute intervals after successful requests, with backoff for failures and publisher retry instructions. The planning target supports 100 stories per edition, subject to source quality, review decisions and model quotas.
 
 ## Quick start
 
@@ -120,7 +120,7 @@ compose*.yaml       Local, staging and production service definitions
 
 - [Architecture and data model](docs/architecture.md)
 - [Local development and verification](docs/development.md)
-- [OpenRouter and model credentials](docs/model-setup.md)
+- [Model setup and credentials](docs/model-setup.md)
 - [Production and administration](docs/operations.md)
 - [Frontend and brand audit](docs/design.md)
 - [Source review](docs/source-review.md) and [publisher RSS research](docs/source-candidates.md)

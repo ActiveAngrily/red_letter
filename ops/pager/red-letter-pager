@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 
 GATEWAY = "/home/redletter/.red-letter/current/pager-gateway.py"
-PROVIDERS = {"gemini": "RED_LETTER_GEMINI_KEY", "openrouter": "RED_LETTER_OPENROUTER_KEY"}
+PROVIDERS = {"gemini": "RED_LETTER_GEMINI_KEY"}
 STAGES = {"poll": "RED_LETTER_POLL_PAUSED", "embedding": "RED_LETTER_EMBEDDING_PAUSED",
           "models": "RED_LETTER_MODEL_PAUSED"}
 VIEWS = ("Overview", "Pipeline", "Sources", "Models", "Editions", "Analytics", "Operations", "Config", "Data", "History")
@@ -331,7 +331,7 @@ def view_request(view, transport):
         value = transport.request(actions[view])
     if view == "Models":
         return [r for r in value if r.get("group") in ("Models", "Model", "Editor", "Writer", "Validator", "Embedding")
-                or any(part in r.get("key", "") for part in ("MODEL", "GEMINI", "OPENROUTER", "WRITER", "VALIDATOR"))]
+                or any(part in r.get("key", "") for part in ("MODEL", "GEMINI", "WRITER", "VALIDATOR"))]
     if view == "Config":
         return [r for r in value if r.get("type") != "secret"]
     return value
