@@ -123,11 +123,29 @@ recent_plans AS (
                 WHEN detail ? 'reason' THEN 'other' END AS reason,
            (SELECT coalesce(jsonb_agg(desk),'[]') FROM
               (SELECT desk FROM unnest(ARRAY['world','india','politics','business','tech','sports','culture']) desk
-               WHERE detail->'missingSections' @> jsonb_build_array(desk)) missing) AS missing_sections
+               WHERE detail->'missingSections' @> jsonb_build_array(desk)) missing) AS missing_sections,
+           (SELECT coalesce(jsonb_object_agg(key,value),'{}')
+              FROM jsonb_each(CASE WHEN jsonb_typeof(detail->'capacity')='object'
+                  THEN detail->'capacity' ELSE '{}' END)
+              WHERE key IN ('requested','commissionCeiling','commissioned','approvedNew','carried','distinctApproved','shortfall')
+                  AND jsonb_typeof(value)='number') AS capacity
     FROM newsroom_edition_plans ORDER BY slot DESC LIMIT 14
 ),
 published AS (
-    SELECT published_at,scheduled_at FROM editions, bounds WHERE published_at>=since AND published_at<now()
+    SELECT published_at,scheduled_at,groups FROM editions, bounds WHERE published_at>=since AND published_at<now()
+),
+recent_publications AS (
+    SELECT p.scheduled_at,p.published_at,counts.referenced_articles,counts.currently_available
+    FROM (SELECT * FROM published ORDER BY scheduled_at DESC LIMIT 14) p
+    CROSS JOIN LATERAL (
+        SELECT count(DISTINCT ref.id) AS referenced_articles,
+               count(DISTINCT a.id) FILTER (WHERE a.withdrawal IS NULL) AS currently_available
+        FROM jsonb_each(CASE WHEN jsonb_typeof(p.groups)='object' THEN p.groups ELSE '{}' END) desk
+        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(desk.value)='array' THEN desk.value ELSE '[]' END) grp
+        CROSS JOIN LATERAL jsonb_array_elements_text(CASE WHEN jsonb_typeof(grp->'articleIds')='array'
+            THEN grp->'articleIds' ELSE '[]' END) ref(id)
+        LEFT JOIN articles a ON a.id=ref.id
+    ) counts
 ),
 -- Only known public model names can leave the database. Do not expose custom
 -- model identifiers, provider endpoints, configuration, or prompt hashes.
@@ -207,6 +225,7 @@ database_health AS (
 activity AS (
     SELECT started_at AS t, 'runs' AS metric FROM runs
     UNION ALL SELECT started_at, 'failed_runs' FROM runs WHERE outcome='failed'
+    UNION ALL SELECT started_at, 'deferred_runs' FROM runs WHERE outcome='deferred'
     UNION ALL SELECT started_at, 'polls' FROM polls
     UNION ALL SELECT started_at, 'poll_errors' FROM polls WHERE outcome='error'
     UNION ALL SELECT discovered_at, 'reports' FROM feed_reports,bounds WHERE discovered_at>=since AND discovered_at<now()
@@ -216,6 +235,8 @@ activity AS (
     UNION ALL SELECT observed_at, 'evidence' FROM retrieval WHERE result IN ('cache_hit','fetched')
     UNION ALL SELECT created_at, 'calls' FROM recent
     UNION ALL SELECT created_at, 'failed_calls' FROM recent WHERE lifecycle='failed'
+    UNION ALL SELECT created_at, 'provider_429' FROM recent WHERE http_status=429
+    UNION ALL SELECT occurred_at, 'model_deferrals' FROM ops_model_deferrals,bounds WHERE occurred_at>=since AND occurred_at<now()
     UNION ALL SELECT created_at, 'drafts' FROM newsroom_drafts,bounds WHERE created_at>=since AND created_at<now()
     UNION ALL SELECT created_at, 'approvals' FROM reviews WHERE decision='approve'
     UNION ALL SELECT created_at, 'holds' FROM reviews WHERE decision='hold'
@@ -298,6 +319,7 @@ SELECT jsonb_build_object(
     'inventory',coalesce((SELECT jsonb_agg(i ORDER BY status) FROM inventory i),'[]'),
     'editions',coalesce((SELECT jsonb_agg(p ORDER BY state) FROM plans p),'[]'),
     'recentPlans',coalesce((SELECT jsonb_agg(p ORDER BY slot DESC) FROM recent_plans p),'[]'),
+    'recentPublications',coalesce((SELECT jsonb_agg(p ORDER BY scheduled_at DESC) FROM recent_publications p),'[]'),
     'publication',(SELECT jsonb_build_object('published',count(*),'lastPublished',max(published_at),
         'latestAvailable',(SELECT max(published_at) FROM editions),
         'latestSlot',(SELECT max(scheduled_at) FROM editions),

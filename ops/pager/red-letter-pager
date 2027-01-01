@@ -204,6 +204,11 @@ def diagnostics(transport, hours):
     disk = server.get("disk")
     if disk and disk.get("freeBytes", 0) < max(2 * 1024**3, disk["totalBytes"] // 10):
         report["issues"].append("low_disk_space")
+    memory = server.get("memory")
+    if memory and memory["availableBytes"] < max(64 * 1024**2, memory["totalBytes"] // 10):
+        report["issues"].append("low_available_memory")
+    if (server.get("containerRuntime") or {}).get("oomKilled"):
+        report["issues"].append("container_oom_killed")
     return report
 
 

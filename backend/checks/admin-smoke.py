@@ -169,7 +169,14 @@ def main():
                   VALUES('editor','gemini-3.8-flash','daily_limit',120);
                   INSERT INTO newsroom_model_calls(role,lineage,input,elapsed_ms,lifecycle,error)
                   VALUES('writer','{"model":"fixture-private-model"}','{"secret":"fixture-diagnostics-canary"}',
-                         5,'failed','fixture-diagnostics-canary');""")
+                         5,'failed','fixture-diagnostics-canary');
+                  INSERT INTO newsroom_edition_plans(slot,id,state,detail)
+                  VALUES(now()+interval '1 hour','fixture-plan','held',
+                    '{"capacity":{"requested":100,"approvedNew":2,"shortfall":98,"private":"fixture-diagnostics-canary"},"missingSections":["india"]}');
+                  INSERT INTO articles(id,revision,content) VALUES('fixture-article',1,'{}');
+                  INSERT INTO editions(id,scheduled_at,published_at,groups)
+                  VALUES('fixture-edition',now()-interval '5 minutes',now()-interval '1 minute',
+                    '{"frontpage":[{"articleIds":["fixture-article","fixture-unavailable"]}],"world":[{"articleIds":["fixture-article"]}]}');""")
         for hours, buckets in ((1, 1), (168, 168), (720, 30)):
             report = call("analytics_dump", hours=hours)
             assert report["complete"] and report["windowHours"] == hours
@@ -177,6 +184,10 @@ def main():
             assert report["feedHealth"]["registered"] == 270
             assert report["paused"]["MODEL"] is True
             assert report["modelDeferrals"][0]["reason_code"] == "daily_limit"
+            assert sum(bucket["counts"].get("model_deferrals", 0) for bucket in report["timeline"]) == 1
+            assert report["recentPlans"][0]["capacity"] == {"requested": 100, "approvedNew": 2, "shortfall": 98}
+            assert report["recentPublications"][0]["referenced_articles"] == 2
+            assert report["recentPublications"][0]["currently_available"] == 1
             assert report["database"]["invalid_indexes"] == 0
             assert all(canary not in json.dumps(report) for canary in (
                 "fixture-diagnostics-canary", "fixture-private-model", "fixture-gemini-secret",

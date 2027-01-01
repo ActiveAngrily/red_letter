@@ -43,6 +43,38 @@ def command_result(command):
 
 BACKUP_DIR = Path("/var/backups/red-letter")
 BACKUP_PARTS = ("database.dump.age", "media.tar.age", "credentials.tar.age", "environment.age")
+MEMINFO = Path("/proc/meminfo")
+
+
+def host_memory():
+    fields = {"MemTotal": "totalBytes", "MemAvailable": "availableBytes",
+              "SwapTotal": "swapTotalBytes", "SwapFree": "swapFreeBytes"}
+    try:
+        result = {}
+        for line in MEMINFO.read_text(encoding="ascii").splitlines():
+            key, _, value = line.partition(":")
+            if key in fields:
+                amount, unit = value.split()
+                if unit != "kB" or not amount.isdigit():
+                    return None
+                result[fields[key]] = int(amount) * 1024
+        return result if len(result) == len(fields) else None
+    except (OSError, ValueError):
+        return None
+
+
+def container_runtime():
+    result = command_result(["docker", "inspect", "--format",
+        "{{.RestartCount}} {{.State.OOMKilled}} {{.State.ExitCode}} {{.State.StartedAt}}", CONTAINER])
+    try:
+        restarts, oom, exit_code, started = (result or "").split()
+        stamp = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?Z", started)
+        if oom not in ("true", "false") or stamp is None:
+            return None
+        return {"restartCount": int(restarts), "oomKilled": oom == "true", "exitCode": int(exit_code),
+                "startedAt": datetime.datetime.fromisoformat(stamp[1] + "+00:00").isoformat()}
+    except ValueError:
+        return None
 
 
 def backup_status():
@@ -125,6 +157,7 @@ def host_status():
         "release": release,
         "container": command_result(["docker", "inspect", "--format",
             "{{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}", CONTAINER]),
+        "containerRuntime": container_runtime(),
         "releaseTimer": command_result(["systemctl", "show", "red-letter-release-poll.timer",
             "--property=ActiveState", "--value"]),
         "services": {unit: command_result(["systemctl", "show", "red-letter-" + unit,
@@ -138,6 +171,7 @@ def host_status():
         "lastBackupRun": command_result(["systemctl", "show", "red-letter-backup.service",
             "--property=ExecMainExitTimestamp", "--value"]),
         "loadAverage": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        "memory": host_memory(),
         "disk": disk_info,
     }
 

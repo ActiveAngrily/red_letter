@@ -95,13 +95,30 @@ class DiagnosticsTests(unittest.TestCase):
         from unittest.mock import Mock
         transport = Mock()
         transport.request.return_value = {"schemaVersion": 1, "issues": ["held_jobs"],
-            "server": {"disk": {"totalBytes": 1000, "freeBytes": 20}, "services": {"backup.service": "failed"}}}
+            "server": {"disk": {"totalBytes": 1000, "freeBytes": 20},
+                       "memory": {"totalBytes": 1024**3, "availableBytes": 10 * 1024**2},
+                       "containerRuntime": {"oomKilled": True}, "services": {"backup.service": "failed"}}}
         issues = pager.view_request("Analytics", transport)["issues"]
         self.assertIn("held_jobs", issues)
         self.assertIn("low_disk_space", issues)
         self.assertIn("backup.service_unhealthy", issues)
         self.assertIn("container_health_unconfirmed", issues)
+        self.assertIn("low_available_memory", issues)
+        self.assertIn("container_oom_killed", issues)
         self.assertIn("held_jobs", pager.summary("issues", issues))
+
+    def test_host_resource_projections(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            meminfo = Path(folder) / "meminfo"
+            meminfo.write_text("MemTotal: 1024 kB\nMemAvailable: 512 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\nOther: irrelevant\n")
+            with patch.object(gateway, "MEMINFO", meminfo):
+                self.assertEqual(gateway.host_memory()["availableBytes"], 512 * 1024)
+                meminfo.write_text("MemTotal: bad kB\n")
+                self.assertIsNone(gateway.host_memory())
+        with patch.object(gateway, "command_result", return_value="3 true 137 2027-01-01T00:00:00.123456789Z"):
+            self.assertEqual(gateway.container_runtime()["restartCount"], 3)
+            self.assertTrue(gateway.container_runtime()["oomKilled"])
 
 
     def test_gateway_preserves_host_diagnostics_when_database_unavailable(self):
