@@ -44,6 +44,9 @@ cleanup() {
 trap cleanup EXIT
 
 python3 backend/checks/newsroom-fixture.py prepare "$scratch"
+# These files are synthetic and are bind-mounted into unprivileged containers.
+chmod a+r "$scratch/feeds.json"
+chmod -R a+rX "$scratch/media"
 python3 backend/checks/newsroom-fixture.py serve 0 > "$scratch/model.port" &
 model_pid=$!
 for _ in $(seq 1 50); do
