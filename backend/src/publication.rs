@@ -1,6 +1,7 @@
 use crate::{
     ApiResult, LOCK_ID, Problem, SECTIONS,
     contract::Contract,
+    coverage::Coverage,
     reader::{articles, ids, valid_id},
     slot, timestamp, utc,
 };
@@ -149,6 +150,16 @@ async fn publish(
     }
     validate(command, &data)?;
     let mut db = locked(&state.pool).await?;
+    // Publicly reachable publisher routes cannot manufacture newsroom approval.
+    // Safety withdrawal is deliberately available even while publication is paused.
+    if !matches!(command, Command::Withdrawal) {
+        if !legacy_fixture_allowed(&mut db).await? {
+            return Err(Problem::conflict(
+                "Direct publication is disabled. Use the reviewed newsroom workflow.",
+            ));
+        }
+        require_publish_mode(&mut db).await?;
+    }
     let replayed = match command {
         Command::Article => article(&mut db, id, &data).await?,
         Command::Alias => alias(&mut db, id, &data).await?,
@@ -246,7 +257,9 @@ pub(crate) fn attach_legacy_citations(article: &mut Value, refs: &[(i64, i64, St
     if article.get("paragraphCitations").is_some() || refs.is_empty() {
         return;
     }
-    let Some(sources) = article["sources"].as_array() else { return };
+    let Some(sources) = article["sources"].as_array() else {
+        return;
+    };
     let mut ordered = Vec::new();
     let mut citations: Vec<Value> = Vec::new();
     for (paragraph, position, source_id) in refs {
@@ -262,7 +275,9 @@ pub(crate) fn attach_legacy_citations(article: &mut Value, refs: &[(i64, i64, St
         if *paragraph as usize == citations.len() + 1 && *position == 1 {
             citations.push(json!({"paragraph":paragraph,"sourceIds":[source_id]}));
         } else if *paragraph as usize == citations.len() {
-            let ids = citations.last_mut().unwrap()["sourceIds"].as_array_mut().unwrap();
+            let ids = citations.last_mut().unwrap()["sourceIds"]
+                .as_array_mut()
+                .unwrap();
             if *position as usize != ids.len() + 1 {
                 return;
             }
@@ -359,7 +374,10 @@ fn validate(command: Command, data: &Value) -> ApiResult<()> {
                     .iter()
                     .flat_map(|group| ids(&group["articleIds"]))
                     .collect();
-                if section.is_empty()
+                if (key == "frontpage" && section.is_empty())
+                    || section
+                        .iter()
+                        .any(|group| ids(&group["articleIds"]).is_empty())
                     || !unique_ids(section)
                     || stories.iter().collect::<HashSet<_>>().len() != stories.len()
                 {
@@ -387,6 +405,73 @@ fn validate(command: Command, data: &Value) -> ApiResult<()> {
         _ => {}
     }
     Ok(())
+}
+
+fn complete_desk_coverage(data: &Value) -> ApiResult<bool> {
+    let groups = data["groupsBySection"]
+        .as_object()
+        .ok_or_else(Problem::invalid)?;
+    Ok(SECTIONS.iter().all(|section| {
+        groups
+            .get(*section)
+            .and_then(Value::as_array)
+            .is_some_and(|g| !g.is_empty())
+    }))
+}
+
+// Validate under the publisher lock at staging and activation. Future slots
+// always need every desk, including on the first edition.
+fn validate_desk_coverage(data: &Value, now: DateTime<Utc>) -> ApiResult<()> {
+    if !complete_desk_coverage(data)? && utc(&data["scheduledAt"])? != slot(now) {
+        return Err(Problem::conflict(
+            "Every desk must be represented when staging a future edition.",
+        ));
+    }
+    Ok(())
+}
+
+// A new identifier alone is insufficient when an approved draft covers a
+// recently published story. Existing identifiers never count as new, even
+// when the proposed draft is a revision or the public article was withdrawn.
+fn distinct_new_coverage(candidates: &[&Value], published: &[(String, Value, bool)]) -> bool {
+    let existing_ids: HashSet<_> = published.iter().map(|(id, _, _)| id.as_str()).collect();
+    let recent: Vec<_> = published
+        .iter()
+        .filter(|(_, _, recent)| *recent)
+        .map(|(_, article, _)| Coverage::new(article))
+        .collect();
+    candidates.iter().any(|article| {
+        if !article["id"]
+            .as_str()
+            .is_some_and(|id| !existing_ids.contains(id))
+        {
+            return false;
+        }
+        let signature = Coverage::new(article);
+        !recent.iter().any(|other| signature.same_as(other))
+    })
+}
+
+pub(crate) async fn has_new_coverage(
+    db: &mut PgConnection,
+    candidates: &[&Value],
+    now: DateTime<Utc>,
+) -> ApiResult<bool> {
+    let ids: Vec<_> = candidates.iter().filter_map(|a| a["id"].as_str()).collect();
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let published: Vec<(String, Value, bool)> = sqlx::query_as(
+        "SELECT id, content, withdrawal IS NULL AND
+           (content->>'updatedAt')::timestamptz > $2::timestamptz - interval '3 days' AS recent
+         FROM articles WHERE id = ANY($1) OR (withdrawal IS NULL AND
+           (content->>'updatedAt')::timestamptz > $2::timestamptz - interval '3 days')",
+    )
+    .bind(ids)
+    .bind(now)
+    .fetch_all(db)
+    .await?;
+    Ok(distinct_new_coverage(candidates, &published))
 }
 
 async fn exists(db: &mut PgConnection, query: &str, id: &str) -> ApiResult<bool> {
@@ -508,15 +593,53 @@ fn publish_mode(preferred: Option<&str>, fallback: Option<&str>) -> bool {
         == Some("publish")
 }
 
-fn require_publish_mode() -> ApiResult<()> {
-    let preferred = crate::runtime_config::setting("RED_LETTER_NEWSROOM_MODE");
-    let fallback = crate::runtime_config::setting("RED_LETTER_NEWS_MODE");
+// Called only while holding LOCK_ID. Administration writes to either mode
+// acquire the same lock before updating admin_settings.
+async fn require_publish_mode(db: &mut PgConnection) -> ApiResult<()> {
+    let rows: Vec<(String, Value)> =
+        sqlx::query_as("SELECT key,value FROM admin_settings WHERE key = ANY($1)")
+            .bind(&["RED_LETTER_NEWSROOM_MODE", "RED_LETTER_NEWS_MODE"][..])
+            .fetch_all(db)
+            .await?;
+    let settings: HashMap<_, _> = rows.into_iter().collect();
+    let get = |key: &str| {
+        settings
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| std::env::var(key).ok())
+    };
+    let preferred = get("RED_LETTER_NEWSROOM_MODE");
+    let fallback = get("RED_LETTER_NEWS_MODE");
     if !publish_mode(preferred.as_deref(), fallback.as_deref()) {
         return Err(Problem::conflict(
             "Newsroom publication is disabled in shadow mode.",
         ));
     }
     Ok(())
+}
+
+// Legacy fixture writes require both an explicit nonproduction setting and
+// an independently identifiable disposable database.
+pub(crate) async fn legacy_fixture_allowed(db: &mut PgConnection) -> ApiResult<bool> {
+    if crate::is_production()
+        || std::env::var("RED_LETTER_DISPOSABLE_FIXTURES").as_deref() != Ok("true")
+    {
+        return Ok(false);
+    }
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(db)
+        .await?;
+    Ok(disposable_database(&database))
+}
+
+fn disposable_database(name: &str) -> bool {
+    name.strip_prefix("red_letter_test_").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    })
 }
 
 async fn write_article(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
@@ -653,6 +776,49 @@ pub(crate) async fn withdraw(db: &mut PgConnection, id: &str, data: &Value) -> A
         .execute(&mut *db)
         .await?;
     invalidate(db, "article", id).await?;
+    // Any live timeline can contain copied claims from this article. Redact
+    // every dependent timeline in the same transaction as the withdrawal.
+    let dependent: Vec<(String, i32, Value)> = sqlx::query_as(
+        "SELECT id,revision,content FROM live_events
+         WHERE content->'relatedArticleIds' @> $1 FOR UPDATE",
+    )
+    .bind(json!([id]))
+    .fetch_all(&mut *db)
+    .await?;
+    let base = std::env::var("RED_LETTER_MEDIA_BASE_URL")
+        .unwrap_or_else(|_| "http://localhost:8080".into());
+    let notice_url = format!("{}/v1/articles/{id}", base.trim_end_matches('/'));
+    for (live_id, live_revision, mut live_content) in dependent {
+        let next = live_revision.checked_add(1).ok_or_else(Problem::invalid)?;
+        live_content["revision"] = json!(next);
+        live_content["status"] = json!("ended");
+        live_content["relatedArticleIds"] = json!([]);
+        live_content["headline"] = json!("Coverage withdrawn");
+        live_content["summary"] =
+            json!("This coverage was withdrawn because supporting material is no longer eligible.");
+        if let Some(updates) = live_content["updates"].as_array_mut() {
+            for update in updates {
+                update["text"] = json!(
+                    "This update was withdrawn because its supporting material is no longer eligible."
+                );
+                update["sources"] = json!([{"id":id,"publisher":"Red Letter","url":notice_url}]);
+            }
+        }
+        // Safety redaction is independent of ordinary publication validation.
+        sqlx::query("UPDATE live_events SET revision=$2,content=$3 WHERE id=$1")
+            .bind(&live_id)
+            .bind(next)
+            .bind(&live_content)
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("INSERT INTO live_revisions VALUES ($1,$2,$3)")
+            .bind(&live_id)
+            .bind(next)
+            .bind(&live_content)
+            .execute(&mut *db)
+            .await?;
+        invalidate(db, "live", &live_id).await?;
+    }
     Ok(false)
 }
 
@@ -826,13 +992,7 @@ async fn validate_assignment(
     .fetch_all(&mut *db)
     .await?;
     if rows.is_empty() {
-        // Standalone verified fixtures may carry an external assignment label.
-        // A version is meaningful only for a registered newsroom assignment.
-        return if entry.assignment_version.is_none() {
-            Ok(())
-        } else {
-            Err(Problem::conflict("The newsroom assignment does not exist."))
-        };
+        return Err(Problem::conflict("The newsroom assignment does not exist."));
     }
     let [(assignment, assigned_article, current)] = rows.as_slice() else {
         return Err(Problem::conflict(
@@ -875,11 +1035,14 @@ async fn validate_assignment(
             "The newsroom assignment has no approved draft.",
         ));
     };
-    let decision: Option<String> =
-        sqlx::query_scalar("SELECT decision FROM newsroom_reviews WHERE draft_id = $1 FOR SHARE")
-            .bind(draft_id)
-            .fetch_optional(&mut *db)
-            .await?;
+    let decision: Option<String> = sqlx::query_scalar(
+        "SELECT decision FROM newsroom_reviews WHERE draft_id = $1
+            AND policy_version='claims-v1' AND context_hash IS NOT NULL
+            AND context_hash=(SELECT context_hash FROM newsroom_drafts WHERE id=$1) FOR SHARE",
+    )
+    .bind(draft_id)
+    .fetch_optional(&mut *db)
+    .await?;
     if decision.as_deref() != Some("approve") || saved != entry.json() {
         return Err(Problem::conflict(
             "The submitted article is not the latest approved newsroom draft.",
@@ -946,7 +1109,6 @@ async fn validate_references(
     .await?
     .into_iter()
     .collect();
-    let mut checked = HashSet::new();
     for (section, id) in references {
         let (article, at) =
             if let Some((article, at)) = overlay.get(&id) {
@@ -956,9 +1118,8 @@ async fn validate_references(
                 "Every referenced article must be publicly readable or included in the bundle.",
             ))?;
                 let at = if let Some(record) = evidence.get(&id) {
-                    if checked.insert(id.clone()) {
-                        allowed(db, record, article).await?;
-                    }
+                    // articles() already checked current text rights and removed
+                    // individually revoked images from the public projection.
                     record.at
                 } else if let Some(at) = archived_cutoffs.get(&id) {
                     *at
@@ -1009,6 +1170,7 @@ async fn activate_at(
         ));
     }
     let now = Utc::now();
+    validate_desk_coverage(data, now)?;
     if scheduled != slot(now) {
         return Err(Problem::conflict(
             "Only the current 00:00 or 12:00 UTC slot can be published.",
@@ -1038,6 +1200,7 @@ async fn activate_at(
 
 pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool> {
     validate(Command::Stage, data)?;
+    validate_desk_coverage(data, Utc::now())?;
     let scheduled = utc(&data["scheduledAt"])?;
     let current = slot(Utc::now());
     if ![current, current + Duration::hours(12)].contains(&scheduled) {
@@ -1045,6 +1208,9 @@ pub(crate) async fn stage(db: &mut PgConnection, data: &Value) -> ApiResult<bool
             "Stage an edition for the current or next UTC slot.",
         ));
     }
+    // Direct staging has no private evidence overlay. Validate every public
+    // reference against the same slot cutoff used on activation.
+    validate_references(db, data, &HashMap::new(), scheduled).await?;
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM editions WHERE scheduled_at = $1)",
     )
@@ -1180,6 +1346,8 @@ async fn preview_bundle(
     now: DateTime<Utc>,
     cutoff: DateTime<Utc>,
 ) -> ApiResult<Vec<BundleEntry>> {
+    validate(Command::Stage, edition)?;
+    validate_desk_coverage(edition, now)?;
     let referenced: HashSet<_> = edition["groupsBySection"]
         .as_object()
         .ok_or_else(Problem::invalid)?
@@ -1206,6 +1374,14 @@ async fn preview_bundle(
         overlay.insert(id.to_owned(), (article.clone(), entry.evidence.at));
         prepared.push(entry);
     }
+    // Recheck under the publisher lock, including on activation. An article
+    // may have been published since the newsroom prepared the plan.
+    let candidates: Vec<_> = prepared.iter().map(|entry| &entry.article).collect();
+    if !has_new_coverage(db, &candidates, now).await? {
+        return Err(Problem::conflict(
+            "An edition needs a newly approved distinct private article.",
+        ));
+    }
     validate_references(db, edition, &overlay, cutoff).await?;
     Ok(prepared)
 }
@@ -1217,7 +1393,26 @@ pub(crate) fn is_launch_bundle(bundle: &Value) -> bool {
         .is_some_and(|entry| entry.get("launchCutoff").is_some())
 }
 
-fn valid_launch_cutoff(scheduled: DateTime<Utc>, cutoff: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+fn check_launch_order(saved: &Value, cutoff: DateTime<Utc>) -> ApiResult<()> {
+    if is_launch_bundle(saved) {
+        let last = saved
+            .as_array()
+            .and_then(|entries| entries.last())
+            .ok_or_else(Problem::invalid)?;
+        if utc(&last["launchCutoff"])? > cutoff {
+            return Err(Problem::conflict(
+                "A newer launch edition has already been staged.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_launch_cutoff(
+    scheduled: DateTime<Utc>,
+    cutoff: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
     cutoff <= now && slot(cutoff) == scheduled
 }
 
@@ -1280,14 +1475,18 @@ pub(crate) async fn read_staged_preview(
     };
     let mut approved = Vec::new();
     for value in entries {
-        let Some(id) = value["article"]["id"].as_str() else { continue };
+        let Some(id) = value["article"]["id"].as_str() else {
+            continue;
+        };
         if !references.contains(id) {
             continue;
         }
         let requested = match selection {
             PreviewSelection::Edition => true,
             PreviewSelection::Article(article) => id == article,
-            PreviewSelection::Image(candidate) => ids(&value["imageCandidateIds"]).iter().any(|id| id == candidate),
+            PreviewSelection::Image(candidate) => ids(&value["imageCandidateIds"])
+                .iter()
+                .any(|id| id == candidate),
         };
         if !requested {
             continue;
@@ -1307,30 +1506,39 @@ pub(crate) async fn read_staged_preview(
                          FROM reviewed_draft_citations c JOIN newsroom_drafts d ON d.id=c.draft_id
                          WHERE d.assignment_id=$1 AND d.version=$2 AND d.entry=$3
                          ORDER BY c.paragraph,c.position",
-                    ).bind(&entry.assignment).bind(entry.assignment_version).bind(entry.json())
-                    .fetch_all(&mut *db).await?;
+                    )
+                    .bind(&entry.assignment)
+                    .bind(entry.assignment_version)
+                    .bind(entry.json())
+                    .fetch_all(&mut *db)
+                    .await?;
                     attach_legacy_citations(&mut article, &refs);
                 }
                 article["isPreview"] = json!(true);
-                approved.push(PreviewEntry { article, snapshots: entry.evidence.snapshots });
+                approved.push(PreviewEntry {
+                    article,
+                    snapshots: entry.evidence.snapshots,
+                });
             }
             Err(error) if error.0 == StatusCode::CONFLICT => continue,
             Err(error) => return Err(error),
         }
     }
     db.rollback().await?;
-    Ok(Some(StagedPreview { edition, entries: approved }))
+    Ok(Some(StagedPreview {
+        edition,
+        entries: approved,
+    }))
 }
 
 /// Stage a complete edition and its private article revisions. Activation is
 /// performed by the scheduler under the same publisher lock as manual writes.
 pub(crate) async fn stage_bundle(
-    pool: &PgPool,
+    db: &mut PgConnection,
     edition: &Value,
     articles: &[Value],
     launch_cutoff: Option<DateTime<Utc>>,
 ) -> ApiResult<bool> {
-    require_publish_mode()?;
     let contract = Contract::new(true).map_err(|error| {
         eprintln!("Could not load publisher contract: {error}");
         Problem::new(
@@ -1350,7 +1558,9 @@ pub(crate) async fn stage_bundle(
     let now = Utc::now();
     if let Some(cutoff) = launch_cutoff {
         if !valid_launch_cutoff(scheduled, cutoff, now) {
-            return Err(Problem::conflict("Launch cutoff must be in the current slot."));
+            return Err(Problem::conflict(
+                "Launch cutoff must be in the current slot.",
+            ));
         }
     }
     let cutoff = launch_cutoff.unwrap_or(scheduled);
@@ -1361,7 +1571,7 @@ pub(crate) async fn stage_bundle(
     }
     let bundle = Value::Array(entries_json);
     let id = edition["id"].as_str().ok_or_else(Problem::invalid)?;
-    let mut db = locked(pool).await?;
+    require_publish_mode(db).await?;
     let prior: Option<(Value, Option<Value>)> =
         sqlx::query_as("SELECT content, bundle FROM staged_editions WHERE scheduled_at = $1")
             .bind(scheduled)
@@ -1377,21 +1587,33 @@ pub(crate) async fn stage_bundle(
     // A normal planning pass must never replace a staged launch with the
     // earlier slot cutoff.
     if launch_cutoff.is_none()
-        && prior.as_ref().is_some_and(|(_, saved)| {
-            saved.as_ref().is_some_and(is_launch_bundle)
-        })
+        && prior
+            .as_ref()
+            .is_some_and(|(_, saved)| saved.as_ref().is_some_and(is_launch_bundle))
     {
-        return Err(Problem::conflict("This slot contains a staged launch edition."));
+        return Err(Problem::conflict(
+            "This slot contains a staged launch edition.",
+        ));
+    }
+    if let (Some(cutoff), Some(saved)) = (
+        launch_cutoff,
+        prior.as_ref().and_then(|(_, saved)| saved.as_ref()),
+    ) {
+        check_launch_order(saved, cutoff)?;
     }
     if prior
         .as_ref()
         .is_some_and(|(content, saved)| content == &edition && saved.as_ref() == Some(&bundle))
     {
+        // An exact published replay performs no writes. Its articles are no
+        // longer new, so the pre-publication coverage check does not apply.
+        if published {
+            return Ok(true);
+        }
         if scheduled < slot(Utc::now()) && !published {
             return Err(Problem::conflict("This edition slot has expired."));
         }
-        preview_bundle(&mut db, &edition, &entries, Utc::now(), cutoff).await?;
-        db.commit().await?;
+        preview_bundle(db, &edition, &entries, Utc::now(), cutoff).await?;
         return Ok(true);
     }
     let current = slot(Utc::now());
@@ -1421,12 +1643,11 @@ pub(crate) async fn stage_bundle(
             "This edition identifier or slot is already occupied.",
         ));
     }
-    preview_bundle(&mut db, &edition, &entries, Utc::now(), cutoff).await?;
+    preview_bundle(db, &edition, &entries, Utc::now(), cutoff).await?;
     sqlx::query(
         "INSERT INTO staged_editions (scheduled_at, content, bundle) VALUES ($1, $2, $3)
          ON CONFLICT (scheduled_at) DO UPDATE SET content = EXCLUDED.content, bundle = EXCLUDED.bundle",
     ).bind(scheduled).bind(&edition).bind(&bundle).execute(&mut *db).await?;
-    db.commit().await?;
     Ok(false)
 }
 
@@ -1479,8 +1700,7 @@ async fn record_evidence(db: &mut PgConnection, entry: &BundleEntry) -> ApiResul
 
 /// Publish an urgent verified article or correction through the publisher.
 /// The same evidence checks and revision history apply as for an edition.
-pub(crate) async fn publish_verified(pool: &PgPool, entry: &Value) -> ApiResult<bool> {
-    require_publish_mode()?;
+pub(crate) async fn publish_verified(db: &mut PgConnection, entry: &Value) -> ApiResult<bool> {
     let contract = Contract::new(true).map_err(|error| {
         eprintln!("Could not load publisher contract: {error}");
         Problem::new(
@@ -1490,12 +1710,11 @@ pub(crate) async fn publish_verified(pool: &PgPool, entry: &Value) -> ApiResult<
         )
     })?;
     let entry = bundle_entry(&contract, entry)?;
-    let mut db = locked(pool).await?;
-    let entry = prepare_entry(&mut db, &entry, Utc::now(), AssignmentUse::Immediate).await?;
+    require_publish_mode(db).await?;
+    let entry = prepare_entry(db, &entry, Utc::now(), AssignmentUse::Immediate).await?;
     let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
-    let replayed = write_article(&mut db, id, &entry.article).await?;
-    record_evidence(&mut db, &entry).await?;
-    db.commit().await?;
+    let replayed = write_article(db, id, &entry.article).await?;
+    record_evidence(db, &entry).await?;
     Ok(replayed)
 }
 
@@ -1504,7 +1723,7 @@ async fn activate_bundle(
     edition: &Value,
     bundle: &Value,
 ) -> ApiResult<bool> {
-    require_publish_mode()?;
+    require_publish_mode(db).await?;
     let now = Utc::now();
     if utc(&edition["scheduledAt"])? != slot(now) {
         return Err(Problem::conflict(
@@ -1557,6 +1776,11 @@ async fn require_articles(db: &mut PgConnection, ids: &[String]) -> ApiResult<()
 }
 
 pub(crate) async fn live(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+    require_publish_mode(db).await?;
+    write_live(db, id, data).await
+}
+
+async fn write_live(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
     let prior: Option<(i32, Value)> =
         sqlx::query_as("SELECT revision, content FROM live_events WHERE id = $1")
             .bind(id)
@@ -1622,6 +1846,7 @@ pub(crate) async fn live(db: &mut PgConnection, id: &str, data: &Value) -> ApiRe
 }
 
 pub(crate) async fn briefing(db: &mut PgConnection, id: &str, data: &Value) -> ApiResult<bool> {
+    require_publish_mode(db).await?;
     let current: Option<(String, i32, Value, Vec<String>)> =
         sqlx::query_as("SELECT id, revision, content, invalidated_ids FROM briefing")
             .fetch_optional(&mut *db)
@@ -1685,8 +1910,58 @@ pub(crate) async fn briefing(db: &mut PgConnection, id: &str, data: &Value) -> A
     Ok(false)
 }
 
+/// Revalidate a staged bundle before treating a plan as a replay.
+pub(crate) async fn staged_bundle_valid(
+    pool: &PgPool,
+    scheduled: DateTime<Utc>,
+) -> ApiResult<bool> {
+    let mut db = locked(pool).await?;
+    staged_bundle_valid_in(&mut db, scheduled).await
+}
+
+pub(crate) async fn staged_bundle_valid_in(
+    db: &mut PgConnection,
+    scheduled: DateTime<Utc>,
+) -> ApiResult<bool> {
+    let row: Option<(Value, Option<Value>)> =
+        sqlx::query_as("SELECT content,bundle FROM staged_editions WHERE scheduled_at=$1")
+            .bind(scheduled)
+            .fetch_optional(&mut *db)
+            .await?;
+    let Some((edition, Some(bundle))) = row else {
+        return Ok(false);
+    };
+    let contract = Contract::new(true).map_err(|_| {
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Publisher contract is unavailable.",
+        )
+    })?;
+    let items = list(&bundle)?;
+    let (items, cutoff) = if is_launch_bundle(&bundle) {
+        let cutoff = utc(&items[items.len() - 1]["launchCutoff"])?;
+        if !valid_launch_cutoff(scheduled, cutoff, Utc::now()) {
+            return Ok(false);
+        }
+        (&items[..items.len() - 1], cutoff)
+    } else {
+        (items, scheduled)
+    };
+    let entries = items
+        .iter()
+        .map(|value| bundle_entry(&contract, value))
+        .collect::<ApiResult<Vec<_>>>()?;
+    match preview_bundle(db, &edition, &entries, Utc::now(), cutoff).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.0 == StatusCode::CONFLICT => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) async fn activate_staged(pool: &PgPool) -> ApiResult<Option<String>> {
     let mut db = locked(pool).await?;
+    require_publish_mode(&mut db).await?;
     let slot = slot(Utc::now());
     let staged: Option<(Value, Option<Value>)> = sqlx::query_as(
         "SELECT content, bundle FROM staged_editions s WHERE s.scheduled_at = $1
@@ -1702,6 +1977,12 @@ pub(crate) async fn activate_staged(pool: &PgPool) -> ApiResult<Option<String>> 
     if let Some(bundle) = bundle {
         activate_bundle(&mut db, &data, &bundle).await?;
     } else {
+        if !legacy_fixture_allowed(&mut db).await? {
+            return Err(Problem::conflict(
+                "Legacy staged editions cannot be activated.",
+            ));
+        }
+        require_publish_mode(&mut db).await?;
         activate(&mut db, id, &data).await?;
     }
     db.commit().await?;
@@ -1721,7 +2002,7 @@ pub async fn schedule(pool: &PgPool, once: bool) -> Result<()> {
         }
         let now = Utc::now().timestamp();
         tokio::time::sleep(std::time::Duration::from_secs(
-            (1200 - now.rem_euclid(1200)) as u64,
+            (60 - now.rem_euclid(60)) as u64,
         ))
         .await;
     }
@@ -1732,14 +2013,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fixtures_require_an_identifiable_disposable_database() {
+        assert!(disposable_database("red_letter_test_newsroom_1"));
+        for name in [
+            "red_letter",
+            "red_letter_test_",
+            "red_letter_test_prod/live",
+            "postgres",
+        ] {
+            assert!(!disposable_database(name));
+        }
+    }
+
+    #[test]
     fn launch_cutoff_is_limited_to_the_current_slot_and_present() {
         let scheduled = "2026-12-30T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
         let now = "2026-12-30T15:30:00Z".parse::<DateTime<Utc>>().unwrap();
         assert!(valid_launch_cutoff(scheduled, scheduled, now));
         assert!(valid_launch_cutoff(scheduled, now, now));
-        assert!(!valid_launch_cutoff(scheduled, now + Duration::seconds(1), now));
-        assert!(!valid_launch_cutoff(scheduled, scheduled - Duration::seconds(1), now));
-        assert!(!valid_launch_cutoff(scheduled + Duration::hours(12), now, now));
+        assert!(!valid_launch_cutoff(
+            scheduled,
+            now + Duration::seconds(1),
+            now
+        ));
+        assert!(!valid_launch_cutoff(
+            scheduled,
+            scheduled - Duration::seconds(1),
+            now
+        ));
+        assert!(!valid_launch_cutoff(
+            scheduled + Duration::hours(12),
+            now,
+            now
+        ));
     }
 
     #[test]
@@ -1754,6 +2060,17 @@ mod tests {
             {"launchCutoff":"2026-12-30T15:30:00Z"},
             {"article":{}}
         ])));
+    }
+
+    #[test]
+    fn older_launch_plans_cannot_replace_newer_ones() {
+        let cutoff = "2026-12-30T15:30:00Z".parse::<DateTime<Utc>>().unwrap();
+        let saved = json!([{"launchCutoff":"2026-12-30T15:30:00Z"}]);
+        assert!(check_launch_order(&saved, cutoff).is_ok());
+        assert!(check_launch_order(&saved, cutoff + Duration::seconds(1)).is_ok());
+        assert!(check_launch_order(&saved, cutoff - Duration::seconds(1)).is_err());
+        assert!(check_launch_order(&json!([{"launchCutoff":"invalid"}]), cutoff).is_err());
+        assert!(check_launch_order(&json!([]), cutoff).is_ok());
     }
 
     fn article_fixture() -> Value {
@@ -1775,19 +2092,27 @@ mod tests {
         }));
         let mut article = contract.normalize("Article", article).unwrap();
         let original = article.clone();
-        attach_legacy_citations(&mut article, &[
-            (1,1,"source-2".into()), (1,2,"source-1".into()), (2,1,"source-1".into()),
-        ]);
+        attach_legacy_citations(
+            &mut article,
+            &[
+                (1, 1, "source-2".into()),
+                (1, 2, "source-1".into()),
+                (2, 1, "source-1".into()),
+            ],
+        );
         assert_eq!(article["sources"][0]["id"], "source-2");
-        assert_eq!(article["paragraphCitations"], json!([
-            {"paragraph":1,"sourceIds":["source-2","source-1"]},
-            {"paragraph":2,"sourceIds":["source-1"]}
-        ]));
+        assert_eq!(
+            article["paragraphCitations"],
+            json!([
+                {"paragraph":1,"sourceIds":["source-2","source-1"]},
+                {"paragraph":2,"sourceIds":["source-1"]}
+            ])
+        );
         assert!(validate(Command::Article, &article).is_ok());
-        article["paragraphCitations"][0]["sourceIds"] = json!(["source-1","source-2"]);
+        article["paragraphCitations"][0]["sourceIds"] = json!(["source-1", "source-2"]);
         assert!(validate(Command::Article, &article).is_err());
         let mut incomplete = original.clone();
-        attach_legacy_citations(&mut incomplete, &[(1,1,"source-2".into())]);
+        attach_legacy_citations(&mut incomplete, &[(1, 1, "source-2".into())]);
         assert_eq!(incomplete, original);
     }
 
@@ -1932,5 +2257,137 @@ mod tests {
             .unwrap()
             .remove("world");
         assert!(validate(Command::Stage, &edition).is_err());
+    }
+
+    #[test]
+    fn current_edition_can_have_empty_desks_but_requires_a_front_page() {
+        let groups: serde_json::Map<_, _> = SECTIONS
+            .iter()
+            .map(|section| {
+                let groups = if *section == "frontpage" || *section == "world" {
+                    json!([{"id":section,"articleIds":["story-1"]}])
+                } else {
+                    json!([])
+                };
+                (section.to_string(), groups)
+            })
+            .collect();
+        let edition =
+            json!({"id":"issue-1","scheduledAt":"2026-12-01T00:00:00Z","groupsBySection":groups});
+        let contract = Contract::new(true).unwrap();
+        let normalized = contract.normalize("EditionInput", edition.clone()).unwrap();
+        assert!(validate(Command::Stage, &normalized).is_ok());
+        assert!(validate(Command::Edition, &normalized).is_ok());
+
+        let mut no_frontpage = edition.clone();
+        no_frontpage["groupsBySection"]["frontpage"] = json!([]);
+        assert!(
+            contract
+                .normalize("EditionInput", no_frontpage.clone())
+                .is_err()
+        );
+        assert!(validate(Command::Stage, &no_frontpage).is_err());
+        let mut missing_desk = edition.clone();
+        missing_desk["groupsBySection"]
+            .as_object_mut()
+            .unwrap()
+            .remove("india");
+        assert!(contract.normalize("EditionInput", missing_desk).is_err());
+        let mut empty_group = edition;
+        empty_group["groupsBySection"]["india"] = json!([{"id":"india","articleIds":[]}]);
+        assert!(
+            contract
+                .normalize("EditionInput", empty_group.clone())
+                .is_err()
+        );
+        assert!(validate(Command::Stage, &empty_group).is_err());
+    }
+
+    #[test]
+    fn partial_desk_coverage_is_limited_to_the_current_slot() {
+        let now = "2026-12-01T04:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let groups: serde_json::Map<_, _> = SECTIONS
+            .iter()
+            .map(|section| {
+                let groups = if *section == "frontpage" {
+                    json!([{"id":"lead","articleIds":["story-1"]}])
+                } else {
+                    json!([])
+                };
+                (section.to_string(), groups)
+            })
+            .collect();
+        let mut edition =
+            json!({"id":"issue-1","scheduledAt":"2026-12-01T00:00:00Z","groupsBySection":groups});
+        assert!(validate_desk_coverage(&edition, now).is_ok());
+        edition["scheduledAt"] = json!("2026-12-01T12:00:00Z");
+        assert!(validate_desk_coverage(&edition, now).is_err());
+        edition["scheduledAt"] = json!("2026-11-30T12:00:00Z");
+        assert!(validate_desk_coverage(&edition, now).is_err());
+        for section in SECTIONS {
+            edition["groupsBySection"][section] = json!([{"id":section,"articleIds":["story-1"]}]);
+        }
+        edition["scheduledAt"] = json!("2026-12-01T12:00:00Z");
+        assert!(validate_desk_coverage(&edition, now).is_ok());
+    }
+
+    #[test]
+    fn new_coverage_excludes_existing_ids_and_recent_duplicate_stories() {
+        let old = json!({"id":"old","headline":"Court approves national election challenge","kind":"news"});
+        let duplicate = json!({"id":"copy","headline":"Court approves national election challenge","kind":"news"});
+        let new = json!({"id":"new","headline":"Researchers map ocean temperatures near Antarctica","kind":"news"});
+        let published = vec![("old".into(), old.clone(), true)];
+        assert!(!distinct_new_coverage(&[], &published));
+        assert!(!distinct_new_coverage(&[&old, &duplicate], &published));
+        assert!(distinct_new_coverage(&[&duplicate, &new], &published));
+        let historical = vec![("old".into(), old.clone(), false)];
+        assert!(!distinct_new_coverage(&[&old], &historical));
+        assert!(distinct_new_coverage(&[&duplicate], &historical));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_PUBLICATION_DATABASE_URL pointing to a disposable database"]
+    async fn new_coverage_checks_published_rows() -> anyhow::Result<()> {
+        use sqlx::Connection;
+        let url = std::env::var("TEST_PUBLICATION_DATABASE_URL")?;
+        let mut conn = PgConnection::connect(&url).await?;
+        let name: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&mut conn)
+            .await?;
+        anyhow::ensure!(
+            disposable_database(&name),
+            "A disposable test database is required"
+        );
+        let mut tx = conn.begin().await?;
+        sqlx::query("CREATE TEMP TABLE articles (id text PRIMARY KEY, content jsonb, withdrawal jsonb) ON COMMIT DROP")
+            .execute(&mut *tx).await?;
+        sqlx::query("SET LOCAL search_path = pg_temp, pg_catalog")
+            .execute(&mut *tx)
+            .await?;
+        let now = Utc::now();
+        let old = json!({"id":"old","headline":"Court approves national election challenge","kind":"news","updatedAt":timestamp(now)});
+        sqlx::query("INSERT INTO articles(id,content) VALUES($1,$2)")
+            .bind("old")
+            .bind(&old)
+            .execute(&mut *tx)
+            .await?;
+        let duplicate = json!({"id":"copy","headline":"Court approves national election challenge","kind":"news"});
+        let new = json!({"id":"new","headline":"Researchers map ocean temperatures near Antarctica","kind":"news"});
+        assert!(
+            !has_new_coverage(&mut tx, &[&old, &duplicate], now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            has_new_coverage(&mut tx, &[&duplicate, &new], now)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE articles SET withdrawal='{}'::jsonb WHERE id='old'")
+            .execute(&mut *tx)
+            .await?;
+        assert!(!has_new_coverage(&mut tx, &[&old], now).await.unwrap());
+        tx.rollback().await?;
+        Ok(())
     }
 }

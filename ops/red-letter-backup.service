@@ -1,0 +1,13 @@
+[Unit]
+Description=Create encrypted Red Letter production backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/red-letter/backup.conf
+ExecStart=/usr/local/libexec/red-letter/backup --recipient ${AGE_RECIPIENT} --backup-directory /var/backups/red-letter
+TimeoutStartSec=2h
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true

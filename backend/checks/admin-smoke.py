@@ -144,21 +144,34 @@ def main():
         call("setting_set", key="RED_LETTER_EDITOR_TARGET", value=0, expected=False)
         call("setting_reset", key="RED_LETTER_EDITOR_TARGET")
         call("setting_set", key="custom.style", value={"format": "test"})
-        call("setting_set", key="RED_LETTER_WRITER_KEY", value="smoke-test-credential")
-        assert "smoke-test-credential" not in json.dumps(call("settings"))
-        assert "smoke-test-credential" not in json.dumps(
-            call("table", table="admin_audit")
-        )
+        # Unverified credentials cannot be saved through the generic settings API.
+        call("setting_set", key="RED_LETTER_WRITER_KEY", value="fixture-only", expected=False)
+        call("setting_set", key="RED_LETTER_GEMINI_KEY", value="fixture-only", expected=False)
         call("table", table="admin_secrets", expected=False)
-        fake_openrouter_key = "sk-or-v1-" + "fixture-only-" * 4
-        profile = call("openrouter_configure", key=fake_openrouter_key)
-        assert profile["profile"] == "openrouter-nemotron-free"
-        assert profile["model"] == "nvidia/nemotron-3-ultra-550b-a55b:free"
-        assert profile["dailyCallCeiling"] == 48
-        assert profile["commissionTarget"] == 10
-        assert fake_openrouter_key not in json.dumps(call("settings"))
-        assert fake_openrouter_key not in json.dumps(call("table", table="admin_audit"))
+        # Seed an isolated fixture directly. Provider verification is intentionally
+        # not invoked with fake credentials or billed external requests in CI.
+        docker("exec", DB, "psql", "-U", "postgres", "-d", "red_letter", "-v", "ON_ERROR_STOP=1", "-c",
+               "INSERT INTO admin_secrets(key,value,origin,verified_at) VALUES "
+               "('RED_LETTER_OPENROUTER_KEY','fixture-openrouter-secret','https://openrouter.ai',now()),"
+               "('RED_LETTER_GEMINI_KEY','fixture-gemini-secret','https://generativelanguage.googleapis.com',now())")
+        for output in (call("settings"), call("table", table="admin_audit")):
+            assert "fixture-openrouter-secret" not in json.dumps(output)
+            assert "fixture-gemini-secret" not in json.dumps(output)
+        call("openrouter_configure", key="too-short", expected=False)
+        call("gemini_configure", key="too-short", expected=False)
+        call("setting_set", key="RED_LETTER_MODEL_PROFILE", value="openrouter-gemini-free")
+        call("setting_set", key="RED_LETTER_MODEL_PAUSED", value=True)
+        call("gemini_configure", key="too-short", expected=False)
+        assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PROFILE")["value"] == "openrouter-gemini-free"
+        assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PAUSED")["value"] is True
+        call("setting_set", key="RED_LETTER_GEMINI_DAILY_CALLS", value=481, expected=False)
+        call("setting_set", key="RED_LETTER_GEMINI_DAILY_CALLS", value=240)
+        call("setting_reset", key="RED_LETTER_GEMINI_DAILY_CALLS")
+        call("setting_reset", key="RED_LETTER_GEMINI_KEY")
         call("setting_reset", key="RED_LETTER_OPENROUTER_KEY")
+        assert docker("exec", DB, "psql", "-U", "postgres", "-d", "red_letter", "-At", "-c",
+                      "SELECT count(*) FROM admin_secrets WHERE value = '' AND key IN "
+                      "('RED_LETTER_GEMINI_KEY','RED_LETTER_OPENROUTER_KEY')").strip() == "2"
         call("setting_reset", key="RED_LETTER_MODEL_PROFILE")
         call("setting_reset", key="RED_LETTER_MODEL_PAUSED")
         call("setting_reset", key="RED_LETTER_LAYOUT_STRATEGY")

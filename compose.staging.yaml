@@ -12,6 +12,7 @@ services:
       - .env
       - backend/config/local-news.env
     environment:
+      RED_LETTER_ENVIRONMENT: staging
       RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
       RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
       RED_LETTER_MEDIA_BASE_URL: http://127.0.0.1:18870
@@ -34,6 +35,7 @@ services:
     volumes:
       - database:/var/lib/postgresql/data
       - media:/var/lib/red-letter/media
+      - credentials:/var/lib/red-letter/credentials
       - ./backend/config/feeds/staging.json:/etc/red-letter/feeds.json:ro
     ports:
       - "127.0.0.1:3000:3000"
@@ -45,6 +47,7 @@ services:
       timeout: 8s
       start_period: 45s
 volumes:
+  credentials:
   database:
     external: true
     name: red-letter-local-news_database

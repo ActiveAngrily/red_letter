@@ -72,6 +72,7 @@ let editionDown = false;
 let frontpageGroups = groups;
 let liveDown = false;
 let liveReads = 0;
+let cardReads = 0;
 const backend = createServer((req, res) => {
   res.setHeader('Content-Type', 'application/json');
   if (req.url === managed) {
@@ -98,6 +99,17 @@ const backend = createServer((req, res) => {
   if (req.url === '/v1/catch-up') return res.end(JSON.stringify(briefing));
   if (req.url === '/v1/sections/world')
     return res.end(JSON.stringify({ ...metadata, section: 'world', groups }));
+  if (req.url.startsWith('/v1/article-cards?')) {
+    cardReads++;
+    const ids = new URL(req.url, 'http://fixture').searchParams.get('ids').split(',');
+    if (ids.includes('down')) {
+      res.writeHead(503);
+      return res.end('{}');
+    }
+    return res.end(JSON.stringify(ids.map((id) => id === 'good'
+      ? { id, status: 'ok', card }
+      : { id, status: id === 'withdrawn' ? 'withdrawn' : 'missing' })));
+  }
   if (req.url === '/v1/articles/good') return res.end(JSON.stringify(article));
   if (req.url === '/v1/articles/withdrawn') {
     res.writeHead(410);
@@ -309,7 +321,9 @@ try {
     await response(managed + '&w=128', 404);
   });
   await test('bookmarks recheck availability and avoid returning full articles', async () => {
+    const before = cardReads;
     const { r, body } = await response('/api/saved?id=good&id=withdrawn&id=missing', 200);
+    assert.equal(cardReads - before, 1);
     assert.deepEqual(
       JSON.parse(body).map((x) => x.status),
       ['ok', 'withdrawn', 'missing'],

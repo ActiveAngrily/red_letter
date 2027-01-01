@@ -44,21 +44,26 @@ flowchart TD
     DB --> API["Public reader API"]
     MEDIA --> API
     API --> WEB["Next.js newspaper"]
-    ADMIN["SSH administration"] --> DB
+    PAGER["Red Letter Pager on owner terminal"] --> SSH["Verified SSH"]
+    SSH --> GATEWAY["Private administration gateway"]
+    GATEWAY --> ADMIN["Typed administration API"]
+    ADMIN --> DB
     ADMIN --> QUEUE
+    DB --> ANALYTICS["Operational facts and decision history"]
+    ANALYTICS --> ADMIN
 ```
 
 | Layer | Implementation |
 | --- | --- |
 | Discovery | RSS polling, deduplication, versioned metadata, MiniLM-L6-v2 vectors, and event snapshots |
-| Editorial | OpenRouter Nemotron 3 Ultra free profile or configured local/custom endpoints, commissioning, writing, and review |
+| Editorial | Supports Nemotron commissioning with Gemini 3.5 Flash-Lite writing and review, an OpenRouter-only profile, or configured local/custom endpoints |
 | Evidence | Source snapshots, paragraph citations, captioned image candidates, permissions, and provenance |
 | Publication | Verified edition bundles, revisions, corrections, withdrawals, live coverage, and public REST contracts |
 | Reader | Next.js, React, TypeScript, Newsreader typography, and responsive editorial layouts |
 | Storage | PostgreSQL 17 with pgvector, separate database roles, persistent media volume |
-| Operations | SSH terminal administration, one application container, Caddy HTTPS, and GitHub release-based deployments |
+| Operations | Red Letter Pager over SSH, scoped service identities, one application container, Caddy HTTPS, and verified release tooling |
 
-Production polls 270 configured feeds at approximately hourly successful intervals. The planning target supports 100 stories per edition. The chosen free OpenRouter profile has a much smaller model-call budget and targets up to 10 new commissions per 12-hour window, with eligible previously published coverage available to complete sections.
+Production polls 270 configured feeds at approximately hourly successful intervals. The planning target supports 100 stories per edition. The combined free profile budgets OpenRouter editor calls and Gemini writer/reviewer calls separately; output still depends on provider availability, verified sources and review decisions. The OpenRouter-only profile targets up to 10 new commissions per 12-hour window.
 
 ## Quick start
 
@@ -74,15 +79,24 @@ Open [the local reader](http://127.0.0.1:3000). Start a reviewed sample edition 
 
 ## Production
 
-The Azure VM runs PostgreSQL, the two API roles, the worker, scheduler, embedding runtime and Next.js within one Docker container. Caddy provides HTTPS. Each merge/push to `prod` runs checks and packages a versioned release. A systemd timer on the VM verifies and activates releases. The [operations guide](docs/operations.md) includes SSH access, release inspection and configuration.
+The Azure VM runs PostgreSQL, the API roles, the worker, scheduler, embedding runtime and Next.js within one Docker container. Caddy provides HTTPS. Each push to `prod` runs checks and packages a versioned release. The new release runner verifies provenance and checks recovery compatibility before activation. The host requires a one-time [release bootstrap](docs/release-recovery.md) before the new runner and backup timers can operate.
 
-The recommended model profile and private API-key commands are in [model setup](docs/model-setup.md).
+The [Pager guide](docs/pager.md) covers the terminal dashboard, source permissions, configuration, credential rotation, analytics, and Azure commands. The [operations guide](docs/operations.md) covers server workflows. The recommended model profile and private API-key commands are in [model setup](docs/model-setup.md).
 
-To install the OpenRouter credential from a private terminal after deployment, run the following command from the repository root.
+After the host bootstrap and deployment, install the workstation command from the repository root.
 
 ```sh
-python3 ops/admin/setup-openrouter.py
+mkdir -p "$HOME/.local/bin"
+install -m 755 ops/pager/red-letter-pager "$HOME/.local/bin/red-letter-pager"
+export PATH="$HOME/.local/bin:$PATH"
+export RED_LETTER_SSH_IDENTITY="$PWD/.deployment/azure-prod"
+red-letter-pager doctor
+red-letter-pager
 ```
+
+The [production-readiness plan](docs/production-readiness/README.md) and
+[implementation status](docs/production-readiness/status.md) distinguish
+repository checks from live deployment and operational verification.
 
 ## Repository
 
