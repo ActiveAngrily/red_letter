@@ -159,19 +159,19 @@ def main():
             assert "fixture-gemini-secret" not in json.dumps(output)
         call("openrouter_configure", key="too-short", expected=False)
         call("gemini_configure", key="too-short", expected=False)
-        call("setting_set", key="RED_LETTER_MODEL_PROFILE", value="openrouter-gemini-free")
+        call("setting_set", key="RED_LETTER_MODEL_PROFILE", value="gemini-free")
         call("setting_set", key="RED_LETTER_MODEL_PAUSED", value=True)
         call("gemini_configure", key="too-short", expected=False)
-        assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PROFILE")["value"] == "openrouter-gemini-free"
+        assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PROFILE")["value"] == "gemini-free"
         assert next(x for x in call("settings") if x["key"] == "RED_LETTER_MODEL_PAUSED")["value"] is True
         call("setting_set", key="RED_LETTER_GEMINI_DAILY_CALLS", value=481, expected=False)
         call("setting_set", key="RED_LETTER_GEMINI_DAILY_CALLS", value=240)
         call("setting_reset", key="RED_LETTER_GEMINI_DAILY_CALLS")
         call("setting_reset", key="RED_LETTER_GEMINI_KEY")
-        call("setting_reset", key="RED_LETTER_OPENROUTER_KEY")
+        call("setting_reset", key="RED_LETTER_OPENROUTER_KEY", expected=False)
         assert docker("exec", DB, "psql", "-U", "postgres", "-d", "red_letter", "-At", "-c",
-                      "SELECT count(*) FROM admin_secrets WHERE value = '' AND key IN "
-                      "('RED_LETTER_GEMINI_KEY','RED_LETTER_OPENROUTER_KEY')").strip() == "2"
+                      "SELECT count(*) FROM admin_secrets WHERE value = '' AND key = "
+                      "'RED_LETTER_GEMINI_KEY'").strip() == "1"
         call("setting_reset", key="RED_LETTER_MODEL_PROFILE")
         call("setting_reset", key="RED_LETTER_MODEL_PAUSED")
         call("setting_reset", key="RED_LETTER_LAYOUT_STRATEGY")
