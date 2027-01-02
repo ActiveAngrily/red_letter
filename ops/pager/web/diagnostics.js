@@ -198,7 +198,12 @@ const assistantCurrent = () => qs('[data-pager-assistant]')
 const assistantRoot = root => root?.matches?.('[data-pager-assistant]') ? root : root?.querySelector?.('[data-pager-assistant]')
 const assistantReady = () => !!assistant.status?.authenticated
 const activeThread = () => assistant.threads.find(thread => thread.id === assistant.activeId)
-const titleFor = thread => thread.messages.find(message => message.role === 'user')?.text.replace(/\s+/g,' ').slice(0,64) || 'New conversation'
+function titleFor(thread) {
+  const text=thread.messages.find(message=>message.role==='user')?.text.replace(/\s+/g,' ').trim() || 'New conversation'
+  const end=text.length>64?text.lastIndexOf(' ',64):-1
+  const title=text.length>64?text.slice(0,end>32?end:64)+'…':text
+  return thread.branched?'Branch · '+title:title
+}
 function createThread(previous = {}) {
   if (assistant.threads.length >= 8) {
     const index = assistant.threads.findLastIndex(thread => !thread.busy && thread.id !== assistant.activeId)
@@ -268,19 +273,22 @@ const suggestions = [
 const arrowUp = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>'
 const arrowDown = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14m-6-6 6 6 6-6"/></svg>'
 const copyIcon = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>'
+const historyIcon = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 4v16m3-11h5m-5 4h5"/></svg>'
 const branchIcon = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 8v9m12-9a9 9 0 0 1-9 9H6"/></svg>'
 let paintedThread = null, paintedMessages = '', paintedHistory = ''
 
 export function renderAssistant() {
   return `<div class="pager-assistant" data-pager-assistant data-mode="dock">
-    <aside class="chat-history" aria-label="Conversation history">
-      <div class="chat-history-head"><h2>Conversations</h2><button type="button" class="chat-icon-button" data-new-thread aria-label="New conversation" title="New conversation">+</button></div>
+    <aside id="assistant-history" class="chat-history" aria-label="Conversation history">
+      <div class="chat-history-head"><h2>Chats</h2><button type="button" class="chat-icon-button chat-history-close" data-chat-history-close aria-label="Close conversations" title="Close conversations">×</button></div><button type="button" class="chat-new-conversation" data-new-thread aria-label="New conversation"><span aria-hidden="true">+</span> New chat</button>
       <div class="chat-history-list" data-chat-history></div>
       <div class="chat-history-foot">Session history · up to 8 chats</div>
     </aside>
     <div class="chat-main"><div class="sr-only" role="status" data-chat-announcement></div>
-      <div class="chat-toolbar"><div class="chat-heading"><span class="chat-workspace-label">Workspace assistant</span><strong data-chat-title>New conversation</strong></div><div class="chat-toolbar-actions"><button class="chat-icon-button" data-chat-history-toggle type="button" aria-label="Show conversations" aria-expanded="false" title="Conversations">${branchIcon}</button><button type="button" data-new-thread class="chat-icon-button" aria-label="New conversation" title="New conversation">+</button></div></div>
-      <div class="chat-context-bar"><span class="chat-context-label" data-assistant-page></span><button type="button" class="chat-connection" data-chat-status title="Refresh Codex sign-in status"><span class="chat-status-dot"></span><span data-chat-status-text>Checking Codex…</span></button></div>
+      <div class="chat-toolbar">
+        <div class="chat-heading"><strong data-chat-title>New conversation</strong><span class="chat-context-label" data-assistant-page></span></div>
+        <div class="chat-toolbar-actions"><button type="button" class="chat-connection" data-chat-status title="Refresh Codex sign-in status"><span class="chat-status-dot"></span><span data-chat-status-text>Checking Codex…</span></button><button class="chat-icon-button" data-chat-history-toggle type="button" aria-label="Show conversations" aria-expanded="false" aria-controls="assistant-history" title="Conversations">${historyIcon}</button><button type="button" data-new-thread class="chat-icon-button chat-toolbar-new" aria-label="New conversation" title="New conversation">+</button></div>
+      </div>
       <div class="chat-scroll-region"><div class="diagnostic-transcript" tabindex="0" aria-label="Chat conversation"><div class="chat-reading-column" data-chat-messages></div></div><button type="button" class="chat-jump" data-chat-jump hidden>${arrowDown} Latest</button></div>
       <div class="chat-composer-area"><div class="chat-composer-inner"><div data-chat-error class="chat-error" role="alert" hidden></div>
         <form class="diagnostic-compose chat-composer" data-chat-form><label class="sr-only" for="diagnostic-question">Ask Pager</label><textarea id="diagnostic-question" data-chat-input maxlength="1500" rows="1" placeholder="Ask about newsroom analytics…"></textarea><div class="chat-composer-actions"><span class="chat-model-label">Codex · ChatGPT</span><span data-chat-count class="chat-count" hidden></span><button type="submit" class="chat-send" aria-label="Send message" title="Send message (Enter)">${arrowUp}</button></div></form>
@@ -307,7 +315,8 @@ export function setAssistantMode(mode) {
 }
 function fitComposer(input) {
   input.style.height = 'auto'
-  input.style.height = Math.min(144, Math.max(44, input.scrollHeight)) + 'px'
+  const minimum=input.closest('[data-mode="dock"]')?36:44
+  input.style.height=Math.min(144,Math.max(minimum,input.scrollHeight))+'px'
 }
 function scrollToLatest(root, smooth=false) {
   const viewport = root.querySelector('.diagnostic-transcript')
@@ -324,7 +333,7 @@ function savePosition(root=assistantCurrent()) {
   thread.follow=viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<48
 }
 function threadHistory() {
-  return assistant.threads.map(thread => `<button type="button" class="chat-history-item" data-thread-id="${thread.id}" aria-current="${thread.id===assistant.activeId?'true':'false'}"><span>${escapeHTML(titleFor(thread))}</span>${thread.busy?'<i class="chat-history-busy" aria-label="Working"></i>':''}</button>`).join('')
+  return assistant.threads.map(thread => `<button type="button" class="chat-history-item" data-thread-id="${thread.id}" aria-current="${thread.id===assistant.activeId?'true':'false'}"><span title="${escapeHTML(titleFor(thread))}">${escapeHTML(titleFor(thread))}</span>${thread.busy?'<i class="chat-history-busy" aria-label="Working"></i>':''}</button>`).join('')
 }
 function messageMarkup(thread) {
   if (!thread.messages.length) return `<div class="chat-welcome"><div class="chat-welcome-mark" aria-hidden="true"></div><h2>What would you like to know?</h2><p>Explore your newsroom’s activity, investigate an edition, or uncover operational issues.</p><div class="chat-suggestions">${suggestions.map(([label,prompt],i)=>`<button type="button" data-suggestion="${i}"><strong>${label}</strong><span>${escapeHTML(prompt)}</span></button>`).join('')}</div></div>`
@@ -340,11 +349,13 @@ function paintAssistant(root=assistantCurrent(), force=false) {
   const history=threadHistory()
   if(history!==paintedHistory||force){root.querySelector('[data-chat-history]').innerHTML=history;paintedHistory=history}
   root.querySelector('[data-chat-title]').textContent=titleFor(thread)
-  root.querySelector('[data-assistant-page]').textContent=thread.slot?`Edition · ${date(thread.slot)}`:assistant.page==='Diagnostics'?'Selected edition':'Newsroom analytics'
+  root.querySelector('[data-assistant-page]').textContent=thread.slot?`Edition · ${new Intl.DateTimeFormat('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23',timeZone:'UTC',timeZoneName:'short'}).format(new Date(thread.slot))}`:assistant.page==='Diagnostics'?'Selected edition':'Newsroom analytics'
   const status=root.querySelector('[data-chat-status]')
   status.dataset.state=assistantReady()?'ready':assistant.statusLoading?'loading':'unavailable'
-  root.querySelector('[data-chat-status-text]').textContent=assistantReady()?'Connected':assistant.statusLoading?'Connecting…':'Sign-in required'
-  status.title=assistant.status?.message||'Refresh Codex connection status'
+  root.querySelector('[data-chat-status-text]').textContent=assistantReady()?'Connected':assistant.statusLoading?'Connecting…':assistant.statusError?'Session unavailable':'Sign-in required'
+  status.title=assistant.statusError||assistant.status?.message||'Refresh Codex connection status'
+  status.setAttribute('aria-label',assistantReady()?'Codex connected':assistant.statusLoading?'Connecting to Codex':assistant.statusError?'Session unavailable; refresh connection':'Codex sign-in required')
+  root.dataset.empty=String(!thread.messages.length)
   const key=JSON.stringify(thread.messages)
   if(paintedThread!==thread.id||key!==paintedMessages||force){
     const switched=paintedThread!==thread.id
@@ -413,13 +424,17 @@ export function bindAssistant(root) {
   root.addEventListener('keydown',event=>{if(event.key==='Escape'&&root.classList.contains('history-open')){event.stopPropagation();root.classList.remove('history-open');const toggle=root.querySelector('[data-chat-history-toggle]');toggle.setAttribute('aria-expanded','false');toggle.focus();return}if(event.target.matches('[data-chat-input]')&&event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();sendQuestion(event.target.value)}})
   root.addEventListener('submit',event=>{if(event.target.matches('[data-chat-form]')){event.preventDefault();sendQuestion(event.target.querySelector('[data-chat-input]').value)}})
   root.addEventListener('click',async event=>{
-    const target=event.target.closest('button');if(!target)return
+    const target=event.target.closest('button');
+    if(root.classList.contains('history-open')&&!event.target.closest('.chat-history,[data-chat-history-toggle]')){root.classList.remove('history-open');root.querySelector('[data-chat-history-toggle]').setAttribute('aria-expanded','false')}
+    if(!target)return
     const thread=activeThread()
     if(target.matches('[data-new-thread]')){
-      if(!thread.messages.length&&!thread.busy&&!thread.draft){root.querySelector('[data-chat-input]').focus();return}
-      savePosition(root);if(createThread()){paintAssistant(root,true);root.querySelector('[data-chat-input]').focus()}
+      if(!thread.messages.length&&!thread.busy&&!thread.draft){root.classList.remove('history-open');root.querySelector('[data-chat-history-toggle]').setAttribute('aria-expanded','false');root.querySelector('[data-chat-input]').focus();return}
+      savePosition(root);if(createThread()){root.classList.remove('history-open');root.querySelector('[data-chat-history-toggle]').setAttribute('aria-expanded','false');paintAssistant(root,true);root.querySelector('[data-chat-input]').focus()}
     }else if(target.matches('[data-thread-id]')){
       savePosition(root);assistant.activeId=Number(target.dataset.threadId);root.classList.remove('history-open');root.querySelector('[data-chat-history-toggle]').setAttribute('aria-expanded','false');paintAssistant(root,true)
+    }else if(target.matches('[data-chat-history-close]')){
+      root.classList.remove('history-open');const toggle=root.querySelector('[data-chat-history-toggle]');toggle.setAttribute('aria-expanded','false');toggle.focus()
     }else if(target.matches('[data-chat-history-toggle]')){
       const opened=root.classList.toggle('history-open');target.setAttribute('aria-expanded',String(opened))
     }else if(target.matches('[data-suggestion]')){
@@ -434,7 +449,7 @@ export function bindAssistant(root) {
         const fork=await api('/api/diagnostics/chat/checkpoint',{jobId:target.dataset.checkpoint})
         const messages=(fork.messages||[]).map((message,i)=>({role:message.role,text:message.text,jobId:oldMessages[i]?.text===message.text?oldMessages[i].jobId:undefined}))
         const prior=assistant.activeId
-        if(!createThread({sessionId:fork.sessionId,slot:fork.slot,messages}))thread.error='Conversation limit reached.'
+        if(!createThread({sessionId:fork.sessionId,slot:fork.slot,messages,branched:true}))thread.error='Conversation limit reached.'
         else if(prior!==thread.id)assistant.activeId=prior
       }catch(error){thread.error=error.message||'This checkpoint is unavailable.'}
       finally{thread.busy=false;thread.trace=[];paintAssistant(root,true)}

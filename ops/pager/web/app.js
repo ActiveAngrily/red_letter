@@ -91,10 +91,10 @@ function mountAssistant(container, mode) {
 }
 function showDock() {
   if(page==='Assistant')return;
-  assistantDock.hidden=false;mountAssistant(assistantContent,'dock');document.body.classList.add('assistant-open');assistantToggle.setAttribute('aria-expanded','true');assistantToggle.setAttribute('aria-label','Close assistant');
+  assistantDock.hidden=false;mountAssistant(assistantContent,'dock');document.body.classList.add('assistant-open');assistantToggle.setAttribute('aria-expanded','true');assistantToggle.setAttribute('aria-label','Close assistant');assistantToggle.title='Close assistant';
 }
 function openAssistant(){dockWanted=true;if(page==='Assistant'){location.hash='#'+encodeURIComponent(previousWorkspace);return;}showDock();}
-function hideDock(){assistantDock.hidden=true;document.body.classList.remove('assistant-open');assistantToggle.setAttribute('aria-expanded','false');assistantToggle.setAttribute('aria-label','Open assistant');}
+function hideDock(){assistantDock.hidden=true;document.body.classList.remove('assistant-open');assistantToggle.setAttribute('aria-expanded','false');assistantToggle.setAttribute('aria-label','Open assistant');assistantToggle.title='Open assistant';}
 function closeAssistant(){dockWanted=false;hideDock();assistantToggle.focus();}
 assistantToggle.onclick=()=>page==='Assistant'?openAssistant():assistantDock.hidden?openAssistant():closeAssistant();
 $('#assistant-close').onclick=closeAssistant;
@@ -198,7 +198,7 @@ function route() {
   if(page==='Assistant'&&oldPage&&oldPage!=='Assistant')previousWorkspace=oldPage;
   if(oldPage==='Assistant'&&assistantNode)assistantContent.append(assistantNode);
   document.body.classList.toggle('assistant-full',page==='Assistant');
-  if(page==='Assistant'){hideDock();assistantToggle.setAttribute('aria-label','Return to workspace with assistant panel');}
+  if(page==='Assistant'){hideDock();assistantToggle.setAttribute('aria-label','Return to workspace with assistant panel');assistantToggle.title='Return to workspace with assistant panel';}
   else if(assistantNode){setAssistantPage(page);if(dockWanted)showDock();else hideDock();}
   const section=sections.find(group=>group.pages.includes(page));
   $('#section-name').textContent=section.name;$('#breadcrumb-current').textContent=page;$('h1').textContent=page;
