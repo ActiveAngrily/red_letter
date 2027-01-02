@@ -274,6 +274,7 @@ def parser():
     web = groups.add_parser("web", help="Open the local Pager workspace")
     web.add_argument("--port", type=int, default=8765, help="Loopback port (0 selects an available port)")
     web.add_argument("--no-browser", action="store_true", help="Print the address without opening a browser")
+    web.add_argument("--write", action="store_true", help="Enable owner commands and newsroom administration in this private session")
     azure = groups.add_parser("azure")
     azure.add_argument("arguments", nargs=argparse.REMAINDER)
     for group, actions in {"vm": ("shell", "azure-shell"), "feed": ("list", "test", "due", "enable", "disable", "reset", "edit", "add"),
@@ -615,7 +616,7 @@ def main():
         return serve(
             lambda view: web_view_request(view, transport), args.port, not args.no_browser,
             transport=transport, workspace={"host": transport.host, "environment": args.env},
-            load_edition=lambda slot: transport.request("edition_explain", slot=slot),
+            load_edition=lambda slot: transport.request("edition_explain", slot=slot), owner=args.write,
         )
     if args.group is None:
         if not sys.stdin.isatty() or not sys.stdout.isatty():

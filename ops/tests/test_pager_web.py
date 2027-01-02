@@ -176,6 +176,18 @@ class PagerWebTests(unittest.TestCase):
         self.assertEqual((result["columns"], result["rows"]), (["n"], [[2]]))
         self.assertEqual(result["source"]["loaded"]["feed_reports"]["rows"], 2)
 
+    def test_owner_routes_require_launch_permission_and_authentication(self):
+        self.server.transport = Mock()
+        headers = {"Origin": f"http://127.0.0.1:{self.port}", "X-Pager-CSRF": self.server.csrf_token,
+                   "Content-Type": "application/json"}
+        request = json.dumps({"target": "azure", "command": "az login", "confirmed": True})
+        self.assertEqual(self.request("/api/terminal/start", "POST", headers, True, request)[0], 403)
+        self.server.owner = True
+        self.assertEqual(self.request("/api/terminal/start", "POST", headers, False, request)[0], 401)
+        with patch.object(self.server.terminal_jobs, "start", return_value={"id": "x" * 32}) as start:
+            self.assertEqual(self.request("/api/terminal/start", "POST", headers, True, request)[0], 200)
+            start.assert_called_once_with(self.server.transport, json.loads(request))
+
     def test_diagnostics_routes_use_only_typed_requests(self):
         service = Mock()
         service.report.return_value = {"slot": "example"}

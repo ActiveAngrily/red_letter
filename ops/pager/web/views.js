@@ -150,7 +150,7 @@ function view(title, description, metrics, sections) {
     <p class="view-description">${esc(description)}</p>
     ${metrics.length ? `<div class="metric-grid" data-metric-count="${metrics.length}">${metrics.map(m => metric(...m)).join('')}</div>` : ''}
     <div class="table-workspace">
-      <div class="data-panel-head"><div><h2 data-panel-title>${esc(first.title)}</h2><p>Read-only records</p></div></div>
+      <div class="data-panel-head"><div><h2 data-panel-title>${esc(first.title)}</h2><p>Read-only records</p></div>${title==='Sources'?'<a class="button-secondary admin-table-link" href="#Administration">Manage sources</a>':title==='Models'?'<a class="button-secondary admin-table-link" href="#Administration">Configure models</a>':''}</div>
       ${sections.length > 1 ? `<div class="table-tabs" role="tablist" aria-label="${esc(title)} tables">${sections.map((s,i) => {
         const id = title.toLowerCase() + '-' + s.id;
         return `<button type="button" id="${id}-tab" role="tab" aria-controls="${id}-panel" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}" data-table-tab="${s.id}" data-panel-title-text="${esc(s.title)}">${esc(s.title)}<span>${num(s.rows.length)}</span></button>`;

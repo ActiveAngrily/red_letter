@@ -1,4 +1,4 @@
-"""Bounded local SQL samples and read-only terminal commands for Pager.
+"""Bounded SQL samples and authenticated terminal commands for Pager.
 
 Database requests use the existing owner gateway's named, sanitized table views.
 SQL executes in a disposable in-memory SQLite connection on the user's machine.
@@ -8,6 +8,8 @@ import os
 import re
 import shlex
 import signal
+import secrets
+from threading import Event, Lock, Thread
 import sqlite3
 import subprocess
 import time
@@ -54,13 +56,71 @@ def sql_capabilities(transport):
     if not isinstance(available, list) or not all(isinstance(t, str) for t in available):
         raise RuntimeError("The server returned an invalid table list.")
     return {"tables": sorted(SQL_TABLES.intersection(available)), "dialect": "sqlite",
-            "rowLimit": ROW_LIMIT, "maxTables": MAX_TABLES, "resultLimit": RESULT_LIMIT}
+            "rowLimit": ROW_LIMIT, "maxTables": MAX_TABLES, "resultLimit": RESULT_LIMIT,
+            "functions": sorted(SQL_FUNCTIONS)}
 
 
 def _quote_identifier(name):
     if not isinstance(name, str) or not name or len(name) > 256 or "\x00" in name:
         raise RuntimeError("The server returned an invalid column name.")
     return '"' + name.replace('"', '""') + '"'
+
+
+def sql_schema(transport, table):
+    if table not in SQL_TABLES:
+        raise ValueError("Unknown or protected table.")
+    result = transport.request("table", table=table, limit=1, offset=0)
+    rows = result.get("rows") if isinstance(result, dict) else None
+    if not isinstance(rows, list) or len(rows) > 1 or not all(isinstance(row, dict) for row in rows):
+        raise RuntimeError("Invalid table schema response.")
+    columns = list(rows[0]) if rows else []
+    if len(columns) > 256:
+        raise ValueError("Too many columns.")
+    return {"table": table, "columns": columns}
+
+
+def lint_sql(request):
+    """Prepare against schema-only SQLite tables; never execute a user query."""
+    if not isinstance(request, dict) or set(request) != {"query", "schemas"}:
+        raise ValueError("Provide a query and schemas.")
+    query, schemas = request["query"], request["schemas"]
+    if not isinstance(query, str) or len(query) > MAX_QUERY or not isinstance(schemas, dict) or len(schemas) > MAX_TABLES:
+        raise ValueError("Invalid query or schema list.")
+    if not query.strip():
+        return {"valid": False, "message": "Enter a SELECT or WITH query."}
+    if "||" in query or not re.match(r"^\s*(select|with)\b", query, flags=re.IGNORECASE):
+        return {"valid": False, "message": "Enter one SQLite SELECT or WITH query."}
+    with closing(sqlite3.connect(":memory:")) as conn:
+        for table, columns in schemas.items():
+            if table not in SQL_TABLES or not isinstance(columns, list) or len(columns) > 256 or not all(isinstance(column, str) for column in columns):
+                raise ValueError("Invalid schema.")
+            names = ", ".join(_quote_identifier(column) for column in columns) or "__empty_sample__"
+            try:
+                conn.execute(f"CREATE TABLE {_quote_identifier(table)} ({names})")
+            except sqlite3.Error:
+                raise ValueError("Invalid schema columns.") from None
+        conn.execute("PRAGMA query_only=ON")
+        if hasattr(conn, "setlimit"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, MAX_QUERY + 32)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 60)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 20)
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VDBE_OP, 100000)
+        def authorize(action, first, second, database, trigger):
+            if action == sqlite3.SQLITE_SELECT:
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_READ and first in schemas:
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_FUNCTION and (second or "").lower() in SQL_FUNCTIONS:
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+        conn.set_authorizer(authorize)
+        try:
+            conn.execute("EXPLAIN " + query)
+            plan = [{"step": row[0], "parent": row[1], "operation": row[3]}
+                    for row in conn.execute("EXPLAIN QUERY PLAN " + query).fetchmany(40)]
+            return {"valid": True, "message": "SQL syntax and sampled schema validated.", "plan": plan}
+        except (sqlite3.Error, sqlite3.Warning, MemoryError) as error:
+            return {"valid": False, "message": str(error)[:200] or "SQL validation failed."}
 
 
 def _fetch_sample(transport, table):
@@ -239,8 +299,8 @@ SSH_COMMANDS = {
 }
 
 
-def terminal_capabilities():
-    return {"azure": True, "ssh": True, "remoteAzure": True,
+def terminal_capabilities(owner=False):
+    return {"azure": True, "ssh": True, "remoteAzure": True, "owner": owner,
             "azureCommands": ["az " + " ".join(path) for path in sorted(AZURE_PATHS)],
             "azureOptions": list(AZURE_FLAGS), "sshCommands": sorted(SSH_COMMANDS)}
 
@@ -278,7 +338,7 @@ def _clean_output(raw):
     return "".join(c for c in text if c in "\n\t" or c.isprintable())
 
 
-def _run_bounded(args, env=None):
+def _run_bounded(args, env=None, *, timeout=None, progress=None, cancel=None):
     # A selector drains both pipes concurrently and caps memory even for a
     # misbehaving subprocess. No stdin is available to command-line tools.
     import selectors
@@ -289,12 +349,16 @@ def _run_bounded(args, env=None):
         return {"stdout": "", "stderr": "The requested command is unavailable.", "exitCode": 127,
                 "truncated": False}
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
-    deadline, total, truncated, timed_out = time.monotonic() + COMMAND_TIMEOUT, 0, False, False
+    deadline, total, truncated, timed_out = time.monotonic() + (timeout or COMMAND_TIMEOUT), 0, False, False
+    cancelled = False
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ, "stdout")
             selector.register(process.stderr, selectors.EVENT_READ, "stderr")
             while selector.get_map():
+                if cancel is not None and cancel.is_set():
+                    cancelled = True
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
@@ -307,17 +371,28 @@ def _run_bounded(args, env=None):
                     room = MAX_COMMAND_OUTPUT - total
                     buffers[key.data].extend(data[:room])
                     total += min(room, len(data))
+                    if progress is not None:
+                        progress({name: _clean_output(buffer) for name, buffer in buffers.items()})
                     if len(data) > room:
                         truncated = True
                         break
                 if truncated:
                     break
-        if not timed_out and not truncated:
-            try:
-                code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-        if timed_out or truncated:
+        if not timed_out and not truncated and not cancelled:
+            while process.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    cancelled = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    process.wait(timeout=min(remaining, 0.5))
+                except subprocess.TimeoutExpired:
+                    pass
+            code = process.returncode
+        if timed_out or truncated or cancelled:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -327,13 +402,18 @@ def _run_bounded(args, env=None):
         process.stdout.close()
         process.stderr.close()
         if process.poll() is None:
-            process.kill()
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             process.wait()
     stderr = _clean_output(buffers["stderr"])
     if timed_out:
         stderr += "\nCommand timed out."
+    if cancelled:
+        stderr += "\nCommand cancelled."
     return {"stdout": _clean_output(buffers["stdout"]), "stderr": stderr,
-            "exitCode": 124 if timed_out else code, "truncated": truncated}
+            "exitCode": 130 if cancelled else 124 if timed_out else code, "truncated": truncated}
 
 
 def run_terminal(transport, request):
@@ -363,3 +443,128 @@ def run_terminal(transport, request):
     env = dict(os.environ)
     env.update(AZURE_ENV)
     return _run_bounded(argv, env=env)
+
+
+def owner_command(transport, request):
+    if not isinstance(request, dict) or set(request) != {"target", "command", "confirmed"} or request["confirmed"] is not True:
+        raise ValueError("Confirm the command before executing in owner mode.")
+    target, command = request["target"], request["command"]
+    if target not in ("azure", "remote-azure", "ssh") or not isinstance(command, str) or not command.strip() or len(command) > 4096 or any(ord(c) < 32 for c in command):
+        raise ValueError("Invalid command or target.")
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        raise ValueError("Invalid command quoting.") from None
+    if not words:
+        raise ValueError("Provide a command.")
+    if target == "ssh":
+        if words[0].startswith("-"):
+            raise ValueError("Begin with an SSH command name.")
+        argv = SSH_COMMANDS.get(" ".join(words), words)
+        return transport.ssh() + [shlex.join(argv)], None
+    if words[0] != "az":
+        raise ValueError("Start Azure CLI commands with az.")
+    env = dict(AZURE_ENV)
+    env["AZURE_CORE_DISABLE_CONFIRM_PROMPT"] = "false"
+    if words[:2] == ["az", "login"]:
+        # Keep the interactive subscription picker out of the pipe-based runner.
+        env["AZURE_CORE_LOGIN_EXPERIENCE_V2"] = "off"
+        if target == "remote-azure" and "--use-device-code" not in words:
+            words.append("--use-device-code")
+    if target == "remote-azure":
+        argv = ["env", *(f"{key}={value}" for key, value in env.items()), *words]
+        return transport.ssh() + [shlex.join(argv)], None
+    return words, {**os.environ, **env}
+
+
+class TerminalJobs:
+    """One owner command at a time, with bounded output held only in memory."""
+    def __init__(self):
+        self.lock = Lock()
+        self.job = None
+        self.thread = None
+        self.closed = False
+
+    def start(self, transport, request):
+        argv, env = owner_command(transport, request)
+        with self.lock:
+            if self.closed:
+                raise ValueError("The terminal session has stopped.")
+            if self.job and self.job["status"] == "running":
+                raise ValueError("A command is already running. Wait or cancel it.")
+            identifier = secrets.token_urlsafe(24)
+            cancel = Event()
+            job = {"id": identifier, "status": "running", "stdout": "", "stderr": "",
+                   "exitCode": None, "truncated": False, "cancel": cancel}
+            self.job = job
+
+        def progress(output):
+            with self.lock:
+                job.update(output)
+
+        def execute():
+            try:
+                result = _run_bounded(argv, env=env, timeout=600, progress=progress, cancel=cancel)
+            except Exception:
+                result = {"stdout": "", "stderr": "Command execution failed.", "exitCode": 1, "truncated": False}
+            with self.lock:
+                job.update(result, status="completed")
+
+        with self.lock:
+            if self.closed:
+                job["cancel"].set()
+                raise ValueError("The terminal session has stopped.")
+            self.thread = Thread(target=execute, daemon=True)
+            self.thread.start()
+        return {"id": identifier, "status": "running"}
+
+    def poll(self, identifier):
+        with self.lock:
+            if self.job is None or self.job["id"] != identifier:
+                raise ValueError("This command session is no longer available.")
+            return {key: value for key, value in self.job.items() if key != "cancel"}
+
+    def cancel(self, identifier):
+        with self.lock:
+            if self.job is None or self.job["id"] != identifier:
+                raise ValueError("This command session is no longer available.")
+            self.job["cancel"].set()
+            return {"cancelled": True}
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            if self.job:
+                self.job["cancel"].set()
+            thread = self.thread
+        if thread:
+            thread.join(timeout=5)
+
+
+# Browser administration uses the existing typed, audited SSH gateway.
+ADMIN_FEED_ACTIONS = frozenset(("feed_test", "feed_due", "feed_enable", "feed_disable", "feed_reset", "feed_save", "feed_create"))
+
+def admin_settings(transport):
+    return [row for row in transport.request("settings") if row.get("type") != "secret"]
+
+def run_admin(transport, request):
+    if not isinstance(request, dict) or set(request) != {"action", "params", "confirmed"} or request["confirmed"] is not True:
+        raise ValueError("Confirm the administration action.")
+    action, params = request["action"], request["params"]
+    if not isinstance(params, dict):
+        raise ValueError("Provide action parameters.")
+    if action in ADMIN_FEED_ACTIONS:
+        expected = {"id", "entry", "enabled"} if action in ("feed_save", "feed_create") else {"id"}
+        if set(params) != expected or not isinstance(params["id"], str):
+            raise ValueError("Invalid feed action parameters.")
+    elif action in ("setting_set", "setting_reset"):
+        if set(params) != ({"key", "value"} if action == "setting_set" else {"key"}):
+            raise ValueError("Invalid setting parameters.")
+        if params["key"] not in {row["key"] for row in admin_settings(transport)}:
+            raise ValueError("Unknown or protected setting. Use the native credential workflow.")
+    elif action in ("retry_job",):
+        if set(params) != {"id"} or not isinstance(params["id"], str):
+            raise ValueError("Provide a job ID.")
+    else:
+        raise ValueError("Unknown administration action.")
+    return transport.request(action, **params)

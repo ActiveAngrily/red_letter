@@ -8,7 +8,7 @@ const $ = selector => document.querySelector(selector);
 const root = $('#content');
 const sections = [
   {name: 'Workspace', pages: ['Overview']},
-  {name: 'Newsroom', pages: ['Pipeline','Sources','Editions','Models']},
+  {name: 'Newsroom', pages: ['Pipeline','Sources','Editions','Models','Administration']},
   {name: 'Data & compute', pages: ['SQL Editor','Terminal','Operations']},
   {name: 'Investigation', pages: ['Diagnostics','Assistant']}
 ];
@@ -70,7 +70,7 @@ function renderResource() {
   const host = workspace.host || 'Configured SSH host';
   $('#environment').textContent = environment;
   $('#resource-name').textContent = environment === 'SSH' ? 'Newsroom' : `${environment === 'prod' ? 'Production' : environment === 'staging' ? 'Staging' : environment} newsroom`;
-  $('#resource-menu').innerHTML = `<div class="menu-label">Connected workspace</div><a class="menu-option" href="#Operations">${icon('server',18)}<span class="option-text"><span class="option-title">Newsroom VPS</span><small>${esc(host)}</small></span>${icon('check',14)}</a><div class="menu-rule"></div><div class="menu-label">Resources</div><a class="menu-option" href="${href('SQL Editor')}">${icon('SQL Editor',18)}<span class="option-text"><span class="option-title">Newsroom data</span><small>SQL workspace</small></span>${icon('arrow',13)}</a><a class="menu-option" href="#Terminal">${icon('Terminal',18)}<span class="option-text"><span class="option-title">Azure CLI & SSH</span><small>Workstation and server</small></span>${icon('arrow',13)}</a><button class="menu-option" data-open-assistant>${icon('Chat',18)}<span class="option-text"><span class="option-title">Codex assistant</span><small>Newsroom analysis</small></span>${icon('arrow',13)}</button>`;
+  $('#resource-menu').innerHTML = `<div class="menu-label">${workspace.owner ? "Owner workspace" : "Workspace"}</div><a class="menu-option" href="#Operations">${icon('server',18)}<span class="option-text"><span class="option-title">Newsroom VPS</span><small>${esc(host)}</small></span>${icon('check',14)}</a><div class="menu-rule"></div><div class="menu-label">Resources</div><a class="menu-option" href="${href('SQL Editor')}">${icon('SQL Editor',18)}<span class="option-text"><span class="option-title">Newsroom data</span><small>SQL workspace</small></span>${icon('arrow',13)}</a><a class="menu-option" href="#Terminal">${icon('Terminal',18)}<span class="option-text"><span class="option-title">Azure CLI & SSH</span><small>Workstation and server</small></span>${icon('arrow',13)}</a><a class="menu-option" href="#Administration">${icon("Administration",18)}<span class="option-text"><span class="option-title">Administration</span><small>Configuration and source management</small></span>${icon("arrow",13)}</a><button class="menu-option" data-open-assistant>${icon('Chat',18)}<span class="option-text"><span class="option-title">Codex assistant</span><small>Newsroom analysis</small></span>${icon('arrow',13)}</button>`;
 }
 renderResource();
 const getJSON = path => window.pagerJSON(path, undefined, 'Unable to load data from Pager.');
@@ -118,7 +118,7 @@ function openSearch() {
   draw();input.focus();
 }
 $('#search').onclick=openSearch;
-$('#help').onclick=()=>openModal(`<div class="help-panel"><h2>Workspace shortcuts</h2><div class="shortcut-list"><div>Search workspace <span><kbd>⌘</kbd> <kbd>K</kbd></span></div><div>Toggle sidebar <span><kbd>⌘</kbd> <kbd>B</kbd></span></div><div>Refresh current data <kbd>R</kbd></div><div>Assistant <span>Top bar</span></div><div>Run SQL query <span><kbd>⌘</kbd> <kbd>↵</kbd></span></div><div>Close menu <kbd>Esc</kbd></div></div><div class="menu-rule"></div><p class="view-description">Pager connects over your local authenticated SSH workspace. Use the existing terminal interface to manage protected credentials.</p></div>`);
+$('#help').onclick=()=>openModal(`<div class="help-panel"><h2>Workspace shortcuts</h2><div class="shortcut-list"><div>Search workspace <span><kbd>⌘</kbd> <kbd>K</kbd></span></div><div>Toggle sidebar <span><kbd>⌘</kbd> <kbd>B</kbd></span></div><div>Refresh current data <kbd>R</kbd></div><div>Assistant <span>Top bar</span></div><div>Run SQL query <span><kbd>⌘</kbd> <kbd>↵</kbd></span></div><div>SQL suggestions <span><kbd>Ctrl</kbd> <kbd>Space</kbd></span></div><div>Format SQL <span><kbd>⌘</kbd> <kbd>⇧</kbd> <kbd>F</kbd></span></div><div>Close menu <kbd>Esc</kbd></div></div><div class="menu-rule"></div><p class="view-description">Pager connects over your local authenticated SSH workspace. Use the existing terminal interface to manage protected credentials.</p></div>`);
 palette.onclick=event=>{if(event.target===palette)palette.close();};
 document.addEventListener('keydown',event=>{
   const mod=event.metaKey||event.ctrlKey;
@@ -134,6 +134,7 @@ function setConnection(connected, timestamp) {
   $('#connection-label').textContent=connected?'SSH connected':'SSH gateway unavailable';
   $('#sync').textContent=timestamp?`Snapshot ${time(timestamp)}`: connected?'Ready':'Refresh to retry';
 }
+window.addEventListener("pager-ssh-connected",()=>setConnection(true,Date.now()));
 function displayData() {
   const value = source => cache.get(source)?.value;
   const operations = value('operations');
@@ -184,7 +185,7 @@ async function enrich(force=false) {
   }
 }
 function mountSpecial() {
-  if(['SQL Editor','Terminal'].includes(page)){
+  if(['SQL Editor','Terminal','Administration'].includes(page)){
     let node=specialPages.get(page);
     if(!node){
       node=document.createElement('div');node.innerHTML=renderTools(page,workspace);
@@ -225,7 +226,7 @@ function route() {
   document.title=`${page} · Pager`;
   for(const anchor of $('nav').querySelectorAll('a'))anchor.setAttribute('aria-current',anchor.dataset.page===page?'page':'false');
   if(matchMedia('(max-width:820px)').matches)document.body.classList.remove('fold');
-  const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal','Assistant'].includes(page);
+  const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal','Administration','Assistant'].includes(page);
   root.replaceChildren();
   if(page==='Assistant'){mountAssistant(root,'full');}
   else if(viewRoutes[page]){const record=cache.get(sourceFor(page));draw();if(!fresh(record))refresh(false);else if(needsAnalytics(page))enrich();}

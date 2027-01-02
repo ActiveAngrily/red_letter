@@ -25,7 +25,7 @@ VIEWS = {
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     **{"/" + name: (name, "text/javascript; charset=utf-8") for name in (
-        "app.js", "views.js", "icons.js", "overview.js", "tools.js", "diagnostics.js", "session.js")},
+        "app.js", "views.js", "icons.js", "overview.js", "tools.js", "diagnostics.js", "session.js", "sql_editor.js")},
     **{"/" + name: (name, "text/css; charset=utf-8") for name in (
         "style.css", "views.css", "tools.css", "diagnostics.css")},
     **{"/" + name: (name, "image/svg+xml") for name in ("pager-logo.svg", "pager-logo-dark.svg")},
@@ -38,20 +38,22 @@ CONTENT_SECURITY_POLICY = (
 )
 MAX_BODY = 16 * 1024
 POST_ROUTES = frozenset(("/api/sql", "/api/terminal", "/api/diagnostics/chat",
-                         "/api/diagnostics/chat/checkpoint"))
+                         "/api/diagnostics/chat/checkpoint", "/api/terminal/start", "/api/terminal/cancel", "/api/admin", "/api/sql/lint"))
 
 
 class PagerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, port, load_view, web_root=WEB_ROOT, *, transport=None, workspace=None, load_edition=None):
+    def __init__(self, port, load_view, web_root=WEB_ROOT, *, transport=None, workspace=None, load_edition=None, owner=False):
         if not 0 <= port <= 65535:
             raise ValueError("Port must be between 0 and 65535.")
         self.load_view = load_view
         self.web_root = Path(web_root).resolve()
         self.transport = transport
         self.workspace = workspace or {}
+        self.owner = owner
+        self.terminal_jobs = web_tools.TerminalJobs()
         self.diagnostics = web_diagnostics.DiagnosticsService(
             load_view, load_edition, (lambda slot: web_diagnostics.article_quality(transport, slot)) if transport else None)
         self.auth_token = secrets.token_urlsafe(32)
@@ -61,6 +63,11 @@ class PagerHTTPServer(ThreadingHTTPServer):
         self.terminal_slots = BoundedSemaphore(2)
         # Never accept a caller-supplied bind address.
         super().__init__(("127.0.0.1", port), PagerHandler)
+
+
+    def server_close(self):
+        self.terminal_jobs.close()
+        super().server_close()
 
 
 class PagerHandler(BaseHTTPRequestHandler):
@@ -188,11 +195,29 @@ class PagerHandler(BaseHTTPRequestHandler):
             self._json(200, {"data": {"csrfToken": self.server.csrf_token}})
             return
         if path.path == "/api/workspace":
-            data = {**self.server.workspace, "terminal": web_tools.terminal_capabilities(),
+            data = {**self.server.workspace, "terminal": web_tools.terminal_capabilities(self.server.owner),
+                    "owner": self.server.owner,
                     "sql": {"dialect": "sqlite", "rowLimit": web_tools.ROW_LIMIT,
                             "maxTables": web_tools.MAX_TABLES, "resultLimit": web_tools.RESULT_LIMIT,
                             "source": "sampled"}}
             self._json(200, {"data": data})
+            return
+        if path.path == "/api/admin/settings":
+            if self.server.transport is None:
+                self._json(503, {"error": "SSH transport is unavailable."})
+            else:
+                self._call(lambda: web_tools.admin_settings(self.server.transport), self.server.view_slots, remote=True)
+            return
+        terminal = re.fullmatch(r"/api/terminal/([A-Za-z0-9_-]{32})", path.path)
+        if terminal:
+            if not self.server.owner:
+                self._json(403, {"error": "Launch Pager with --write to use owner commands."})
+            else:
+                self._call(lambda: self.server.terminal_jobs.poll(terminal[1]))
+            return
+        schema = re.fullmatch(r"/api/sql/schema/([a-z_]{1,80})", path.path)
+        if schema and self.server.transport is not None:
+            self._call(lambda: web_tools.sql_schema(self.server.transport, schema[1]), self.server.view_slots, remote=True)
             return
         if path.path == "/api/sql/tables" and self.server.transport is not None:
             self._call(lambda: web_tools.sql_capabilities(self.server.transport), self.server.sql_slots, remote=True)
@@ -273,7 +298,26 @@ class PagerHandler(BaseHTTPRequestHandler):
         if path.path in ("/api/sql", "/api/terminal") and self.server.transport is None:
             self._json(503, {"error": "The workspace transport is unavailable."})
             return
-        if path.path == "/api/sql":
+        if path.path in ("/api/terminal/start", "/api/terminal/cancel", "/api/admin"):
+            if not self.server.owner:
+                self._json(403, {"error": "Launch Pager with --write to enable owner administration."})
+                return
+            if self.server.transport is None:
+                self._json(503, {"error": "SSH transport is unavailable."})
+                return
+            if path.path == "/api/terminal/start":
+                self._call(lambda: self.server.terminal_jobs.start(self.server.transport, body))
+            elif path.path == "/api/terminal/cancel":
+                if set(body) != {"id"} or not isinstance(body["id"], str):
+                    self._json(400, {"error": "Provide the command session ID."})
+                else:
+                    self._call(lambda: self.server.terminal_jobs.cancel(body["id"]))
+            else:
+                self._call(lambda: web_tools.run_admin(self.server.transport, body), self.server.terminal_slots)
+            return
+        if path.path == "/api/sql/lint":
+            self._call(lambda: web_tools.lint_sql(body), self.server.sql_slots)
+        elif path.path == "/api/sql":
             self._call(lambda: web_tools.run_sql(self.server.transport, body), self.server.sql_slots)
         elif path.path == "/api/terminal":
             self._call(lambda: web_tools.run_terminal(self.server.transport, body), self.server.terminal_slots)
@@ -295,11 +339,12 @@ class PagerHandler(BaseHTTPRequestHandler):
     do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_TRACE = do_CONNECT = _method_not_allowed
 
 
-def serve(load_view, port=8765, open_browser=True, *, transport=None, workspace=None, load_edition=None):
-    with PagerHTTPServer(port, load_view, transport=transport, workspace=workspace, load_edition=load_edition) as server:
+def serve(load_view, port=8765, open_browser=True, *, transport=None, workspace=None, load_edition=None, owner=False):
+    with PagerHTTPServer(port, load_view, transport=transport, workspace=workspace, load_edition=load_edition, owner=owner) as server:
         address = f"http://127.0.0.1:{server.server_address[1]}/#pager-key={server.auth_token}"
         print("Open the private launch link below. It grants access until Pager stops. Do not share it.", flush=True)
         print(address, flush=True)
+        print("Owner administration enabled." if owner else "Read-only workspace. Add --write for owner administration.", flush=True)
         print("Press Ctrl+C to stop.", flush=True)
         if open_browser:
             try:

@@ -19,6 +19,7 @@ function editionSummary(snapshot, analytics) {
     <div><h2>Latest edition plan</h2>${pill(plan.state)}<div class="edition-subtitle">${safe(date(plan.slot))}</div></div>
     <div><div class="edition-number">${number(capacity.approvedNew)} <small>/ ${number(capacity.requested)} fresh approved</small></div><div class="track" role="progressbar" aria-label="Fresh approved stories" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(progress)}"><span style="width:${progress}%"></span></div><div class="edition-subtitle">${number(capacity.shortfall)} shortfall · ${number(capacity.carried)} carryovers</div></div>
     <div class="edition-right">${link('Editions','Edition inventory')}${link('Diagnostics','Run diagnostics')}</div>
+    ${Array.isArray(capacity.desks)&&capacity.desks.length?`<div class="edition-desks" aria-label="Fresh approved by desk">${capacity.desks.map(desk=>`<a href="#Editions" class="desk-count" data-empty="${desk.approved===0}"><span>${safe(title(desk.section))}</span><strong>${number(desk.approved)}</strong></a>`).join('')}</div>`:''}
   </section>`;
 }
 

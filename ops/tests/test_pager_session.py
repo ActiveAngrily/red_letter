@@ -106,6 +106,30 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), context);
                                 text=True, capture_output=True, timeout=10, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_sql_editor_tokenization_format_and_completion(self):
+        script = r"""
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8').replace(
+  "import {escapeHTML} from './icons.js';",
+  "const escapeHTML = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');"
+);
+(async () => {
+  const {highlightSQL,formatSQL,completions} = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  const schemas = {newsroom_jobs:['id','state','reason']};
+  assert.match(highlightSQL("select '<script>' from newsroom_jobs",[]), /&lt;script&gt;/);
+  assert.equal(formatSQL("select id, 'select from' from newsroom_jobs where state = 'held'"),
+    "SELECT id, 'select from'\nFROM newsroom_jobs\nWHERE state = 'held'");
+  assert.equal(completions('SELCET',6,['newsroom_jobs'],schemas,[])[0].value,'SELECT');
+  assert.equal(completions('SELECT * FROM news',18,['newsroom_jobs'],schemas,[])[0].value,'newsroom_jobs');
+  assert.equal(completions('SELECT sta',10,['newsroom_jobs'],schemas,[])[0].value,'state');
+  assert.deepEqual(completions("SELECT 'sta",11,['newsroom_jobs'],schemas,[]),[]);
+})().catch(error => {console.error(error);process.exitCode=1;});
+"""
+        result = subprocess.run([NODE, "-e", script, str(ROOT / "ops/pager/web/sql_editor.js")],
+                                text=True, capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_browser_cache_and_navigation(self):
         result = subprocess.run([NODE, str(ROOT / "ops/tests/pager_browser.cjs"),
                                  str(ROOT / "ops/pager/web/app.js")],

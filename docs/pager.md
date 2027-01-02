@@ -84,6 +84,7 @@ the workspace's ordinary local URL after the capability is imported.
 
 ```sh
 red-letter-pager web --port 8765
+red-letter-pager web --write
 red-letter-pager web --port 0 --no-browser
 red-letter-pager --env staging web --port 0
 ```
@@ -98,8 +99,9 @@ local process with Ctrl+C; launch again to create a new private session.
 | --- | --- |
 | Overview | Edition capacity, hourly newsroom activity, polling health and issues |
 | Pipeline, Sources, Editions, Models, Operations | Sortable, filterable tables with paging and expandable record details |
-| SQL Editor | Query up to six named table samples (100 rows per table) in read-only, in-memory SQLite; filter and download results and restore recent queries |
-| Terminal | Allowlisted read-only Azure CLI and SSH commands with bounded output and timeouts |
+| SQL Editor | Read-only SQLite samples, schema explorer, syntax highlighting, live SQL validation, keyword and column autocomplete, formatting, selected-statement execution, multiple query tabs, schema-only query plan, query history and CSV export |
+| Terminal | Read-only inspection or explicitly enabled owner command execution with streamed output, Azure sign-in and cancellation |
+| Administration | Search and edit non-secret settings; manage, test and poll sources; retry held jobs through the existing audited gateway |
 | Diagnostics | Select an edition and inspect recorded capacity, desk coverage, assignment and evidence holds, and available article-quality metrics |
 | Assistant | Open the persistent right-hand panel from any page to ask the locally authenticated Codex CLI about newsroom analytics; restore a completed turn as a new conversation |
 
@@ -110,8 +112,20 @@ this workspace. A live SQL endpoint would require a separate restricted
 PostgreSQL login and deployment of the corresponding gateway service. The
 protected production credential store remains enabled.
 
-The terminal command runner uses the existing workstation Azure CLI or the
-specified SSH host. For interactive administrative work, use the native shell.
+Launch with `red-letter-pager web --write` to authorize owner administration for the
+private browser session. Commands are confirmed before execution and use the
+workstation's Azure identity or the owner SSH connection. The Terminal has a Sign in
+to Azure action. Workstation sign-in can open the browser. VPS sign-in streams a
+device code and is subject to the organization's Azure authentication policies.
+The runner bounds output and command duration and retains the current output in
+memory. Cancel stops the local command process. For a remote command, check the
+actual resource state after cancellation. Use the native shell for password
+prompts, interactive programs and credential rotation.
+
+The SQL editor supports Ctrl+Space for completions, Cmd/Ctrl+Shift+F for
+formatting, Cmd/Ctrl+Enter for execution and Cmd/Ctrl+Shift+Enter for a
+selected statement. Validation prepares SQL against empty schema-only tables
+without executing queries or fetching table data on each keystroke.
 
 ```sh
 red-letter-pager vm shell

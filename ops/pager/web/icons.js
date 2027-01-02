@@ -4,6 +4,7 @@ const symbols = {
   Sources:'M3 5a16 16 0 0 1 16 16 M3 11a10 10 0 0 1 10 10 M6 19a2 2 0 1 1-4 0 2 2 0 0 1 4 0',
   Editions:'M5 4h16v15q0 2-2 2H5q-3 0-3-3V8h3v10q0 3-2 2 M9 8h8 M9 12h8 M9 16h5',
   Models:'M12 2l9 5v10l-9 5-9-5V7z M3 7l9 5 9-5 M12 12v10',
+  Administration:'M4 7h16 M4 12h16 M4 17h16 M9 5v4 M15 10v4 M8 15v4',
   Operations:'M2 4h20v6H2z M2 14h20v6H2z M6 7h1 M6 17h1',
   'SQL Editor':'M3 6c0-2 4-4 9-4s9 2 9 4-4 4-9 4-9-2-9-4z M3 6v6c0 2 4 4 9 4s9-2 9-4V6 M3 12v6c0 2 4 4 9 4s9-2 9-4v-6',
   'Terminal':'M3 4h18v16H3z M6 8l4 4-4 4 M13 16h5',

@@ -1,6 +1,12 @@
 // The launch capability travels in the URL fragment, which HTTP never sends.
 // Keep it scoped to this browser tab and remove it from the visible address.
 (() => {
+  if (typeof document !== 'undefined' && typeof matchMedia === 'function') {
+    let theme = 'system';
+    try { theme = localStorage.getItem('pager-theme') || 'system'; } catch {}
+    document.documentElement.dataset.theme = theme === 'dark' ||
+      (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+  }
   const storageKey = 'pager.launchCapability'
   let capability = null
   let csrfRequest = null

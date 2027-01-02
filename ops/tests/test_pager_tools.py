@@ -105,6 +105,28 @@ class SqlTests(unittest.TestCase):
                 web_tools.run_sql(self.transport, request)
         self.assertEqual(self.transport.calls, [])
 
+    def test_linter_validates_sql_without_executing_or_fetching_data(self):
+        schemas = {"feed_reports": ["id", "category"], "feed_health": ["id", "status"]}
+        for query in ("SELECT id FROM feed_reports", "SELECT r.id FROM feed_reports r JOIN feed_health h ON h.id=r.id",
+                      "WITH r AS (SELECT id FROM feed_reports) SELECT * FROM r"):
+            with self.subTest(query=query):
+                self.assertTrue(web_tools.lint_sql({"query": query, "schemas": schemas})["valid"])
+        for query in ("SELEC id FROM feed_reports", "SELECT missing FROM feed_reports",
+                      "SELECT * FROM unavailable", "DELETE FROM feed_reports",
+                      "SELECT id FROM feed_reports; DELETE FROM feed_reports",
+                      "WITH r AS (SELECT id FROM feed_reports) DELETE FROM feed_reports",
+                      "SELECT load_extension('/tmp/fixture')"):
+            with self.subTest(query=query):
+                self.assertFalse(web_tools.lint_sql({"query": query, "schemas": schemas})["valid"])
+        self.assertEqual(self.transport.calls, [])
+
+    def test_schema_returns_only_column_names(self):
+        schema = web_tools.sql_schema(self.transport, "feed_reports")
+        self.assertEqual(schema, {"table": "feed_reports", "columns": ["id", "category", "metadata"]})
+        self.assertEqual(self.transport.calls, [("table", {"table": "feed_reports", "limit": 1, "offset": 0})])
+        with self.assertRaises(ValueError):
+            web_tools.sql_schema(self.transport, "admin_secrets")
+
     def test_connection_is_closed_if_json_connection_cannot_open(self):
         connection = Mock()
         with patch.object(web_tools.sqlite3, "connect", side_effect=[connection, web_tools.sqlite3.OperationalError("failed")]):
@@ -149,6 +171,53 @@ class TerminalTests(unittest.TestCase):
                 with self.subTest(command=command), self.assertRaises(ValueError):
                     web_tools.run_terminal(self.transport, {"target": target, "command": command})
             run.assert_not_called()
+
+    def test_owner_commands_require_confirmation_and_use_quoted_arguments(self):
+        request = {"target": "remote-azure", "command": "az login", "confirmed": True}
+        argv, env = web_tools.owner_command(self.transport, request)
+        self.assertEqual(argv[:3], self.transport.ssh())
+        self.assertTrue(argv[-1].endswith("az login --use-device-code"))
+        self.assertIn("AZURE_CORE_LOGIN_EXPERIENCE_V2=off", argv[-1])
+        self.assertIsNone(env)
+        with self.assertRaises(ValueError):
+            web_tools.owner_command(self.transport, {**request, "confirmed": False})
+        local, _ = web_tools.owner_command(self.transport,
+            {"target": "azure", "command": "az account set --subscription 'My subscription'", "confirmed": True})
+        self.assertEqual(local, ["az", "account", "set", "--subscription", "My subscription"])
+        remote, _ = web_tools.owner_command(self.transport,
+            {"target": "ssh", "command": "echo 'hello;world'", "confirmed": True})
+        self.assertEqual(remote[-1], "echo 'hello;world'")
+
+    def test_owner_actions_reuse_gateway_and_exclude_protected_settings(self):
+        transport = Mock()
+        transport.request.side_effect = lambda action, **params: (
+            [{"key": "target", "type": "integer"}, {"key": "secret", "type": "secret"}]
+            if action == "settings" else {"ok": True})
+        self.assertEqual(web_tools.admin_settings(transport), [{"key": "target", "type": "integer"}])
+        self.assertEqual(web_tools.run_admin(transport,
+            {"action": "setting_set", "params": {"key": "target", "value": 100}, "confirmed": True}), {"ok": True})
+        transport.request.assert_called_with("setting_set", key="target", value=100)
+        with self.assertRaises(ValueError):
+            web_tools.run_admin(transport, {"action": "setting_set", "params": {"key": "secret", "value": "fixture"}, "confirmed": True})
+
+    def test_owner_run_streams_output_and_can_be_cancelled(self):
+        import time
+        jobs = web_tools.TerminalJobs()
+        self.addCleanup(jobs.close)
+        with patch.object(web_tools, "owner_command", return_value=(
+            [sys.executable, "-u", "-c", "import time; print('ready', flush=True); time.sleep(10)"], None)):
+            job = jobs.start(self.transport, {})
+        for _ in range(40):
+            if "ready" in jobs.poll(job["id"])["stdout"]:
+                break
+            time.sleep(.05)
+        self.assertIn("ready", jobs.poll(job["id"])["stdout"])
+        jobs.cancel(job["id"])
+        for _ in range(40):
+            if jobs.poll(job["id"])["status"] == "completed":
+                break
+            time.sleep(.05)
+        self.assertEqual(jobs.poll(job["id"])["exitCode"], 130)
 
     def test_subprocess_output_and_time_are_bounded(self):
         with patch.object(web_tools, "MAX_COMMAND_OUTPUT", 64):
