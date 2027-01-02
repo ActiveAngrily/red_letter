@@ -1,5 +1,6 @@
 // Read-only tables. Every value received from the server is escaped before it enters markup.
 import { icon, escapeHTML as esc } from './icons.js';
+import { badge, mountMoreTabs, pruneComponents } from './ui.js';
 const arr = value => Array.isArray(value) ? value : [];
 const obj = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 const human = value => String(value ?? '').replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -95,7 +96,7 @@ function cell(row, column, index, id) {
     }</span></button></td>`;
   }
   if (column.kind === 'state') {
-    return `<td${attr}><span class="status-pill" data-tone="${tone(value)}">${esc(stateName(value))}</span></td>`;
+    return `<td${attr}>${badge(stateName(value),tone(value))}</td>`;
   }
   const classes = ['number','bytes','duration','ms','seconds'].includes(column.kind) ? ' class="numeric-cell"' : '';
   const title = column.kind === 'date' && !missing(value) ? ` title="${esc(value)}"` : '';
@@ -119,7 +120,7 @@ function tablePanel(view, s, active) {
     const filterText = s.filters.map(f => f.format(get(row,f.key)));
     const search = [JSON.stringify(row), ...visibleText, ...filterText].join(' ').toLowerCase();
     const filterAttrs = s.filters.map((f,j) => ` data-filter-${j}="${esc(get(row,f.key) ?? '')}"`).join('');
-    return `<tr data-table-row data-index="${i}" data-search="${esc(search)}" data-record="${esc(JSON.stringify(row))}"${filterAttrs}${i >= 10 ? ' hidden' : ''}>
+    return `<tr data-table-row data-index="${i}" data-search="${esc(search)}" data-record="${esc(JSON.stringify(row))}"${filterAttrs}${i >= 15 ? ' hidden' : ''}>
       ${s.columns.map((c,j) => cell(row,c,j,detailId)).join('')}</tr>
       <tr class="detail-row" id="${detailId}" hidden><td colspan="${s.columns.length}"></td></tr>`;
   }).join('');
@@ -127,16 +128,18 @@ function tablePanel(view, s, active) {
   return `<section class="data-panel" id="${id}-panel" role="tabpanel" aria-labelledby="${id}-tab" data-table-panel${active ? '' : ' hidden'}>
     <div class="table-tools">
       <label class="table-search">${icon('search')}<span class="sr-only">Search ${esc(s.title)}</span>
-        <input type="search" data-table-search placeholder="Search ${esc(s.title.toLowerCase())}"></label>${filters}
+        <input type="search" data-table-search placeholder="Search ${esc(s.title.toLowerCase())}"></label>
+      ${s.id==='registry'?`<div class="quick-filters" role="group" aria-label="Source health">${[['','All'],['ok','Healthy'],['error','Errors'],['disabled','Disabled']].map(([value,label])=>`<button class="button-quiet" data-health-filter="${value}" aria-pressed="${value===''}">${label}</button>`).join('')}</div>`:''}
+      <div class="table-options">${filters}</div>
     </div>
     <div class="table-scroll"><table class="data-table">
       <thead><tr>${s.columns.map((c,i) => `<th scope="col" aria-sort="none"${['number','bytes','duration','ms','seconds'].includes(c.kind) ? ' class="numeric-heading"' : ''}><button type="button" data-sort="${i}">${esc(c.title)}${icon('sort')}</button></th>`).join('')}</tr></thead>
       <tbody>${rows}<tr class="table-empty"${count ? ' hidden' : ''}><td colspan="${s.columns.length}">No records available.</td></tr></tbody>
     </table></div>
-    <div class="table-footer"><span data-table-count aria-live="polite">${count ? `1–${Math.min(10,count)} of ${num(count)} records` : '0 records'}</span>
-      <div class="table-pagination"><label>Rows <select data-page-size aria-label="Rows per page"><option value="10">10</option><option value="25">25</option><option value="50">50</option></select></label>
+    <div class="table-footer"><span data-table-count aria-live="polite">${count ? `1–${Math.min(15,count)} of ${num(count)} records` : '0 records'}</span>
+      <div class="table-pagination"><label>Rows <select data-page-size aria-label="Rows per page"><option value="10">10</option><option value="15" selected>15</option><option value="25">25</option><option value="50">50</option></select></label>
       <button type="button" data-page-prev disabled aria-label="Previous page">${icon('left')}</button>
-      <span data-page-number>1 / ${Math.max(1,Math.ceil(count/10))}</span>
+      <span data-page-number>1 / ${Math.max(1,Math.ceil(count/15))}</span>
       <button type="button" data-page-next${count <= 10 ? ' disabled' : ''} aria-label="Next page">${icon('right')}</button></div>
     </div>
   </section>`;
@@ -146,23 +149,28 @@ function metric(title, value, note = '') {
 }
 function view(title, description, metrics, sections) {
   const first = sections[0];
+  const primary = sections.slice(0,3);
+  const more = sections.slice(3).map(s=>({value:s.id,label:s.title,count:s.rows.length}));
+  const action = title==='Sources'?'<a class="button-secondary admin-table-link" href="#Feed%20management">Manage feeds</a>':title==='Models'?'<a class="button-secondary admin-table-link" href="#Administration">Configure models</a>':'';
+  const windowText = description.match(/over the last [\d,]+ hours/)?.[0];
   return `<div class="secondary-view">
-    <p class="view-description">${esc(description)}</p>
     ${metrics.length ? `<div class="metric-grid" data-metric-count="${metrics.length}">${metrics.map(m => metric(...m)).join('')}</div>` : ''}
     <div class="table-workspace">
-      <div class="data-panel-head"><div><h2 data-panel-title>${esc(first.title)}</h2><p>Read-only records</p></div>${title==='Sources'?'<a class="button-secondary admin-table-link" href="#Administration">Manage sources</a>':title==='Models'?'<a class="button-secondary admin-table-link" href="#Administration">Configure models</a>':''}</div>
-      ${sections.length > 1 ? `<div class="table-tabs" role="tablist" aria-label="${esc(title)} tables">${sections.map((s,i) => {
+      <div class="data-panel-head" ${sections.length>1?'hidden':''}>
+        <div><h2 data-panel-title>${esc(first.title)}</h2></div>${action}
+      </div>
+      ${sections.length > 1 ? `<div class="table-tabs" role="tablist" aria-label="${esc(title)} records">${sections.map((s,i) => {
         const id = title.toLowerCase() + '-' + s.id;
-        return `<button type="button" id="${id}-tab" role="tab" aria-controls="${id}-panel" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}" data-table-tab="${s.id}" data-panel-title-text="${esc(s.title)}">${esc(s.title)}<span>${num(s.rows.length)}</span></button>`;
-      }).join('')}</div>` : ''}
+        return `<button type="button" id="${id}-tab" role="tab" aria-controls="${id}-panel" aria-selected="${i===0}" tabindex="${i===0?0:-1}" data-table-tab="${s.id}" data-panel-title-text="${esc(s.title)}"${primary.includes(s)?'':' hidden data-extra-tab'}>${esc(s.title)}<span>${num(s.rows.length)}</span></button>`;
+      }).join('')}${more.length?`<div class="table-more" data-more-tabs="${esc(JSON.stringify(more))}"></div>`:''}${windowText?`<span class="table-window">${esc(windowText.replace('over the last','Last'))}</span>`:''}${title==='Models'?action:''}</div>` : ''}
       ${sections.map((s,i) => {
-        // A single table has a heading in the workspace and no tab list.
-        const panel = tablePanel(title,s,i === 0);
-        return sections.length === 1 ? panel.replace('role="tabpanel" aria-labelledby="'+title.toLowerCase()+'-'+s.id+'-tab"', 'role="region" aria-label="'+esc(s.title)+'"') : panel;
+        const panel = tablePanel(title,s,i===0);
+        return sections.length===1?panel.replace('role="tabpanel" aria-labelledby="'+title.toLowerCase()+'-'+s.id+'-tab"', 'role="region" aria-label="'+esc(s.title)+'"'):panel;
       }).join('')}
     </div>
   </div>`;
 }
+
 const healthState = f => f.enabled === false ? 'disabled' : obj(f.health).state || 'unpolled';
 const evidence = f => f.body_retrieval_allowed && f.body_model_allowed && f.article_evidence_allowed
   ? 'Full evidence' : f.feed_brief_allowed ? 'Brief only' : 'Discovery only';
@@ -176,7 +184,7 @@ function sources(data) {
     col('Last success',r => obj(r.health).succeeded_at,'date')
   ], [filter('Health',healthState,stateName), filter('Section','section',human), filter('Evidence access',evidence)]);
   return view('Sources','Publisher registry, evidence permissions and polling health.',[
-    ['Registered sources',feeds.length], ['Enabled',enabled.length],
+    ['Sources',feeds.length],
     ['Healthy',enabled.filter(f => healthState(f) === 'ok').length],
     ['Errors',enabled.filter(f => healthState(f) === 'error').length]
   ],[sourceTable]);
@@ -248,9 +256,11 @@ function pipeline(data) {
   if (Array.isArray(a.feedClaims)) sections.push(section('claims','Feed claims',a.feedClaims,[
     col('Outcome','outcome','state'), col('Attempts','attempts','number'), col('Latest','latest','date')
   ],[filter('Outcome','outcome',stateName)]));
+  const priority=['stages','jobs','holds'];
+  sections.sort((a,b)=>(priority.indexOf(a.id)<0?99:priority.indexOf(a.id))-(priority.indexOf(b.id)<0?99:priority.indexOf(b.id)));
   return view('Pipeline',`Stage activity and work queues${a.windowHours ? ' over the last '+num(a.windowHours)+' hours' : ''}.`,[
-    ['Stage groups',stages.length], ['Open over 1 hour',a.runsOpenOverOneHour ?? obj(a.leases).stale_runs],
-    ['Recent stage problems',Array.isArray(a.recentStageProblems) ? problems.length : null]
+    ['Stage runs',stages.reduce((n,r)=>n+(Number(r.runs)||0),0)], ['Failed runs',stages.filter(r=>r.outcome==='failed').reduce((n,r)=>n+(Number(r.runs)||0),0)],
+    ['Deferred runs',stages.filter(r=>r.outcome==='deferred').reduce((n,r)=>n+(Number(r.runs)||0),0)]
   ],sections);
 }
 function models(data) {
@@ -272,9 +282,11 @@ function models(data) {
   if (Array.isArray(a.httpStatuses)) sections.push(section('http','HTTP responses',a.httpStatuses,[
     col('Role','role','label',{sub:'model'}), col('HTTP status','http_status','number'), col('Calls','calls','number')
   ],[filter('Role','role',human),filter('Model','model')]));
+  const priority=['quotas','usage','deferrals'];
+  sections.sort((a,b)=>(priority.indexOf(a.id)<0?99:priority.indexOf(a.id))-(priority.indexOf(b.id)<0?99:priority.indexOf(b.id)));
   return view('Models',`Model usage, quotas and provider deferrals${a.windowHours ? ' over the last '+num(a.windowHours)+' hours' : ''}.`,[
-    ['Calls in window',calls.reduce((n,r) => n+(Number(r.calls)||0),0)], ['Usage groups',calls.length],
-    ['Deferral groups',Array.isArray(a.modelDeferrals) ? deferrals.length : null]
+    ['Calls in window',calls.reduce((n,r) => n+(Number(r.calls)||0),0)], ['Accepted decisions',calls.reduce((n,r)=>n+(Number(r.accepted_decisions)||0),0)],
+    ['Deferrals',Array.isArray(a.modelDeferrals) ? deferrals.reduce((n,r)=>n+(Number(r.attempts)||0),0) : null]
   ],sections);
 }
 function operations(data) {
@@ -308,10 +320,12 @@ function operations(data) {
       col('Attempts','attempts','number'), col('Requested','requested_at','date'), col('Finished','finished_at','date')
     ],[filter('Kind','kind',human),filter('State','state',stateName)])
   ];
+  const priority=['services','host','issues'];
+  sections.sort((a,b)=>(priority.indexOf(a.id)<0?99:priority.indexOf(a.id))-(priority.indexOf(b.id)<0?99:priority.indexOf(b.id)));
   return view('Operations','Host health, database diagnostics, releases and recent administrative operations.',[
     ['Diagnostic issues',Array.isArray(a.issues) ? issues.length : null],
     ['Ingress status',host.ingressStatus], ['Backup age',duration(obj(host.backup).latestAgeSeconds)],
-    ['Services',Object.keys(services).length]
+    ['Service failures',Object.values(services).filter(value=>['failed','failure','error','exit-code','inactive'].includes(value)).length]
   ],sections);
 }
 const renderers = {Sources:sources, Editions:editions, Pipeline:pipeline, Models:models, Operations:operations};
@@ -323,7 +337,7 @@ export function renderView(page, data = {}) {
 const bound = new WeakSet();
 const states = new WeakMap();
 function stateFor(panel) {
-  if (!states.has(panel)) states.set(panel, {page:1, size:10, sort:-1, direction:1});
+  if (!states.has(panel)) states.set(panel, {page:1, size:15, sort:-1, direction:1});
   return states.get(panel);
 }
 function update(panel, resetPage = false) {
@@ -369,12 +383,26 @@ function update(panel, resetPage = false) {
   panel.querySelector('[data-page-number]').textContent = `${state.page} / ${pages}`;
   panel.querySelector('[data-page-prev]').disabled = state.page <= 1;
   panel.querySelector('[data-page-next]').disabled = state.page >= pages;
+  for(const button of panel.querySelectorAll('[data-health-filter]'))button.setAttribute('aria-pressed',String(button.dataset.healthFilter===(filters[0]||'')));
   const badge = panel.querySelector('[data-filter-badge]');
   if (badge) {
     const count = filters.filter(Boolean).length;
     badge.hidden = !count;
     badge.textContent = String(count);
   }
+}
+function moreMenu(workspace, selected='') {
+  const element=workspace.querySelector('[data-more-tabs]');
+  if(!element)return;
+  const items=JSON.parse(element.dataset.moreTabs);
+  mountMoreTabs(element,items,selected,value=>{
+    const button=[...workspace.querySelectorAll('[data-table-tab]')].find(item=>item.dataset.tableTab===value);
+    if(button)selectTab(button);
+  });
+}
+export function mountViewComponents(root) {
+  pruneComponents();
+  root.querySelectorAll('.table-workspace').forEach(workspace=>moreMenu(workspace,workspace.querySelector('[data-table-tab][aria-selected="true"]')?.dataset.tableTab));
 }
 function selectTab(tab, focus = false) {
   const workspace = tab.closest('.table-workspace');
@@ -387,7 +415,8 @@ function selectTab(tab, focus = false) {
     workspace.querySelector('#'+button.getAttribute('aria-controls')).hidden = !selected;
   });
   workspace.querySelectorAll('.filter-menu[open]').forEach(menu => { menu.open = false; });
-  if (focus) tab.focus();
+  moreMenu(workspace,tab.dataset.tableTab);
+  if (focus&&!tab.hidden) tab.focus();
 }
 export function bindViews(root) {
   if (!root || bound.has(root)) return;
@@ -410,6 +439,8 @@ export function bindViews(root) {
     if (tab) { selectTab(tab); return; }
     const panel = target.closest('[data-table-panel]');
     if (!panel) return;
+    const health = target.closest('[data-health-filter]');
+    if(health){panel.querySelector('[data-column-filter="0"]').value=health.dataset.healthFilter;update(panel,true);return;}
     const state = stateFor(panel);
     const sort = target.closest('[data-sort]');
     if (sort) {

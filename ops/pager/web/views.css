@@ -435,3 +435,30 @@
   .table-tabs { padding: 0 6px; }
   .table-search { width: 100%; }
 }
+
+/* Dense record workspaces with fewer exposed destinations. */
+.secondary-view .metric-grid { border-radius:8px;margin-bottom:12px; }
+.secondary-view .metric-card { padding:10px 15px;gap:5px; }
+.secondary-view .metric-value { font-size:23px;letter-spacing:-.65px; }
+.table-workspace { border-radius:9px; }
+.secondary-view .data-panel-head { padding:13px 16px 10px; }
+.secondary-view .data-panel-head h2 { font-size:15px; }
+.secondary-view .data-panel-head p { margin-top:1px;font-size:11px; }
+.table-tabs { padding:0 13px;gap:8px;align-items:center; }
+.secondary-view .table-tabs button[data-table-tab] { padding:8px 6px 10px;font-size:13px;min-height:37px; }
+.table-tabs .table-more { display:flex;align-items:center;margin-left:auto;min-width:0; }
+.secondary-view .table-tabs button.pager-more-trigger { padding:5px 8px;min-height:30px;border-radius:5px; }
+.secondary-view .table-tabs button[data-table-tab][aria-selected=true] { color:var(--text);box-shadow:inset 0 -2px var(--accent); }
+.table-tabs button[data-table-tab][aria-selected=true] span { background:var(--hover);color:var(--text); }
+.table-tools { min-height:52px;padding:9px 15px;justify-content:flex-start;gap:9px; }
+.table-tools .table-search { width:min(290px,100%); }
+.table-options { margin-left:auto;display:flex;align-items:center; }
+.quick-filters { display:flex;gap:3px;border:1px solid var(--line);background:var(--surface-subtle);border-radius:6px;padding:2px; }
+.quick-filters button { font-size:11px;padding:4px 9px;min-height:28px;border-radius:4px;white-space:nowrap; }
+.quick-filters button[aria-pressed=true] { color:var(--text);background:var(--surface);box-shadow:0 0 0 1px var(--line); }
+.secondary-view .data-panel .table-scroll { max-height:calc(100dvh - 355px);min-height:150px;overflow:auto; }
+.secondary-view .data-panel .data-table th { position:sticky;top:0;z-index:2;background:var(--surface-subtle); }
+.secondary-view .data-table td { padding-top:9px;padding-bottom:9px; }
+.secondary-view .status-pill { font-size:11px; }
+.secondary-view .table-footer { min-height:45px; }
+@media(max-width:740px){.table-tools{flex-wrap:wrap}.quick-filters{overflow:auto;max-width:100%}.table-options{margin-left:0}.secondary-view .data-panel .table-scroll{max-height:500px}.secondary-view .table-tabs{overflow:auto}.table-tabs .table-more{margin-left:0;flex:none}}

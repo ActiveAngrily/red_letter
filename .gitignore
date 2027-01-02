@@ -8,3 +8,5 @@ __pycache__/
 /backend/target/
 
 /backend/.local-models/
+
+/ops/pager/ui/node_modules/

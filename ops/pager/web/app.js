@@ -1,18 +1,27 @@
 import { icon, escapeHTML as esc } from './icons.js';
 import { renderOverview, bindOverview } from './overview.js';
-import { renderView, bindViews } from './views.js';
+import { renderView, bindViews, mountViewComponents } from './views.js';
 import { renderDiagnostics, bindDiagnostics, loadDiagnostics, renderAssistant, bindAssistant, loadAssistant, setAssistantPage, setAssistantMode } from './diagnostics.js';
 import { renderTools, bindTools } from './tools.js';
+import { installPrimitives, mountWorkspaceTabs, pruneComponents } from './ui.js';
 
 const $ = selector => document.querySelector(selector);
 const root = $('#content');
 const sections = [
-  {name: 'Workspace', pages: ['Overview']},
-  {name: 'Newsroom', pages: ['Pipeline','Sources','Editions','Models','Administration']},
-  {name: 'Data & compute', pages: ['SQL Editor','Terminal','Operations']},
-  {name: 'Investigation', pages: ['Diagnostics','Assistant']}
+  {name: 'Newsroom', pages: ['Overview','Editions','Diagnostics','Pipeline','Models','Sources']},
+  {name: 'Workspace', pages: ['SQL Editor','Administration','Feed management','Job recovery','Terminal','Operations','Assistant']}
+];
+const navigation = [
+  {name:'Newsroom', pages:['Overview','Editions','Pipeline','Sources']},
+  {name:'Workspace', pages:['SQL Editor','Administration']}
+];
+const workspaceGroups = [
+  {parent:'Editions', items:[{value:'Editions',label:'Inventory'},{value:'Diagnostics',label:'Diagnostics'}]},
+  {parent:'Pipeline', items:[{value:'Pipeline',label:'Activity'},{value:'Models',label:'Models & quotas'}]},
+  {parent:'Administration', items:[{value:'Administration',label:'Settings'},{value:'Feed management',label:'Feeds'},{value:'Job recovery',label:'Recovery'},{value:'Terminal',label:'Terminal'},{value:'Operations',label:'Infrastructure'}]}
 ];
 const pages = sections.flatMap(section => section.pages);
+const groupFor = name => workspaceGroups.find(group=>group.items.some(item=>item.value===name));
 const viewRoutes = {Overview:'overview', Pipeline:'pipeline', Sources:'sources', Editions:'editions', Models:'models', Operations:'operations'};
 const cache = new Map(), specialPages = new Map(), scrollPositions = new Map();
 const sourceFor = name => ['Pipeline', 'Models'].includes(name) ? 'pipeline' : viewRoutes[name];
@@ -24,7 +33,7 @@ const href = name => '#' + encodeURIComponent(name);
 const time = value => new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
 const getPage = () => { try { return pages.find(name => name === decodeURIComponent(location.hash.slice(1))) || 'Overview'; } catch { return 'Overview'; } };
 
-$('nav').innerHTML = sections.map(section => `<div class="nav-section">${section.name}</div>${section.pages.map(name => `<a href="${href(name)}" data-page="${name}">${icon(name)}<span>${name}</span></a>`).join('')}`).join('');
+$('nav').innerHTML = navigation.map(section => `<div class="nav-section">${section.name}</div>${section.pages.map(name => `<a href="${href(name)}" data-page="${name}">${icon(name)}<span>${name}</span></a>`).join('')}`).join('');
 for (const id of ['menu','search','help','refresh']) $('#' + id).insertAdjacentHTML('afterbegin', icon(id));
 $('#resource').insertAdjacentHTML('beforeend', icon('chevron', 13));
 $('#menu').onclick = () => document.body.classList.toggle('fold');
@@ -70,7 +79,8 @@ function renderResource() {
   const host = workspace.host || 'Configured SSH host';
   $('#environment').textContent = environment;
   $('#resource-name').textContent = environment === 'SSH' ? 'Newsroom' : `${environment === 'prod' ? 'Production' : environment === 'staging' ? 'Staging' : environment} newsroom`;
-  $('#resource-menu').innerHTML = `<div class="menu-label">${workspace.owner ? "Owner workspace" : "Workspace"}</div><a class="menu-option" href="#Operations">${icon('server',18)}<span class="option-text"><span class="option-title">Newsroom VPS</span><small>${esc(host)}</small></span>${icon('check',14)}</a><div class="menu-rule"></div><div class="menu-label">Resources</div><a class="menu-option" href="${href('SQL Editor')}">${icon('SQL Editor',18)}<span class="option-text"><span class="option-title">Newsroom data</span><small>SQL workspace</small></span>${icon('arrow',13)}</a><a class="menu-option" href="#Terminal">${icon('Terminal',18)}<span class="option-text"><span class="option-title">Azure CLI & SSH</span><small>Workstation and server</small></span>${icon('arrow',13)}</a><a class="menu-option" href="#Administration">${icon("Administration",18)}<span class="option-text"><span class="option-title">Administration</span><small>Configuration and source management</small></span>${icon("arrow",13)}</a><button class="menu-option" data-open-assistant>${icon('Chat',18)}<span class="option-text"><span class="option-title">Codex assistant</span><small>Newsroom analysis</small></span>${icon('arrow',13)}</button>`;
+  $('#resource-menu').innerHTML = `<div class="menu-label">${workspace.owner ? "Owner session" : "Read-only session"}</div><div class="workspace-info"><strong>${esc(environment==='prod'?'Production':environment==='staging'?'Staging':environment)}</strong><small>${esc(host)}</small></div><div class="menu-rule"></div><a class="menu-option" href="#Terminal">${icon('Terminal',18)}<span class="option-text">Terminal</span>${icon('arrow',13)}</a><a class="menu-option" href="#Operations">${icon('server',18)}<span class="option-text">Infrastructure</span>${icon('arrow',13)}</a><a class="menu-option" href="#Administration">${icon('Administration',18)}<span class="option-text">Settings</span>${icon('arrow',13)}</a>`;
+
 }
 renderResource();
 const getJSON = path => window.pagerJSON(path, undefined, 'Unable to load data from Pager.');
@@ -150,7 +160,7 @@ function draw() {
   if (!record) return;
   const display = displayData();
   if(page==='Overview'){root.innerHTML=renderOverview(display.overview,display.analytics,!!analyticsRequest);bindOverview(root,display.overview,display.analytics,!!analyticsRequest);}
-  else root.innerHTML=renderView(page,display);
+  else { root.innerHTML=renderView(page,display); if(typeof mountViewComponents==='function')mountViewComponents(root); }
   setConnection(true,record.updated);
 }
 function canRedraw() {
@@ -185,12 +195,18 @@ async function enrich(force=false) {
   }
 }
 function mountSpecial() {
-  if(['SQL Editor','Terminal','Administration'].includes(page)){
-    let node=specialPages.get(page);
+  if(['SQL Editor','Terminal','Administration','Feed management','Job recovery'].includes(page)){
+    const adminTab={'Administration':'settings','Feed management':'sources','Job recovery':'jobs'}[page];
+    const tool=adminTab?'Administration':page;
+    let node=specialPages.get(tool);
     if(!node){
-      node=document.createElement('div');node.innerHTML=renderTools(page,workspace);
-      specialPages.set(page,node);root.append(node);bindTools(node,page,workspace);
-    } else root.append(node);
+      node=document.createElement('div');node.innerHTML=renderTools(tool,workspace);
+      if(adminTab)node.dataset.adminTab=adminTab;
+      specialPages.set(tool,node);root.append(node);bindTools(node,tool,workspace);
+    } else {
+      root.append(node);
+      if(adminTab&&node.dataset.adminTab!==adminTab){node.dataset.adminTab=adminTab;node.dispatchEvent(new Event('pager-admin-tab'));}
+    }
     return;
   }
   root.innerHTML=renderDiagnostics();bindDiagnostics(root);loadDiagnostics(root.querySelector('[data-diagnostic-workspace]'));
@@ -221,19 +237,25 @@ function route() {
   document.body.classList.toggle('assistant-full',page==='Assistant');
   if(page==='Assistant'){hideDock();assistantToggle.setAttribute('aria-label','Return to workspace with assistant panel');assistantToggle.title='Return to workspace with assistant panel';}
   else if(assistantNode){setAssistantPage(page);if(dockWanted)showDock();else hideDock();}
-  const section=sections.find(group=>group.pages.includes(page));
-  $('#section-name').textContent=section.name;$('#breadcrumb-current').textContent=page;$('h1').textContent=page;
+  const section=sections.find(group=>group.pages.includes(page)), group=groupFor(page);
+  $('#section-name').textContent=section.name;$('#breadcrumb-current').textContent=page;$('h1').textContent=group?.parent || page;
   document.title=`${page} · Pager`;
-  for(const anchor of $('nav').querySelectorAll('a'))anchor.setAttribute('aria-current',anchor.dataset.page===page?'page':'false');
+  const tabs=$('#workspace-tabs');
+  if(typeof mountWorkspaceTabs==='function')mountWorkspaceTabs(tabs,group?.items||[],page,value=>{location.hash='#'+encodeURIComponent(value);});
+  for(const anchor of $('nav').querySelectorAll('a'))anchor.setAttribute('aria-current',anchor.dataset.page===(group?.parent||page)?'page':'false');
+  const assistantLabel=assistantToggle.querySelector('span');
+  if(assistantLabel)assistantLabel.textContent=page==='Assistant'?'Back to workspace':'Assistant';
   if(matchMedia('(max-width:820px)').matches)document.body.classList.remove('fold');
-  const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal','Administration','Assistant'].includes(page);
+  const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal','Administration','Feed management','Job recovery','Assistant'].includes(page);
   root.replaceChildren();
+  if(typeof pruneComponents==='function')pruneComponents();
   if(page==='Assistant'){mountAssistant(root,'full');}
   else if(viewRoutes[page]){const record=cache.get(sourceFor(page));draw();if(!fresh(record))refresh(false);else if(needsAnalytics(page))enrich();}
   else mountSpecial();
   window.scrollTo(0,scrollPositions.get(page)||0);
 }
 bindViews(root);
+if(typeof installPrimitives==='function')installPrimitives(document.body);
 window.addEventListener('hashchange',route);
 $('#refresh').onclick=()=>refresh(true);
 route();

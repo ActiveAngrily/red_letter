@@ -7,6 +7,7 @@
   <title>Pager</title>
   <link rel="icon" href="/pager-logo.svg" type="image/svg+xml">
   <script src="/session.js"></script>
+  <link rel="stylesheet" href="/ui.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/views.css">
   <link rel="stylesheet" href="/tools.css">
@@ -17,12 +18,13 @@
   <header class="topbar">
     <button id="menu" class="icon-button" aria-label="Toggle sidebar" title="Toggle sidebar (⌘B)"></button>
     <a class="brand" href="#Overview" aria-label="Pager home"><img id="brand-logo" src="/pager-logo.svg" alt=""><span>pager</span></a>
+    <span class="header-divider" aria-hidden="true"></span>
+    <div class="menu-anchor workspace-switcher">
+      <button id="resource" class="resource-trigger" aria-expanded="false" aria-controls="resource-menu"><span class="resource-dot"></span><span id="resource-name">Newsroom</span></button>
+      <div class="popover resource-menu" id="resource-menu" hidden></div>
+    </div>
     <button id="search" class="global-search"><span>Search workspace</span><kbd>⌘ K</kbd></button>
     <div class="header-actions">
-      <div class="menu-anchor">
-        <button id="resource" class="resource-trigger" aria-expanded="false" aria-controls="resource-menu"><span class="resource-dot"></span><span id="resource-name">Newsroom</span></button>
-        <div class="popover resource-menu" id="resource-menu" hidden></div>
-      </div>
       <div class="menu-anchor">
         <button id="appearance" class="icon-button" title="Appearance" aria-label="Appearance" aria-expanded="false" aria-controls="appearance-menu"></button>
         <div class="popover appearance-menu" id="appearance-menu" hidden></div>
@@ -32,15 +34,15 @@
     </div>
   </header>
   <aside id="sidebar" class="sidebar">
-    <div class="workspace-label"><span>Workspace</span><span class="workspace-environment" id="environment">SSH</span></div>
     <nav aria-label="Workspace navigation"></nav>
-    <footer class="sidebar-footer"><div class="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span></div><div id="sync">Waiting for snapshot</div></footer>
+    <footer class="sidebar-footer"><div class="workspace-label"><span>Session</span><span class="workspace-environment" id="environment">SSH</span></div><div class="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span></div><div id="sync">Waiting for snapshot</div></footer>
   </aside>
   <main id="workspace">
     <div class="page-header">
-      <div><div class="breadcrumbs"><span id="section-name">Workspace</span><span aria-hidden="true">/</span><span id="breadcrumb-current">Overview</span></div><h1>Overview</h1></div>
+      <div><div class="breadcrumbs" hidden><span id="section-name">Workspace</span><span aria-hidden="true">/</span><span id="breadcrumb-current">Overview</span></div><h1>Overview</h1></div>
       <div class="page-actions"><button id="refresh" class="button-secondary"><span>Refresh</span></button></div>
     </div>
+    <div id="workspace-tabs" hidden></div>
     <div id="notice" role="status" hidden></div>
     <div id="content"></div>
   </main>

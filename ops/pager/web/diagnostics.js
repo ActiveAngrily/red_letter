@@ -20,7 +20,6 @@ const statusPill = (text, tone='neutral') => `<span class="status-pill" data-ton
 export function renderDiagnostics() {
   return `<div class="diagnostic-workspace" data-diagnostic-workspace>
     <div class="diagnostic-toolbar">
-      <p class="diagnostic-description">Review edition capacity, desk coverage and article quality.</p>
       <label class="diagnostic-select">Edition <select data-diagnostic-slot aria-label="Select edition"><option>Loading editions…</option></select></label>
     </div>
     <div data-diagnostic-error role="alert" class="diagnostic-error" hidden></div>
@@ -54,18 +53,20 @@ function renderReport(root) {
   }
   const m = report.metrics || {}
   const metrics = [
-    ['Fresh approvals', m.approvedNew], ['Target', m.requested],
-    ['Distinct approvals', m.distinctApproved], ['Shortfall', m.shortfall],
+    ['Fresh approvals', Number.isFinite(m.requested) ? `${count(m.approvedNew)} / ${count(m.requested)}` : m.approvedNew],
     ['Commissioned', m.commissioned], ['Held assignments', m.heldStories]
   ]
+  if (Number.isFinite(m.distinctApproved) && m.distinctApproved !== m.approvedNew) metrics.push(['Distinct approvals',m.distinctApproved])
   const flags = report.flags || []
   const desks = edition.desks || {}
   const inventory = edition.inventory
-  const flagHTML = flags.length ? flags.map(f => `<li class="diagnostic-flag">
-    ${statusPill(f.level === 'good' ? 'Recorded' : f.level === 'warning' ? 'Review' : 'Unavailable',
-                 f.level === 'good' ? 'good' : f.level === 'warning' ? 'warn' : 'neutral')}
+  const warnings = flags.filter(f => f.level === 'warning')
+  const otherFlags = flags.filter(f => f.level !== 'warning')
+  const flagRows = rows => rows.map(f => `<li class="diagnostic-flag">
+    <span class="flag-dot" data-level="${escapeHTML(f.level)}" role="img" aria-label="${f.level === 'warning' ? 'Review' : f.level === 'good' ? 'Recorded' : 'Unavailable'}"></span>
     <div><strong>${escapeHTML(f.title)}</strong><p>${escapeHTML(f.detail)}</p></div>
-  </li>`).join('') : '<li class="empty-state">No flags were derived from the available data.</li>'
+  </li>`).join('')
+  const flagHTML = warnings.length ? flagRows(warnings) : '<li class="empty-state">No review flags in the available data.</li>'
   const deskHTML = deskNames.map(d => `<div class="diagnostic-desk"><span>${escapeHTML(human(d))}</span>
     <strong>${count(desks[d])}</strong></div>`).join('')
   const inventoryHTML = inventory ? Object.entries(inventory).map(([k,v]) =>
@@ -112,12 +113,12 @@ function renderReport(root) {
     </section>` : `<section class="panel diagnostic-section"><h3>Article quality</h3>
       <p class="diagnostic-note">${escapeHTML(quality?.reason || 'Article metrics are unavailable.')}</p></section>`
   reportNode.innerHTML = `<div class="diagnostic-summary">
-    ${metrics.map(([label,value]) => `<div class="metric-card"><span class="metric-label">${escapeHTML(label)}</span><strong class="metric-value">${count(value)}</strong></div>`).join('')}
+    ${metrics.map(([label,value]) => `<div class="metric-card"><span class="metric-label">${escapeHTML(label)}</span><strong class="metric-value">${typeof value === 'string' ? escapeHTML(value) : count(value)}</strong></div>`).join('')}
   </div>
-  <section class="panel diagnostic-section"><div class="diagnostic-section-heading"><h3>Quality flags</h3>
+  <section class="panel diagnostic-section"><div class="diagnostic-section-heading"><h3>Quality flags <span class="muted">(${warnings.length} to review)</span></h3>
     ${statusPill(edition.state, edition.state === 'held' ? 'warn' : 'good')}</div>
     <ul class="diagnostic-flags">${flagHTML}</ul>
-    <p class="diagnostic-note">Flags use recorded plan, assignment and sampled article measurements.</p>
+    ${otherFlags.length ? `<details class="diagnostic-extra"><summary>Additional signals (${otherFlags.length})</summary><ul class="diagnostic-flags">${flagRows(otherFlags)}</ul></details>` : ''}
   </section>
   <div class="diagnostic-columns">
     <section class="panel diagnostic-section"><h3>Desk approvals</h3>
@@ -268,7 +269,6 @@ export function renderAssistant() {
     <aside id="assistant-history" class="chat-history" aria-label="Conversation history">
       <div class="chat-history-head"><h2>Chats</h2><button type="button" class="chat-icon-button chat-history-close" data-chat-history-close aria-label="Close conversations" title="Close conversations">×</button></div><button type="button" class="chat-new-conversation" data-new-thread aria-label="New conversation"><span aria-hidden="true">+</span> New chat</button>
       <div class="chat-history-list" data-chat-history></div>
-      <div class="chat-history-foot">Session history · up to 8 chats</div>
     </aside>
     <div class="chat-main"><div class="sr-only" role="status" data-chat-announcement></div>
       <div class="chat-toolbar">
@@ -322,7 +322,7 @@ function threadHistory() {
   return assistant.threads.map(thread => `<button type="button" class="chat-history-item" data-thread-id="${thread.id}" aria-current="${thread.id===assistant.activeId?'true':'false'}"><span title="${escapeHTML(titleFor(thread))}">${escapeHTML(titleFor(thread))}</span>${thread.busy?'<i class="chat-history-busy" aria-label="Working"></i>':''}</button>`).join('')
 }
 function messageMarkup(thread) {
-  if (!thread.messages.length) return `<div class="chat-welcome"><div class="chat-welcome-mark" aria-hidden="true"></div><h2>What would you like to know?</h2><p>Explore your newsroom’s activity, investigate an edition, or uncover operational issues.</p><div class="chat-suggestions">${suggestions.map(([label,prompt],i)=>`<button type="button" data-suggestion="${i}"><strong>${label}</strong><span>${escapeHTML(prompt)}</span></button>`).join('')}</div></div>`
+  if (!thread.messages.length) return `<div class="chat-welcome"><div class="chat-welcome-mark" aria-hidden="true"></div><h2>Ask Pager</h2><p>Explore newsroom data and investigate issues.</p><div class="chat-suggestions">${suggestions.map(([label,prompt],i)=>`<button type="button" data-suggestion="${i}" title="${escapeHTML(prompt)}">${label}</button>`).join('')}</div></div>`
   return thread.messages.map((message,index)=>{
     const reply=message.role==='assistant'
     return `<article class="chat-message" data-role="${reply?'assistant':'user'}">${reply?'<div class="chat-response-heading"><span class="chat-response-mark" aria-hidden="true"></span><span>Pager</span></div>':''}<div class="chat-message-text">${reply?formatAssistantText(message.text):escapeHTML(message.text)}</div><div class="chat-message-actions"><button type="button" class="chat-icon-button" data-copy-message="${index}" title="Copy message" aria-label="Copy message">${copyIcon}</button>${reply&&message.jobId?`<button type="button" class="chat-icon-button" data-checkpoint="${escapeHTML(message.jobId)}" title="Branch from this reply" aria-label="Branch from this reply" ${thread.busy?'disabled':''}>${branchIcon}<span>Branch</span></button>`:''}</div></article>`

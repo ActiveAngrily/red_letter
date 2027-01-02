@@ -24,10 +24,11 @@ VIEWS = {
 }
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/ui.js.LEGAL.txt": ("ui.js.LEGAL.txt", "text/plain; charset=utf-8"),
     **{"/" + name: (name, "text/javascript; charset=utf-8") for name in (
-        "app.js", "views.js", "icons.js", "overview.js", "tools.js", "diagnostics.js", "session.js", "sql_editor.js")},
+        "app.js", "views.js", "icons.js", "overview.js", "tools.js", "diagnostics.js", "session.js", "sql_editor.js", "ui.js")},
     **{"/" + name: (name, "text/css; charset=utf-8") for name in (
-        "style.css", "views.css", "tools.css", "diagnostics.css")},
+        "style.css", "views.css", "tools.css", "diagnostics.css", "ui.css")},
     **{"/" + name: (name, "image/svg+xml") for name in ("pager-logo.svg", "pager-logo-dark.svg")},
 }
 WEB_ROOT = Path(__file__).resolve().parent / "web"

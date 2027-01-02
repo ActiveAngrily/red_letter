@@ -92,18 +92,32 @@ red-letter-pager --env staging web --port 0
 The dashboard binds to `127.0.0.1` and connects over the existing authenticated
 SSH gateway. It requires no browser-facing admin endpoint or additional VM
 service. The appearance menu changes between light, dark and system themes.
-Use Cmd/Ctrl+K to navigate and Cmd/Ctrl+B to toggle the sidebar. Open Assistant from the top bar to keep the conversation beside any workspace page. Use Assistant in the navigation or the expand button on the dock for the full conversation workspace. Both views share the active chat, draft and up to eight recent session conversations. Replies support safe Markdown, including tables and code blocks, and can be copied or branched from their checkpoints. Stop the
+Use Cmd/Ctrl+K to navigate and Cmd/Ctrl+B to toggle the sidebar. Open Assistant from the top bar to keep the conversation beside any workspace page. Use the expand button on the dock for the full conversation workspace. Both views share the active chat, draft and up to eight recent session conversations. Replies support safe Markdown, including tables and code blocks, and can be copied or branched from their checkpoints. Stop the
 local process with Ctrl+C; launch again to create a new private session.
 
 | Workspace | Function |
 | --- | --- |
 | Overview | Edition capacity, hourly newsroom activity, polling health and issues |
-| Pipeline, Sources, Editions, Models, Operations | Sortable, filterable tables with paging and expandable record details |
+| Editions | Edition inventory and diagnostics in adjacent tabs |
+| Pipeline | Stage activity and model quotas, with additional records in the More menu |
+| Sources | Searchable feed health, filters and a link to feed management |
 | SQL Editor | Read-only SQLite samples, schema explorer, syntax highlighting, live SQL validation, keyword and column autocomplete, formatting, selected-statement execution, multiple query tabs, schema-only query plan, query history and CSV export |
-| Terminal | Read-only inspection or explicitly enabled owner command execution with streamed output, Azure sign-in and cancellation |
-| Administration | Search and edit non-secret settings; manage, test and poll sources; retry held jobs through the existing audited gateway |
-| Diagnostics | Select an edition and inspect recorded capacity, desk coverage, assignment and evidence holds, and available article-quality metrics |
+| Administration | Settings, structured feed management, job recovery, terminal and infrastructure tabs |
+| Edition diagnostics | Select an edition and inspect recorded capacity, desk coverage, assignment and evidence holds, and available article-quality metrics |
 | Assistant | Open the persistent right-hand panel from any page to ask the locally authenticated Codex CLI about newsroom analytics; restore a completed turn as a new conversation |
+
+The local browser assets include shadcn registry components and Radix
+interactions for workspace tabs and menus. The checked-in bundle is delivered
+by the Python server. Node is needed only when rebuilding UI components.
+From the repository root, run:
+
+```sh
+npm ci --prefix ops/pager/ui
+npm run --prefix ops/pager/ui build
+```
+
+The component source is under `ops/pager/ui/src` and the registry license is
+included under `ops/pager/ui/LICENSE.shadcn`.
 
 SQL samples use the gateway's named table views, following each table's
 existing sort order. Results describe the selected samples; full PostgreSQL

@@ -60,12 +60,20 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            frontend/package-lock.json
+            ops/pager/ui/package-lock.json
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run build
       - run: npm run test:integration
+      - name: Build Pager components
+        working-directory: .
+        run: |
+          npm ci --prefix ops/pager/ui
+          npm audit --prefix ops/pager/ui --omit=dev --audit-level=high
+          npm run --prefix ops/pager/ui build
 
   # Staging and PRs exercise the same build and isolated boot used by release.
   candidate:
