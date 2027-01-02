@@ -188,11 +188,25 @@ def main():
             ),
         )
         overview = call("overview")["feeds"]
-        registered = len(json.loads((ROOT / "backend/config/feeds/production.json").read_text()))
+        registry = json.loads((ROOT / "backend/config/feeds/production.json").read_text())
+        registered = len(registry)
+        full_evidence = {
+            entry["id"] for entry in registry
+            if all(entry.get(key) is True for key in (
+                "body_retrieval_allowed", "body_model_allowed", "article_evidence_allowed"
+            ))
+        }
+        brief_only = {
+            entry["id"] for entry in registry
+            if entry.get("feed_brief_allowed") is True and entry["id"] not in full_evidence
+        }
         assert overview["registered"] == registered
-        assert overview["fullEvidence"] == 290
-        assert overview["ownerApproved"] == 290
-        assert overview["discoveryOnly"] == 63
+        assert overview["fullEvidence"] == len(full_evidence)
+        assert overview["briefOnly"] == len(brief_only)
+        assert overview["ownerApproved"] == sum(
+            entry.get("permission_basis") == "owner_confirmed" for entry in registry
+        )
+        assert overview["discoveryOnly"] == registered - len(full_evidence) - len(brief_only)
         assert "inverted pyramid" in next(
             x for x in call("settings") if x["key"] == "RED_LETTER_WRITER_INSTRUCTIONS"
         )["systemPrompt"]
