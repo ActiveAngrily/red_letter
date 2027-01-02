@@ -341,7 +341,6 @@ async function sendQuestion(text) {
     assistant.busy = false
     assistant.trace = []
     paintAssistant()
-    assistantCurrent()?.querySelector('[data-chat-input]')?.focus()
   }
 }
 
