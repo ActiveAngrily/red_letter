@@ -106,8 +106,9 @@ function bindSQL(root) {
   function drawTables() {
     const term = search.value.toLowerCase();
     const filtered = sql.tables.filter(table => table.toLowerCase().includes(term));
+    filtered.sort((a,b)=>Number(sql.selected.has(b))-Number(sql.selected.has(a)));
     tableContainer.innerHTML=filtered.length?filtered.map(table=>`<div class="catalog-row"><label title="Include ${escapeHTML(table)}"><input type="checkbox" data-table-select="${escapeHTML(table)}" ${sql.selected.has(table)?'checked':''}></label><button data-table-open="${escapeHTML(table)}" title="Create SELECT query for ${escapeHTML(table)}">${icon('SQL Editor',13)}<span>${escapeHTML(table)}</span></button></div>${sql.selected.has(table)&&sql.schemas[table]?.length?`<div class="catalog-columns">${sql.schemas[table].map(column=>`<button type="button" data-column="${escapeHTML(column)}" title="Insert column">${escapeHTML(column)}</button>`).join('')}</div>`:''}`).join(''):'<div class="empty-state">No matching tables.</div>';
-    find('#selected-tables').textContent=`${sql.selected.size} of 6 tables selected`;
+    find('#selected-tables').textContent=`${fmt(sql.tables.length)} tables · ${sql.selected.size} selected (max 6)`;
   }
   async function loadTables() {
     const refresh = find('#tables-refresh');
@@ -364,6 +365,8 @@ function bindTerminal(root, workspace) {
 function bindAdministration(root, workspace) {
   const find = selector => root.querySelector(selector);
   let owner = workspace.owner === true, tab=root.dataset.adminTab||'settings', settings=[], feeds=[], busy=false;
+  const settingDrafts=new Map();
+  let originalFeed='';
   const status = (message,error=false)=>{const el=find('#admin-result');el.textContent=message;el.hidden=!message;el.classList.toggle('tool-error',error);};
   function access() {
     find('#admin-mode').textContent=owner?'Owner · write enabled':'Read-only';
@@ -385,11 +388,25 @@ function bindAdministration(root, workspace) {
     const group=find('#admin-group')?.value||'';
     const rows=settings.filter(row=>(!group||row.group===group)&&[row.key,row.group,row.description].some(value=>String(value||'').toLowerCase().includes(query)));
     find('#admin-settings-list').innerHTML=rows.map(row=>{
-      const value=row.value===null||row.value===undefined?'':String(row.value);
-      const control=row.type==='boolean'?`<select data-setting-input="${escapeHTML(row.key)}"><option value="true" ${value==='true'?'selected':''}>Enabled</option><option value="false" ${value==='false'?'selected':''}>Disabled</option></select>`:row.type==='choice'?`<select data-setting-input="${escapeHTML(row.key)}">${(row.options||[]).map(option=>`<option value="${escapeHTML(option)}" ${String(option)===value?'selected':''}>${escapeHTML(option)}</option>`).join('')}</select>`:row.group==='Prompts'?`<textarea data-setting-input="${escapeHTML(row.key)}" rows="3">${escapeHTML(value)}</textarea>`:`<input data-setting-input="${escapeHTML(row.key)}" type="${['integer','number'].includes(row.type)?'number':'text'}" ${row.type==='number'?'step="any"':''} value="${escapeHTML(value)}" ${row.min!=null?`min="${escapeHTML(row.min)}"`:''} ${row.max!=null?`max="${escapeHTML(row.max)}"`:''}>`;
-      return `<div class="setting-row" data-setting="${escapeHTML(row.key)}"><div class="setting-info"><strong title="${escapeHTML(row.key)}">${escapeHTML(row.description||row.key)}</strong><span class="setting-group">${escapeHTML(row.group||'General')}${row.origin?` · ${escapeHTML(row.origin)}`:''}</span>${row.systemPrompt?`<details class="setting-prompt"><summary>Built-in prompt</summary><pre>${escapeHTML(row.systemPrompt)}</pre></details>`:''}</div><div class="setting-control">${control}<button class="button-secondary" data-setting-save ${owner?'':'disabled'}>Save</button><button class="button-quiet" data-setting-reset ${owner&&row.origin==='database'?'':'disabled'} title="Reset setting override">Reset</button></div></div>`;
+      const original=row.value==null?'':String(row.value);
+      const value=settingDrafts.get(row.key)??original;
+      const inputLabel=`aria-label="${escapeHTML(row.description||row.key)}"`;
+      const selectAccess=owner?'':'disabled';
+      const textAccess=owner?'':'readonly';
+      const control=row.type==='boolean'?`<select data-setting-input="${escapeHTML(row.key)}" ${inputLabel} ${selectAccess}><option value="true" ${value==='true'?'selected':''}>Enabled</option><option value="false" ${value==='false'?'selected':''}>Disabled</option></select>`:row.type==='choice'?`<select data-setting-input="${escapeHTML(row.key)}" ${inputLabel} ${selectAccess}>${(row.options||[]).map(option=>`<option value="${escapeHTML(option)}" ${String(option)===value?'selected':''}>${escapeHTML(option)}</option>`).join('')}</select>`:row.group==='Prompts'?`<textarea data-setting-input="${escapeHTML(row.key)}" ${inputLabel} ${textAccess} rows="3">${escapeHTML(value)}</textarea>`:`<input data-setting-input="${escapeHTML(row.key)}" ${inputLabel} ${textAccess} type="${['integer','number'].includes(row.type)?'number':'text'}" ${row.type==='number'?'step="any"':''} value="${escapeHTML(value)}" ${row.min!=null?`min="${escapeHTML(row.min)}"`:''} ${row.max!=null?`max="${escapeHTML(row.max)}"`:''}>`;
+      return `<div class="setting-row" data-setting="${escapeHTML(row.key)}"><div class="setting-info"><strong title="${escapeHTML(row.key)}">${escapeHTML(row.description||row.key)}</strong><span class="setting-group">${escapeHTML(row.group||'General')}${row.origin?` · ${escapeHTML(row.origin)}`:''}</span>${row.systemPrompt?`<details class="setting-prompt"><summary>Built-in prompt</summary><pre>${escapeHTML(row.systemPrompt)}</pre></details>`:''}</div><div class="setting-control">${control}<button class="button-secondary" data-setting-save ${owner&&value!==original?'':'disabled'}>Save</button>${row.origin==='database'?`<button class="button-quiet" data-setting-reset ${owner?'':'disabled'} title="Reset setting override">Reset</button>`:'<span></span>'}</div></div>`;
     }).join('')||'<div class="empty-state">No matching settings.</div>';
   }
+  root.addEventListener('input',event=>{
+    const input=event.target.closest('[data-setting-input]');
+    if(!input)return;
+    const config=settings.find(row=>row.key===input.dataset.settingInput);
+    if(!config)return;
+    const original=config.value==null?'':String(config.value);
+    if(input.value===original)settingDrafts.delete(config.key);
+    else settingDrafts.set(config.key,input.value);
+    input.closest('.setting-row').querySelector('[data-setting-save]').disabled=!owner||input.value===original;
+  });
   function sourceList() {
     const input=find('#admin-source-search'), select=find('#admin-source');
     const previous=select.value, query=input.value.toLowerCase();
@@ -420,6 +437,13 @@ function bindAdministration(root, workspace) {
     find('#feed-fields').innerHTML=fieldMarkup(entry,existing);
     find('#feed-permissions').innerHTML=permissions.map(([key,label])=>`<label class="permission-option"><input type="checkbox" data-feed-field="${key}" data-field-type="boolean" ${entry[key]===true?'checked':''} ${owner?'':'disabled'}><span>${label}</span></label>`).join('');
   }
+  function updateFeedSave() {
+    const button=find('[data-feed-action="feed_save"]');
+    if(!button)return;
+    try{
+      button.disabled=!owner||JSON.stringify(JSON.parse(find('#admin-feed-editor').value))===originalFeed;
+    }catch{button.disabled=true;}
+  }
   function drawSource(newFeed=false) {
     const row=feeds.find(feed=>feed.id===find('#admin-source').value);
     const entry=row?Object.fromEntries(Object.entries(row).filter(([key])=>!['health','enabled','override'].includes(key))):newFeed?{id:'',publisher:'',section:'world',url:'https://',poll_minutes:15,min_poll_minutes:15,embedding_allowed:false}:null;
@@ -428,6 +452,8 @@ function bindAdministration(root, workspace) {
     find('#feed-form').hidden=!entry;
     if(entry){
       find('#admin-feed-editor').value=JSON.stringify(entry,null,2);
+      originalFeed=JSON.stringify(entry);
+      find('#admin-feed-editor').oninput=updateFeedSave;
       drawFeedFields(entry,Boolean(row));
       find('#admin-feed-editor').onchange=()=>{
         try{const value=JSON.parse(find('#admin-feed-editor').value);if(!value||typeof value!=='object'||Array.isArray(value))throw Error();drawFeedFields(value,Boolean(row));status('');}
@@ -436,8 +462,8 @@ function bindAdministration(root, workspace) {
     }
     for(const button of root.querySelectorAll('[data-feed-action]')){
       const action=button.dataset.feedAction;
-      button.hidden=(newFeed&&action!=='feed_create')||(!newFeed&&action==='feed_create')||(row&&action==='feed_enable'&&row.enabled!==false)||(row&&action==='feed_disable'&&row.enabled===false);
-      button.disabled=!owner||(!row&&action!=='feed_create')||(action==='feed_reset'&&!row?.override);
+      button.hidden=(newFeed&&action!=='feed_create')||(!newFeed&&action==='feed_create')||(row&&action==='feed_enable'&&row.enabled!==false)||(row&&action==='feed_disable'&&row.enabled===false)||(action==='feed_reset'&&!row?.override);
+      button.disabled=!owner||(!row&&action!=='feed_create')||(action==='feed_reset'&&!row?.override)||action==='feed_save';
     }
   }
   function changeFeedField(input) {
@@ -446,7 +472,7 @@ function bindAdministration(root, workspace) {
       const value=JSON.parse(editor.value),key=input.dataset.feedField,type=input.dataset.fieldType;
       if(type==='number'&&(!input.value.trim()||!input.checkValidity())){status('Enter a valid polling interval.',true);return;}
       value[key]=type==='boolean'?input.checked:type==='number'?Number(input.value):type==='list'?input.value.split(',').map(host=>host.trim()).filter(Boolean):input.value;
-      editor.value=JSON.stringify(value,null,2);status('');
+      editor.value=JSON.stringify(value,null,2);updateFeedSave();status('');
     }catch{status('Correct the advanced JSON before editing fields.',true);}
   }
   async function load() {
@@ -454,16 +480,16 @@ function bindAdministration(root, workspace) {
     const content=find('#admin-content');
     if(tab==='settings'){
       content.innerHTML='<div class="admin-toolbar"><input type="search" id="admin-search" placeholder="Search settings" aria-label="Search settings"><select id="admin-group" aria-label="Filter settings group"><option value="">All groups</option></select><button class="button-quiet" id="admin-refresh">Refresh</button></div><div id="admin-settings-list" class="settings-list"></div>';
-      try{settings=await api('/api/admin/settings');connected();if(tab!=='settings')return;find('#admin-group').innerHTML='<option value="">All groups</option>'+[...new Set(settings.map(row=>row.group).filter(Boolean))].map(group=>`<option value="${escapeHTML(group)}">${escapeHTML(group)}</option>`).join('');drawSettings();find('#admin-search').oninput=drawSettings;find('#admin-group').onchange=drawSettings;find('#admin-refresh').onclick=load;}
+      try{settings=await api('/api/admin/settings');connected();if(tab!=='settings')return;find('#admin-group').innerHTML='<option value="">All groups</option>'+[...new Set(settings.map(row=>row.group).filter(Boolean))].map(group=>`<option value="${escapeHTML(group)}">${escapeHTML(group)}</option>`).join('');if(root.dataset.group){const group=[...find('#admin-group').options].find(o=>o.value.toLowerCase()===root.dataset.group.toLowerCase());if(group)find('#admin-group').value=group.value;root.dataset.group='';}drawSettings();find('#admin-search').oninput=drawSettings;find('#admin-group').onchange=drawSettings;find('#admin-refresh').onclick=load;}
       catch(error){status(error.message,true);}
     }else if(tab==='sources'){
-      content.innerHTML=`<div class="admin-toolbar"><input id="admin-source-search" type="search" placeholder="Find a publisher" aria-label="Find a publisher"><select id="admin-source" aria-label="Select source"></select><button class="button-secondary" id="admin-new-source" ${owner?'':'disabled'}>New feed</button></div>
+      content.innerHTML=`<div class="admin-toolbar"><input id="admin-source-search" type="search" placeholder="Find a publisher" aria-label="Find a publisher"><select id="admin-source" aria-label="Select source" disabled><option>Loading feeds…</option></select><button class="button-secondary" id="admin-new-source" disabled>New feed</button></div>
         <div id="feed-empty" class="empty-state">Select a feed to inspect or edit its configuration.</div>
         <div class="admin-source-details" id="feed-form" hidden><div class="feed-heading"><strong id="admin-feed-state"></strong><div class="admin-source-actions">${[['feed_save','Save changes'],['feed_create','Create feed'],['feed_test','Test'],['feed_due','Poll now'],['feed_enable','Enable'],['feed_disable','Disable'],['feed_reset','Reset override']].map(([key,label])=>`<button class="${['feed_save','feed_create'].includes(key)?'button-primary':'button-secondary'}" data-feed-action="${key}" disabled>${label}</button>`).join('')}</div></div>
           <div class="feed-form-columns"><section><h3>Source configuration</h3><div id="feed-fields" class="feed-fields"></div></section><section><h3>Evidence and permissions</h3><div id="feed-permissions" class="feed-permissions"></div></section></div>
           <details class="feed-advanced"><summary>Advanced configuration (JSON)</summary><textarea id="admin-feed-editor" aria-label="Feed configuration JSON" spellcheck="false" ${owner?'':'readonly'}></textarea></details>
         </div>`;
-      try{feeds=await api('/api/views/sources');connected();if(tab!=='sources')return;sourceList();drawSource();find('#admin-source-search').oninput=()=>{sourceList();drawSource();};find('#admin-source').onchange=()=>drawSource();find('#admin-new-source').onclick=()=>{find('#admin-source').value='';drawSource(true);};find('#feed-form').onchange=event=>{if(event.target.matches('[data-feed-field]'))changeFeedField(event.target);};}
+      try{feeds=await api('/api/views/sources');connected();if(tab!=='sources')return;sourceList();find('#admin-source').disabled=false;find('#admin-new-source').disabled=!owner;if(root.dataset.source){find('#admin-source').value=root.dataset.source;root.dataset.source='';}drawSource();find('#admin-source-search').oninput=()=>{sourceList();drawSource();};find('#admin-source').onchange=()=>drawSource();find('#admin-new-source').onclick=()=>{find('#admin-source').value='';drawSource(true);};find('#feed-form').onchange=event=>{if(event.target.matches('[data-feed-field]'))changeFeedField(event.target);};}
       catch(error){status(error.message,true);}
     }else{
       content.innerHTML='<div class="admin-job"><h2>Retry a held assignment</h2><p>Use the job ID from the Pipeline or SQL Editor. The backend applies its existing eligibility and retry checks.</p><label for="admin-job-id">Job ID</label><input id="admin-job-id" placeholder="writer:assign_…:1"><button class="button-primary" id="admin-job-retry" '+(owner?'':'disabled')+'>Queue retry</button></div>';
@@ -478,7 +504,7 @@ function bindAdministration(root, workspace) {
       let value=row.querySelector('[data-setting-input]').value;
       if(!reset&&['integer','number'].includes(config.type)){if(!value.trim()||!row.querySelector('[data-setting-input]').checkValidity()){status('Enter a valid number within the allowed range.',true);return;}value=Number(value);}
       if(config.type==='boolean') value=value==='true';
-      if(await action(reset?'setting_reset':'setting_set',reset?{key}:{key,value},`${reset?'Reset':'Save'} ${key}?`)){settings=await api('/api/admin/settings');if(tab==='settings')drawSettings();}
+      if(await action(reset?'setting_reset':'setting_set',reset?{key}:{key,value},`${reset?'Reset':'Save'} ${key}?`)){settingDrafts.delete(key);settings=await api('/api/admin/settings');if(tab==='settings')drawSettings();}
       return;
     }
     const button=event.target.closest('[data-feed-action]');

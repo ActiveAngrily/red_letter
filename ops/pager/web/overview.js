@@ -1,9 +1,10 @@
 import { icon, escapeHTML as safe } from './icons.js';
 import { badge, panel as card } from './ui.js';
+import { issueDestination, issueLabel } from './views.js';
 
 const labels = {reports: 'Reports discovered', clusters: 'Clusters created', approvals: 'Reviews approved', calls: 'Model calls'};
 const number = value => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('en-US') : '—';
-const time = value => value ? new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : '—';
+const time = value => value ? new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', hourCycle:'h23',timeZone:'UTC'}) : '—';
 const date = value => value ? new Date(value).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', timeZone:'UTC', timeZoneName:'short'}) : '—';
 const title = value => String(value ?? '').replaceAll('_',' ').replace(/^./, c => c.toUpperCase());
 const stateTone = value => ['succeeded','published','approved','healthy','ok'].includes(value) ? 'good' : ['failed','error','rejected'].includes(value) ? 'bad' : 'warn';
@@ -16,12 +17,14 @@ function editionSummary(snapshot, analytics) {
   const capacity = plan?.detail?.capacity || plan?.capacity;
   if (!capacity || !plan) return card('<div class="edition-empty"><h2>Edition</h2><p class="empty-state">No current plan available.</p></div>', 'edition-hero');
   const progress = Math.max(0, Math.min(100, 100 * Number(capacity.approvedNew || 0) / Math.max(1, Number(capacity.requested || 0))));
+  const remaining=Number.isFinite(capacity.requested)&&Number.isFinite(capacity.approvedNew)?Math.max(0,capacity.requested-capacity.approvedNew):null;
   const missing=plan.detail?.missingSections || plan.missing_sections || [];
+  const desks=Array.isArray(capacity.desks)?capacity.desks:[];
   return card(`<div class="edition-heading"><div><h2>Edition readiness</h2><span class="muted">${safe(date(plan.slot))}</span></div>${pill(plan.state)}</div>
     <div class="edition-progress-line"><div class="edition-number">${number(capacity.approvedNew)}<small> / ${number(capacity.requested)}</small></div><span>Fresh approved stories</span></div>
     <div class="track" role="progressbar" aria-label="Fresh approved stories" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(progress)}"><span style="width:${progress}%"></span></div>
-    <div class="edition-progress-notes"><span><b>${number(capacity.shortfall)}</b> remaining</span>${capacity.carried?`<span>${number(capacity.carried)} carryovers</span>`:''}${missing.length?`<span class="missing-desks">${safe(missing.map(title).join(', '))} awaiting coverage</span>`:''}</div>
-    ${Array.isArray(capacity.desks)&&capacity.desks.length?`<div class="edition-desks" aria-label="Fresh approved by desk">${capacity.desks.map(desk=>`<a href="#Editions" class="desk-count" data-empty="${desk.approved===0}"><span>${safe(title(desk.section))}</span><strong>${number(desk.approved)}</strong></a>`).join('')}</div>`:''}
+    <div class="edition-progress-notes"><span><b>${number(remaining)}</b> fresh remaining</span>${capacity.carried?`<span>${number(capacity.carried)} carryovers</span>`:''}${missing.length?`<span class="missing-desks">${safe(missing.length===7?'All desks':missing.length>2?`${missing.length} desks`:missing.map(title).join(', '))} awaiting coverage</span>`:''}</div>
+    ${desks.length && missing.length!==7?`<div class="edition-desks" aria-label="Fresh approved by desk">${desks.map(desk=>`<a href="#Editions" class="desk-count" data-empty="${desk.approved===0}"><span>${safe(title(desk.section))}</span><strong>${number(desk.approved)}</strong></a>`).join('')}</div>`:''}
     <div class="edition-actions">${link('Editions','Edition inventory')}${link('Diagnostics','Diagnostics')}</div>`, 'edition-hero');
 }
 
@@ -48,7 +51,7 @@ function sourceHealth(snapshot, analytics) {
   return card(`<div class="panelhead"><h2>Sources</h2>${link('Sources','Registry')}</div><div class="health-body"><div class="health-total">${healthy===null?'—':number(healthy)+'%'} <span>healthy</span></div><div class="muted">${number(health.registered)} active feeds</div>
     <div class="health-track" role="img" aria-label="${segments.map(([name,value])=>`${name} ${number(value)}`).join(', ')}">${segments.map(([,value,color])=>`<span style="width:${Math.max(0,value*100/Math.max(total,1))}%;background:${color}"></span>`).join('')}</div>
     <div class="health-rows">${segments.filter(([name,value])=>value>0||name==='Healthy'||name==='Failing').map(([name,value,color])=>`<div class="health-row"><i style="background:${color}"></i>${name}<b>${number(value)}</b></div>`).join('')}</div></div>
-    <div class="health-footer"><span>Last poll</span><span>${safe(time(health.lastSuccess))}</span></div>`, 'health-card');
+    <div class="health-footer"><span>Last poll · UTC</span><span>${safe(time(health.lastSuccess))}</span></div>`, 'health-card');
 }
 
 function pipeline(analytics) {
@@ -71,10 +74,9 @@ function issues(analytics, loading) {
   const codes=(analytics.issues||[]).map(value=>typeof value==='string'?value:value.code||'Diagnostic flag');
   const priority=code=>/edition_delayed|publication|daily_limit|edition_limit/.test(code)?0:/failure|expired|unhealthy|error|held/.test(code)?1:2;
   codes.sort((a,b)=>priority(a)-priority(b));
-  const target=code=>/model|limit|quota/.test(code)?'Models':/feed/.test(code)?'Sources':/held|edition|publication/.test(code)?'Diagnostics':/stage|lease/.test(code)?'Pipeline':'Operations';
   return card(`<div class="panelhead"><h2>Needs attention</h2>${codes.length?badge(String(codes.length),'warn'):''}</div>
-    ${codes.length?`<ul class="attention-list">${codes.slice(0,4).map(code=>`<li><a href="#${target(code)}"><span class="attention-indicator" data-urgent="${priority(code)===0}"></span><span>${safe(title(code))}</span>${icon('arrow',13)}</a></li>`).join('')}</ul>`:`<div class="attention-empty">${loading?'Loading diagnostics…':analytics.complete?'No recorded issues.':'Diagnostics unavailable.'}</div>`}
-    <div class="attention-footer">${link('Operations',codes.length>4?`View all ${codes.length} flags`:'View diagnostics')}</div>`, 'attention-card');
+    ${codes.length?`<ul class="attention-list">${codes.slice(0,4).map(code=>`<li><a href="#${issueDestination(code).route}"><span class="attention-indicator" data-urgent="${priority(code)===0}"></span><span>${safe(issueLabel(code,analytics.windowHours))}</span>${icon('arrow',13)}</a></li>`).join('')}</ul>`:`<div class="attention-empty">${loading?'Loading diagnostics…':analytics.complete?'No recorded issues.':'Diagnostics unavailable.'}</div>`}
+    <div class="attention-footer">${link('Operations?records=issues',codes.length>4?`View all ${codes.length} flags`:'View diagnostics')}</div>`, 'attention-card');
 }
 
 export function renderOverview(snapshot, analytics, loading=false) {
@@ -85,7 +87,7 @@ export function renderOverview(snapshot, analytics, loading=false) {
 function queueChart(snapshot, loading) {
   const items = Object.entries(snapshot.jobs || {});
   const max = Math.max(1,...items.map(([,value])=>Number(value)||0));
-  return `<div class="panelhead"><h2>Job queue</h2>${link('Pipeline','View queue')}</div><div class="queue-chart">${items.map(([state,count])=>`<div class="queue-row"><span>${safe(title(state))}</span><div class="queue-track"><div style="width:${100 * Number(count || 0) / max}%;background:${state === 'held' ? 'var(--chart-4)' : state === 'succeeded' ? 'var(--chart-3)' : 'var(--chart)'}"></div></div><b>${number(count)}</b></div>`).join('') || '<div class="empty-state">No queue data.</div>'}</div><div class="panel-footer">${loading ? 'Loading hourly history…' : 'Hourly history unavailable. Refresh to retry.'}</div>`;
+  return `<div class="panelhead"><h2>Job queue</h2>${link('Pipeline?records=jobs','View queue')}</div><div class="queue-chart">${items.map(([state,count])=>`<div class="queue-row"><span>${safe(title(state))}</span><div class="queue-track"><div style="width:${100 * Number(count || 0) / max}%;background:${state === 'held' ? 'var(--chart-4)' : state === 'succeeded' ? 'var(--chart-3)' : 'var(--chart)'}"></div></div><b>${number(count)}</b></div>`).join('') || '<div class="empty-state">No queue data.</div>'}</div><div class="panel-footer">${loading ? 'Loading hourly history…' : 'Hourly history unavailable. Refresh to retry.'}</div>`;
 }
 
 export function bindOverview(root, snapshot, analytics, loading = false) {
@@ -107,7 +109,7 @@ export function bindOverview(root, snapshot, analytics, loading = false) {
       <div class="kpis" role="group" aria-label="Throughput metric">${kpis(snapshot,analytics)}</div>
       <div class="plot">${[4,3,2,1,0].map(i=>`<div class="gridline" style="top:${(4-i)*25}%"><span>${number(max*i/4)}</span></div>`).join('')}
       <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${safe(labels[activeMetric])}, hourly"><path d="${path} L${width},${height} L0,${height} Z" fill="var(--chart)" opacity=".09"/><path d="${path}" stroke="var(--chart)" stroke-width="1.8" stroke-linejoin="round" fill="none" vector-effect="non-scaling-stroke"/></svg>
-      <div class="axis">${rows.map((row,index)=>index % Math.ceil(rows.length/6) === 0 ? `<span style="left:${100*index / Math.max(1,rows.length-1)}%">${safe(time(row.bucket))}</span>` : '').join('')}</div><output hidden></output></div><div class="panel-footer"><span>Hourly observations</span><span>Local time</span></div>`;
+      <div class="axis">${rows.map((row,index)=>index % Math.ceil(rows.length/6) === 0 ? `<span style="left:${100*index / Math.max(1,rows.length-1)}%">${safe(time(row.bucket))}</span>` : '').join('')}</div><output hidden></output></div><div class="panel-footer"><span>Hourly observations</span><span>UTC</span></div>`;
     panel.querySelector('[data-chart-period]').onchange = event => { period = Number(event.target.value); drawChart(); };
     for(const button of panel.querySelectorAll('.kpi'))button.onclick=()=>{activeMetric=button.dataset.metric;drawChart();};
     const plot = panel.querySelector('.plot'), tooltip = panel.querySelector('output');

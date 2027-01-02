@@ -1,6 +1,6 @@
 import { icon, escapeHTML as esc } from './icons.js';
 import { renderOverview, bindOverview } from './overview.js';
-import { renderView, bindViews, mountViewComponents } from './views.js';
+import { renderView, bindViews, mountViewComponents, captureViewControls } from './views.js';
 import { renderDiagnostics, bindDiagnostics, loadDiagnostics, renderAssistant, bindAssistant, loadAssistant, setAssistantPage, setAssistantMode } from './diagnostics.js';
 import { renderTools, bindTools } from './tools.js';
 import { installPrimitives, mountWorkspaceTabs, pruneComponents } from './ui.js';
@@ -27,11 +27,12 @@ const cache = new Map(), specialPages = new Map(), scrollPositions = new Map();
 const sourceFor = name => ['Pipeline', 'Models'].includes(name) ? 'pipeline' : viewRoutes[name];
 const needsAnalytics = name => ['Overview','Pipeline','Models','Operations','Editions'].includes(name);
 const fresh = record => record && Date.now() - record.updated < 90000;
+let routeOptions = {};
 let workspace = {}, page, generation = 0, analyticsRequest = null, analyticsCheckedAt = 0, pendingDraw = false;
 const palette = $('#dialog');
 const href = name => '#' + encodeURIComponent(name);
 const time = value => new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-const getPage = () => { try { return pages.find(name => name === decodeURIComponent(location.hash.slice(1))) || 'Overview'; } catch { return 'Overview'; } };
+const getPage = () => { try { return pages.find(name => name === decodeURIComponent(location.hash.slice(1).split('?')[0])) || 'Overview'; } catch { return 'Overview'; } };
 
 $('nav').innerHTML = navigation.map(section => `<div class="nav-section">${section.name}</div>${section.pages.map(name => `<a href="${href(name)}" data-page="${name}">${icon(name)}<span>${name}</span></a>`).join('')}`).join('');
 for (const id of ['menu','search','help','refresh']) $('#' + id).insertAdjacentHTML('afterbegin', icon(id));
@@ -160,18 +161,16 @@ function draw() {
   if (!record) return;
   const display = displayData();
   if(page==='Overview'){root.innerHTML=renderOverview(display.overview,display.analytics,!!analyticsRequest);bindOverview(root,display.overview,display.analytics,!!analyticsRequest);}
-  else { root.innerHTML=renderView(page,display); if(typeof mountViewComponents==='function')mountViewComponents(root); }
+  else { const saved=typeof captureViewControls==='function'?captureViewControls(root):null;root.innerHTML=renderView(page,display); if(typeof mountViewComponents==='function')mountViewComponents(root,saved,routeOptions); }
   setConnection(true,record.updated);
 }
 function canRedraw() {
-  const activeTab=root.querySelector('[data-table-tab][aria-selected="true"]');
-  if(activeTab&&activeTab!==root.querySelector('[data-table-tab]'))return false;
   if(root.querySelector('details[open],[data-row-toggle][aria-expanded="true"]'))return false;
   if(root.contains(document.activeElement))return false;
-  return ![...root.querySelectorAll('[data-table-search],[data-column-filter]')].some(element=>element.value);
+  return true;
 }
-function redraw() {
-  if(root.childElementCount&&!canRedraw()){pendingDraw=true;return;}
+function redraw(force=false) {
+  if(!force&&root.childElementCount&&!canRedraw()){pendingDraw=true;return;}
   pendingDraw=false;draw();
 }
 // Keep the current controls and focus intact until a deferred refresh is safe.
@@ -201,11 +200,11 @@ function mountSpecial() {
     let node=specialPages.get(tool);
     if(!node){
       node=document.createElement('div');node.innerHTML=renderTools(tool,workspace);
-      if(adminTab)node.dataset.adminTab=adminTab;
+      if(adminTab){node.dataset.adminTab=adminTab;node.dataset.source=routeOptions.source||'';node.dataset.group=routeOptions.group||'';}
       specialPages.set(tool,node);root.append(node);bindTools(node,tool,workspace);
     } else {
       root.append(node);
-      if(adminTab&&node.dataset.adminTab!==adminTab){node.dataset.adminTab=adminTab;node.dispatchEvent(new Event('pager-admin-tab'));}
+      if(adminTab&&(node.dataset.adminTab!==adminTab||routeOptions.source||routeOptions.group)){node.dataset.adminTab=adminTab;node.dataset.source=routeOptions.source||'';node.dataset.group=routeOptions.group||'';node.dispatchEvent(new Event('pager-admin-tab'));}
     }
     return;
   }
@@ -222,7 +221,7 @@ async function refresh(force=true) {
   try {
     const value=await getJSON('/api/views/'+source);
     if(token!==generation)return;
-    cache.set(source,{value,updated:Date.now()});redraw();
+    cache.set(source,{value,updated:Date.now()});redraw(force);
     if(needsAnalytics(selected))enrich(force);
   } catch(error) {
     if(token!==generation)return;
@@ -231,7 +230,7 @@ async function refresh(force=true) {
 }
 function route() {
   if(location.hash==='#Chat')window.history.replaceState(null,'','#Assistant');
-  const oldPage=page;if(oldPage)scrollPositions.set(oldPage,window.scrollY);page=getPage();generation++;pendingDraw=false;notice();
+  const oldPage=page;if(oldPage)scrollPositions.set(oldPage,window.scrollY);page=getPage();routeOptions=location.hash.includes('?')?Object.fromEntries(new URLSearchParams(location.hash.split('?')[1])):{};generation++;pendingDraw=false;notice();
   if(page==='Assistant'&&oldPage&&oldPage!=='Assistant')previousWorkspace=oldPage;
   if(oldPage==='Assistant'&&assistantNode)assistantContent.append(assistantNode);
   document.body.classList.toggle('assistant-full',page==='Assistant');

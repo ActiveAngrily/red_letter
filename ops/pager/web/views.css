@@ -456,9 +456,31 @@
 .quick-filters { display:flex;gap:3px;border:1px solid var(--line);background:var(--surface-subtle);border-radius:6px;padding:2px; }
 .quick-filters button { font-size:11px;padding:4px 9px;min-height:28px;border-radius:4px;white-space:nowrap; }
 .quick-filters button[aria-pressed=true] { color:var(--text);background:var(--surface);box-shadow:0 0 0 1px var(--line); }
-.secondary-view .data-panel .table-scroll { max-height:calc(100dvh - 355px);min-height:150px;overflow:auto; }
+.secondary-view .data-panel .table-scroll { max-height:calc(100dvh - 360px);min-height:90px;overflow:auto; }
 .secondary-view .data-panel .data-table th { position:sticky;top:0;z-index:2;background:var(--surface-subtle); }
-.secondary-view .data-table td { padding-top:9px;padding-bottom:9px; }
+.secondary-view .data-table td { padding-top:5px;padding-bottom:5px; }
 .secondary-view .status-pill { font-size:11px; }
 .secondary-view .table-footer { min-height:45px; }
 @media(max-width:740px){.table-tools{flex-wrap:wrap}.quick-filters{overflow:auto;max-width:100%}.table-options{margin-left:0}.secondary-view .data-panel .table-scroll{max-height:500px}.secondary-view .table-tabs{overflow:auto}.table-tabs .table-more{margin-left:0;flex:none}}
+
+
+.secondary-view .metric-grid, .secondary-view .metric-grid[data-metric-count="3"] { grid-auto-columns:minmax(0,1fr); }
+.table-pagination[hidden] { display:none; }
+.quota-cell { max-width:220px;min-width:120px;font-size:12px;line-height:1.45; }
+.quota-cell strong { font-size:13px;font-weight:620; }
+.quota-cell span { color:var(--muted); }
+.quota-cell[data-tone=bad] strong,.quota-cell[data-tone=bad] .quota-exhausted { color:var(--bad); }
+.quota-exhausted { margin-left:8px;font-size:10px; }
+.quota-track { height:5px;background:var(--line);border-radius:4px;margin-top:5px;overflow:hidden; }
+.quota-track i { display:block;height:100%;background:var(--good);transition:width .2s ease; }
+.quota-cell[data-tone=warn] .quota-track i { background:var(--warn); }
+.quota-cell[data-tone=bad] .quota-track i { background:var(--bad); }
+.record-actions { display:flex;align-items:center;gap:10px; }
+.record-advanced { border-top:1px solid var(--line);margin-top:12px;padding-top:8px; }
+.record-advanced summary { cursor:pointer;font-size:12px;color:var(--muted); }
+.record-advanced[open] .record-fields { margin-top:10px; }
+.secondary-view .record-detail { max-width:none;padding:12px 17px; }
+.secondary-view .table-footer { min-height:36px;padding-top:7px;padding-bottom:7px; }
+.secondary-view .data-panel .table-scroll { overscroll-behavior:contain; }
+
+.issue-link { display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:550; }

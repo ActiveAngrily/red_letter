@@ -9,7 +9,7 @@ const count = value => Number.isFinite(value) ? value.toLocaleString() : 'Unavai
 const date = value => {
   const d = new Date(value)
   return Number.isNaN(d.valueOf()) ? String(value ?? '') : d.toLocaleString(undefined, {
-    year:'numeric', month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', timeZoneName:'short'
+    year:'numeric', month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', timeZone:'UTC', hourCycle:'h23', timeZoneName:'short'
   })
 }
 const qs = selector => document.querySelector(selector)
@@ -34,11 +34,11 @@ function renderReport(root) {
   if (!report) {
     slot.innerHTML = '<option>Unavailable</option>'
     slot.disabled = true
-    reportNode.innerHTML = '<div class="panel empty-state">No edition report is available.</div>'
+    reportNode.innerHTML = state.loading ? '<div class="panel loading" role="status">Loading edition diagnostics…</div>' : '<div class="panel empty-state">No edition report is available.</div>'
     return
   }
   const choices = report.availablePlans || []
-  const selected = selectedSlot()
+  const selected = state.loading && state.slot ? state.slot : selectedSlot()
   // An explicitly selected historic edition can be outside the recent list.
   const options = choices.some(p => p.slot === selected) || !selected
     ? choices : [{slot:selected, state:report.edition?.state}, ...choices]
@@ -46,6 +46,10 @@ function renderReport(root) {
     `<option value="${escapeHTML(p.slot)}" ${p.slot === selected ? 'selected' : ''}>${escapeHTML(date(p.slot))} · ${escapeHTML(human(p.state))}</option>`
   ).join('') : '<option>No edition plans</option>'
   slot.disabled = state.loading || !options.length
+  if(state.loading && state.slot && state.slot !== selectedSlot()){
+    reportNode.innerHTML='<div class="panel loading" role="status">Loading selected edition and article-quality measurements…</div>';
+    return
+  }
   const edition = report.edition
   if (!edition) {
     reportNode.innerHTML = '<div class="panel empty-state">No edition plans are available for analysis.</div>'
@@ -115,13 +119,12 @@ function renderReport(root) {
   reportNode.innerHTML = `<div class="diagnostic-summary">
     ${metrics.map(([label,value]) => `<div class="metric-card"><span class="metric-label">${escapeHTML(label)}</span><strong class="metric-value">${typeof value === 'string' ? escapeHTML(value) : count(value)}</strong></div>`).join('')}
   </div>
-  <section class="panel diagnostic-section"><div class="diagnostic-section-heading"><h3>Quality flags <span class="muted">(${warnings.length} to review)</span></h3>
+  <div class="diagnostic-report-grid"><section class="panel diagnostic-section"><div class="diagnostic-section-heading"><h3>Quality flags <span class="muted">(${warnings.length} to review)</span></h3>
     ${statusPill(edition.state, edition.state === 'held' ? 'warn' : 'good')}</div>
     <ul class="diagnostic-flags">${flagHTML}</ul>
     ${otherFlags.length ? `<details class="diagnostic-extra"><summary>Additional signals (${otherFlags.length})</summary><ul class="diagnostic-flags">${flagRows(otherFlags)}</ul></details>` : ''}
   </section>
-  <div class="diagnostic-columns">
-    <section class="panel diagnostic-section"><h3>Desk approvals</h3>
+  <div class="diagnostic-side"><section class="panel diagnostic-section"><h3>Desk approvals</h3>
       <p class="diagnostic-note">Counts recorded in the edition plan.</p>
       <div class="diagnostic-desk-list">${deskHTML}</div>
     </section>
@@ -129,7 +132,8 @@ function renderReport(root) {
       <p class="diagnostic-note">Current assignment versions for this edition.</p>
       <div class="diagnostic-desk-list">${inventoryHTML}</div>
     </section>
-  </div>${qualityHTML}${evidenceHTML}`
+    ${evidenceHTML}</div>
+  </div>${qualityHTML}`
 }
 
 function paintReport(root=current()) {

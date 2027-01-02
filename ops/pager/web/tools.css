@@ -203,3 +203,22 @@
 .feed-advanced textarea { margin-top:10px;width:100%; }
 @media(max-width:1000px){ .terminal-workspace .terminal-grid.reference-open{grid-template-columns:1fr}.sql-engine small{display:none}.feed-form-columns{grid-template-columns:1fr} }
 @media(max-width:640px){ .terminal-main{height:clamp(390px,calc(100dvh - 180px),620px)}.feed-fields{grid-template-columns:1fr}.sql-engine{order:8}.query-toolbar .tool-toolbar-spacer{display:none}.admin-session-bar{align-items:flex-start}.admin-toolbar #admin-group{max-width:none}.terminal-target{width:auto}.terminal-target select{max-width:195px}.terminal-actions{margin-left:0} }
+
+
+/* Keep large production catalogs and result sets independently scrollable. */
+@media(min-width:821px) and (min-height:620px){
+  .sql-grid { height:calc(100dvh - 158px);min-height:420px; }
+  .catalog-pane,.sql-main { min-height:0;overflow:hidden; }
+  .schema-tables { min-height:0;max-height:none;flex:1 1 0; }
+  .catalog-footer { flex-shrink:0; }
+  .code-editor { flex:0 0 auto;height:clamp(155px,27vh,300px);max-height:50%; }
+  .query-output { overflow:auto;min-height:0; }
+  .query-results { max-height:none; }
+}
+.setting-row { padding:8px 15px; }
+.setting-control { display:grid;grid-template-columns:minmax(0,1fr) 58px 58px;gap:6px;max-width:520px;width:100%;justify-self:end; }
+.setting-control input,.setting-control select,.setting-control textarea { width:100%; }
+.setting-control button { min-width:0;padding-inline:6px; }
+.setting-control button:disabled { opacity:.42; }
+.feed-permissions { grid-template-columns:repeat(2,minmax(0,1fr)); }
+@media(max-width:640px){.setting-control{max-width:none;}}

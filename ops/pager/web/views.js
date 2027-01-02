@@ -63,8 +63,8 @@ function format(kind, value) {
   if (kind === 'date') return dateText(value);
   if (kind === 'bytes') return bytes(value);
   if (kind === 'duration') return duration(value);
-  if (kind === 'ms') return missing(value) ? '—' : num(value) + ' ms';
-  if (kind === 'seconds') return missing(value) ? '—' : num(value) + ' s';
+  if (kind === 'ms') return typeof value === 'number' && value >= 1000 ? duration(value/1000) : missing(value) ? '—' : num(value) + ' ms';
+  if (kind === 'seconds') return duration(value);
   if (kind === 'state') return stateName(value);
   if (kind === 'label') return missing(value) ? '—' : human(value);
   return plain(value);
@@ -77,13 +77,30 @@ function orderValue(kind, value) {
   }
   return typeof value === 'number' ? value : format(kind, value);
 }
-function details(row) {
-  const entries = Object.entries(row);
+function fieldList(entries) {
+  return `<div class="record-fields">${entries.map(([key,value]) => `<div class="record-field"><span>${esc(human(key))}</span>${
+    value && typeof value === 'object' && !Array.isArray(value) ? `<pre>${esc(JSON.stringify(value, null, 2))}</pre>` : `<strong>${esc(plain(value))}</strong>`
+  }</div>`).join('')}</div>`;
+}
+function details(row, isFeed) {
+  const health = obj(row.health);
+  const summary = isFeed ? [
+    ['Health', stateName(healthState(row))],
+    ['Reason', human(health.error_code || health.current_reason || health.reason_code || health.last_error || health.error)],
+    ['Consecutive failures', health.consecutive_failures],
+    ['Last success', dateText(health.succeeded_at)],
+    ['Next poll', dateText(health.next_poll_at || health.next_due_at)]
+  ].filter(([,value])=>!missing(value)) : [];
   return `<div class="record-detail">
-    <div class="record-detail-head"><strong>Record details</strong><button type="button" class="detail-close" data-detail-close aria-label="Close record details">${icon('close')}</button></div>
-    <div class="record-fields">${entries.map(([key,value]) => `<div class="record-field"><span>${esc(human(key))}</span>${
-      value && typeof value === 'object' ? `<pre>${esc(JSON.stringify(value, null, 2))}</pre>` : `<strong>${esc(plain(value))}</strong>`
-    }</div>`).join('')}</div></div>`;
+    <div class="record-detail-head"><strong>${isFeed ? 'Feed health' : 'Record details'}</strong><div class="record-actions">${isFeed ? `<a class="button-secondary" href="#Feed%20management?source=${encodeURIComponent(row.id)}">Manage feed</a>`:''}<button type="button" class="detail-close" data-detail-close aria-label="Close record details">${icon('close')}</button></div></div>
+    ${isFeed ? `${fieldList(summary)}<details class="record-advanced"><summary>Full feed record</summary>${fieldList(Object.entries(row))}</details>` : fieldList(Object.entries(row))}</div>`;
+}
+function quotaCell(value, limit) {
+  if (missing(value) && missing(limit)) return '—';
+  const known = Number.isFinite(limit) && limit > 0 && Number.isFinite(value);
+  const fraction = known ? Math.min(100, Math.max(0, 100*value/limit)) : 0;
+  const state = known && value >= limit ? 'bad' : known && fraction >= 80 ? 'warn' : 'neutral';
+  return `<div class="quota-cell" data-tone="${state}"><div><strong>${esc(plain(value))}</strong><span> / ${esc(plain(limit))}</span>${state==='bad'?'<span class="quota-exhausted" title="Recorded configured call budget exhausted">Limit reached</span>':''}</div>${known?`<div class="quota-track" role="progressbar" aria-label="${esc(plain(value))} of ${esc(plain(limit))} calls" aria-valuenow="${Math.round(fraction)}" aria-valuemin="0" aria-valuemax="100"><i style="width:${fraction}%"></i></div>`:''}</div>`;
 }
 function cell(row, column, index, id) {
   const value = get(row, column.key);
@@ -98,6 +115,8 @@ function cell(row, column, index, id) {
   if (column.kind === 'state') {
     return `<td${attr}>${badge(stateName(value),tone(value))}</td>`;
   }
+  if (column.kind === 'issueLink') {const destination=issueDestination(value);return `<td${attr}><a class="issue-link" href="#${destination.route}">${esc(destination.label)} ${icon('arrow',13)}</a></td>`;}
+  if (column.kind === 'quota') return `<td${attr}>${quotaCell(value,get(row,column.limit))}</td>`;
   const classes = ['number','bytes','duration','ms','seconds'].includes(column.kind) ? ' class="numeric-cell"' : '';
   const title = column.kind === 'date' && !missing(value) ? ` title="${esc(value)}"` : '';
   return `<td${classes}${attr}${title}>${esc(format(column.kind, value))}</td>`;
@@ -108,7 +127,7 @@ function uniqueValues(rows, key) {
 }
 function tablePanel(view, s, active) {
   const id = view.toLowerCase() + '-' + s.id;
-  const filterValues = s.filters.map(f => uniqueValues(s.rows, f.key));
+  const filterValues = s.filters.map((f,i) => s.id==='registry'&&i===0 ? [...new Set(['ok','error','disabled','unpolled',...uniqueValues(s.rows,f.key)])] : uniqueValues(s.rows, f.key));
   const filters = s.filters.length ? `<details class="filter-menu">
     <summary>${icon('filter')}<span>Filters</span><b data-filter-badge hidden></b></summary>
     <div class="filter-popover"><div class="filter-heading"><strong>Filter records</strong><button type="button" data-clear-filters>Clear all</button></div>
@@ -137,10 +156,10 @@ function tablePanel(view, s, active) {
       <tbody>${rows}<tr class="table-empty"${count ? ' hidden' : ''}><td colspan="${s.columns.length}">No records available.</td></tr></tbody>
     </table></div>
     <div class="table-footer"><span data-table-count aria-live="polite">${count ? `1–${Math.min(15,count)} of ${num(count)} records` : '0 records'}</span>
-      <div class="table-pagination"><label>Rows <select data-page-size aria-label="Rows per page"><option value="10">10</option><option value="15" selected>15</option><option value="25">25</option><option value="50">50</option></select></label>
+      <div class="table-pagination"${count <= 10 ? ' hidden' : ''}><label>Rows <select data-page-size aria-label="Rows per page"><option value="10">10</option><option value="15" selected>15</option><option value="25">25</option><option value="50">50</option></select></label>
       <button type="button" data-page-prev disabled aria-label="Previous page">${icon('left')}</button>
       <span data-page-number>1 / ${Math.max(1,Math.ceil(count/15))}</span>
-      <button type="button" data-page-next${count <= 10 ? ' disabled' : ''} aria-label="Next page">${icon('right')}</button></div>
+      <button type="button" data-page-next${count <= 15 ? ' disabled' : ''} aria-label="Next page">${icon('right')}</button></div>
     </div>
   </section>`;
 }
@@ -151,7 +170,7 @@ function view(title, description, metrics, sections) {
   const first = sections[0];
   const primary = sections.slice(0,3);
   const more = sections.slice(3).map(s=>({value:s.id,label:s.title,count:s.rows.length}));
-  const action = title==='Sources'?'<a class="button-secondary admin-table-link" href="#Feed%20management">Manage feeds</a>':title==='Models'?'<a class="button-secondary admin-table-link" href="#Administration">Configure models</a>':'';
+  const action = title==='Sources'?'<a class="button-secondary admin-table-link" href="#Feed%20management">Manage feeds</a>':title==='Models'?'<a class="button-secondary admin-table-link" href="#Administration?group=Models">Configure models</a>':'';
   const windowText = description.match(/over the last [\d,]+ hours/)?.[0];
   return `<div class="secondary-view">
     ${metrics.length ? `<div class="metric-grid" data-metric-count="${metrics.length}">${metrics.map(m => metric(...m)).join('')}</div>` : ''}
@@ -162,7 +181,7 @@ function view(title, description, metrics, sections) {
       ${sections.length > 1 ? `<div class="table-tabs" role="tablist" aria-label="${esc(title)} records">${sections.map((s,i) => {
         const id = title.toLowerCase() + '-' + s.id;
         return `<button type="button" id="${id}-tab" role="tab" aria-controls="${id}-panel" aria-selected="${i===0}" tabindex="${i===0?0:-1}" data-table-tab="${s.id}" data-panel-title-text="${esc(s.title)}"${primary.includes(s)?'':' hidden data-extra-tab'}>${esc(s.title)}<span>${num(s.rows.length)}</span></button>`;
-      }).join('')}${more.length?`<div class="table-more" data-more-tabs="${esc(JSON.stringify(more))}"></div>`:''}${windowText?`<span class="table-window">${esc(windowText.replace('over the last','Last'))}</span>`:''}${title==='Models'?action:''}</div>` : ''}
+      }).join('')}${more.length?`<div class="table-more" data-more-tabs="${esc(JSON.stringify(more))}"></div>`:''}${windowText?`<span class="table-window">${esc(title==='Models' ? windowText.replace('over the last','Usage · last') : windowText.replace('over the last','Activity · last'))}</span>`:''}${title==='Models'?action:''}</div>` : ''}
       ${sections.map((s,i) => {
         const panel = tablePanel(title,s,i===0);
         return sections.length===1?panel.replace('role="tabpanel" aria-labelledby="'+title.toLowerCase()+'-'+s.id+'-tab"', 'role="region" aria-label="'+esc(s.title)+'"'):panel;
@@ -198,21 +217,21 @@ function editions(data) {
     section('plans','Edition plans',plans,[
       col('Edition slot','slot','date',{sub:'id'}), col('State','state','state'),
       col('Requested',r => capacity(r).requested,'number'), col('Fresh approved',r => capacity(r).approvedNew,'number'),
-      col('Shortfall',r => capacity(r).shortfall,'number'), col('Updated','updated_at','date')
+      col('Plan shortfall',r => capacity(r).shortfall,'number'), col('Updated','updated_at','date')
     ],[filter('State','state',stateName)]),
     section('inventory','Story inventory',inventory,[
       col('Edition slot','edition_slot','date'), col('Status','status','state'), col('Stories','stories','number'),
       col('Past deadline','past_deadline','number')
     ],[filter('Status','status',stateName)])
   ];
-  if (Array.isArray(a.recentPublications)) sections.push(section('publications','Publications',publications,[
+  if (Array.isArray(a.recentPublications)) sections.push(section('publications',a.windowHours ? `Publications · ${num(a.windowHours)}h` : 'Recent publications',publications,[
     col('Scheduled','scheduled_at','date'), col('Published','published_at','date'),
     col('Referenced articles','referenced_articles','number'), col('Available articles','currently_available','number')
   ]));
   const c = capacity(plans[0] || {});
   return view('Editions','Edition plans, story inventory and publication history.',[
     ['Recent plans',plans.length], ['Inventory stories',inventory.reduce((n,r) => n+(Number(r.stories)||0),0)],
-    ['Fresh approved',c.approvedNew], ['Target',c.requested]
+    ['Latest fresh approvals',Number.isFinite(c.approvedNew)&&Number.isFinite(c.requested)?`${num(c.approvedNew)} / ${num(c.requested)}`:c.approvedNew]
   ],sections);
 }
 function pipeline(data) {
@@ -271,8 +290,9 @@ function models(data) {
     col('P95 duration','p95_ms','ms'), col('Last call','last_call','date')
   ],[filter('Role','role',human),filter('Model','model'),filter('Lifecycle','lifecycle',stateName)])];
   if (Array.isArray(a.quotas)) sections.push(section('quotas','Provider quotas',quotas,[
-    col('Model','model'), col('Last minute','last_minute','number'), col('Minute limit','last_minute_limit','number'),
-    col('Pacific day','pacific_day','number'), col('Daily limit','last_daily_limit','number'),
+    col('Model','model'), col('Calls · last minute','last_minute','quota',{limit:'last_minute_limit'}),
+    col('Calls · Pacific day','pacific_day','quota',{limit:'last_daily_limit'}),
+    col('Calls · Pacific half-day',r=>r.model?.endsWith('-lite')?r.pacific_half_day:null,'quota',{limit:r=>r.model?.endsWith('-lite')&&Number.isFinite(r.last_daily_limit)?Math.max(1,Math.floor(r.last_daily_limit/2)):null}),
     col('Rate limits · 48h','rate_limited_48h','number'), col('Retry until','retry_until','date')
   ],[filter('Model','model')]));
   if (Array.isArray(a.modelDeferrals)) sections.push(section('deferrals','Deferrals',deferrals,[
@@ -289,6 +309,20 @@ function models(data) {
     ['Deferrals',Array.isArray(a.modelDeferrals) ? deferrals.reduce((n,r)=>n+(Number(r.attempts)||0),0) : null]
   ],sections);
 }
+export function issueDestination(code) {
+  if (/edition_limit/.test(code)) return {route:'Models?records=deferrals',label:'Model deferrals'};
+  if (/model|limit|quota|provider/.test(code)) return {route:'Models',label:'Models & quotas'};
+  if (/feed_claim/.test(code)) return {route:'Pipeline?records=claims',label:'Feed claims'};
+  if (/feed/.test(code)) return {route:'Sources?health=error',label:'Feed health'};
+  if (/held_job/.test(code)) return {route:'Pipeline?records=jobs',label:'Job queues'};
+  if (/held|edition|publication/.test(code)) return {route:'Diagnostics',label:'Edition diagnostics'};
+  if (/stage|lease|stale_run/.test(code)) return {route:'Pipeline?records=problems',label:'Stage problems'};
+  if (/index|database/.test(code)) return {route:'Operations?records=database',label:'Database'};
+  return {route:'Operations?records=host',label:'Host status'};
+}
+export function issueLabel(code, hours) {
+  return code === 'no_publication' && Number.isFinite(hours) ? `No publication · last ${num(hours)}h` : human(code);
+}
 function operations(data) {
   const a = obj(data.analytics), host = obj(data.server || a.server), services = obj(host.services);
   const db = obj(a.database), issues = arr(a.issues), releases = arr(host.releaseEvents);
@@ -301,7 +335,7 @@ function operations(data) {
     ? Object.entries(value).map(([key,entry]) => human(key)+' '+plain(entry)).join(' · ') : value;
   const sections = [
     ...(Array.isArray(a.issues) ? [section('issues','Diagnostic issues',issueRows,[
-      col('Issue','code','label'), col('Signal',() => 'attention','state')
+      col('Issue',r=>issueLabel(r.code,a.windowHours)), col('Investigate','code','issueLink')
     ])] : []),
     section('host','Host status',hostRows,[col('Signal','name','label'),col('Value',r => hostSummary(r.value))]),
     section('services','Services',serviceRows,[col('Service','name'),col('Result','result','state')],[filter('Result','result',stateName)]),
@@ -380,13 +414,14 @@ function update(panel, resetPage = false) {
   empty.querySelector('td').textContent = rows.length ? 'No records match these filters.' : 'No records available.';
   panel.querySelector('[data-table-count]').textContent = matches.length
     ? `${num(start+1)}–${num(Math.min(start+state.size,matches.length))} of ${num(matches.length)} records` : '0 records';
+  panel.querySelector('.table-pagination').hidden = matches.length <= 10;
   panel.querySelector('[data-page-number]').textContent = `${state.page} / ${pages}`;
   panel.querySelector('[data-page-prev]').disabled = state.page <= 1;
   panel.querySelector('[data-page-next]').disabled = state.page >= pages;
   for(const button of panel.querySelectorAll('[data-health-filter]'))button.setAttribute('aria-pressed',String(button.dataset.healthFilter===(filters[0]||'')));
   const badge = panel.querySelector('[data-filter-badge]');
   if (badge) {
-    const count = filters.filter(Boolean).length;
+    const count = filters.slice(panel.querySelector('[data-health-filter]')?1:0).filter(Boolean).length;
     badge.hidden = !count;
     badge.textContent = String(count);
   }
@@ -400,9 +435,55 @@ function moreMenu(workspace, selected='') {
     if(button)selectTab(button);
   });
 }
-export function mountViewComponents(root) {
+function recordIdentity(row) {
+  const data=JSON.parse(row.dataset.record);
+  return JSON.stringify(data.id ?? data.source_id ?? data.key ?? data.name ?? data.code ?? data);
+}
+export function captureViewControls(root) {
+  return {
+    selected: root.querySelector('[data-table-tab][aria-selected="true"]')?.dataset.tableTab,
+    panels: [...root.querySelectorAll('[data-table-panel]')].map(panel=>({
+      id:panel.id, state:{...stateFor(panel)},
+      search:panel.querySelector('[data-table-search]').value,
+      filters:[...panel.querySelectorAll('[data-column-filter]')].map(el=>el.value),
+      scroll:panel.querySelector('.table-scroll').scrollTop,
+      expanded:[...panel.querySelectorAll('[data-row-toggle][aria-expanded="true"]')].map(button=>recordIdentity(button.closest('[data-table-row]')))
+    }))
+  };
+}
+export function mountViewComponents(root, saved, options={}) {
   pruneComponents();
-  root.querySelectorAll('.table-workspace').forEach(workspace=>moreMenu(workspace,workspace.querySelector('[data-table-tab][aria-selected="true"]')?.dataset.tableTab));
+  for(const prior of saved?.panels||[]){
+    const panel=[...root.querySelectorAll('[data-table-panel]')].find(el=>el.id===prior.id);
+    if(!panel)continue;
+    Object.assign(stateFor(panel),prior.state);
+    panel.querySelector('[data-table-search]').value=prior.search;
+    panel.querySelector('[data-page-size]').value=String(prior.state.size);
+    panel.querySelectorAll('[data-column-filter]').forEach((el,i)=>{el.value=prior.filters[i]||'';});
+    if(prior.state.sort>=0){
+      const button=panel.querySelector(`[data-sort="${prior.state.sort}"]`);
+      if(button){button.closest('th').setAttribute('aria-sort',prior.state.direction===1?'ascending':'descending');button.querySelector('svg').outerHTML=icon(prior.state.direction===1?'up':'down');}
+    }
+    update(panel);
+    for(const row of panel.querySelectorAll('[data-table-row]:not([hidden])')){
+      if(!prior.expanded.includes(recordIdentity(row)))continue;
+      const button=row.querySelector('[data-row-toggle]'), detail=row.nextElementSibling;
+      button.setAttribute('aria-expanded','true');
+      detail.firstElementChild.innerHTML=details(JSON.parse(row.dataset.record),panel.id==='sources-registry-panel');
+      detail.hidden=false;
+    }
+    panel.querySelector('.table-scroll').scrollTop=prior.scroll;
+  }
+  root.querySelectorAll('.table-workspace').forEach(workspace=>{
+    const wanted=options.records||saved?.selected;
+    const tab=[...workspace.querySelectorAll('[data-table-tab]')].find(el=>el.dataset.tableTab===wanted);
+    if(tab){selectTab(tab);if(options.records)delete options.records;}
+    else moreMenu(workspace,workspace.querySelector('[data-table-tab][aria-selected="true"]')?.dataset.tableTab);
+  });
+  if(options.health){
+    const panel=root.querySelector('#sources-registry-panel');
+    if(panel){panel.querySelector('[data-column-filter="0"]').value=options.health;update(panel,true);delete options.health;}
+  }
 }
 function selectTab(tab, focus = false) {
   const workspace = tab.closest('.table-workspace');
@@ -461,7 +542,7 @@ export function bindViews(root) {
       const row = toggle.closest('[data-table-row]');
       const detail = row.nextElementSibling;
       toggle.setAttribute('aria-expanded',String(open));
-      if (open) detail.firstElementChild.innerHTML = details(JSON.parse(row.dataset.record));
+      if (open) detail.firstElementChild.innerHTML = details(JSON.parse(row.dataset.record),panel.id==='sources-registry-panel');
       else detail.firstElementChild.replaceChildren();
       detail.hidden = !open;
       return;

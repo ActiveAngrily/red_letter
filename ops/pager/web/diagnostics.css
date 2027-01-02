@@ -277,3 +277,15 @@ body.assistant-full #content { height: 100%; display: flex; min-width: 0; min-he
 @media(max-width:640px){.diagnostic-select { display:grid;width:100%; }.diagnostic-select select{min-width:0;} .diagnostic-summary{grid-template-columns:repeat(2,minmax(0,1fr));}}
 
 .diagnostic-summary { margin-bottom:12px; }
+
+
+.diagnostic-report-grid { display:grid;grid-template-columns:minmax(0,1.4fr) minmax(280px,1fr);gap:12px;align-items:start;margin-bottom:12px; }
+.diagnostic-side { display:grid;gap:10px;min-width:0; }
+.diagnostic-side .diagnostic-desk-list { margin-top:8px; }
+.diagnostic-side .diagnostic-desk { padding:5px 0;font-size:12px; }
+.diagnostic-side .diagnostic-note { font-size:11px; }
+.diagnostic-side .diagnostic-section { padding:12px 15px; }
+.diagnostic-side .diagnostic-section:first-child .diagnostic-desk-list { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px; }
+.diagnostic-report-grid .diagnostic-flag { padding:9px 0; }
+@media(max-width:900px){ .diagnostic-report-grid { grid-template-columns:minmax(0,1fr); } }
+@media(min-width:1150px) and (max-width:1550px){body.assistant-open .diagnostic-report-grid{grid-template-columns:minmax(0,1fr);}}

@@ -48,7 +48,7 @@ const window = {
   }
 };
 const context = {
-  document, window, location, Date, Map, Set, encodeURIComponent, decodeURIComponent,
+  document, window, location, Date, Map, Set, URLSearchParams, encodeURIComponent, decodeURIComponent,
   localStorage:{getItem(){return null;},setItem(){}},
   matchMedia:()=>({matches:false,addEventListener(){}}),
   icon:()=>'', esc:String,
@@ -61,7 +61,7 @@ const context = {
   setTimeout
 };
 const source = fs.readFileSync(process.argv[2], 'utf8').replace(/^import .*;\n/gm, '');
-vm.runInNewContext(source+'\nglobalThis.pager = {route, refresh, cache, displayData};', context);
+vm.runInNewContext(source+'\nglobalThis.pager = {route, refresh, cache, displayData, getPage, get routeOptions(){return routeOptions;}};', context);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const navigate = name => {location.hash='#'+encodeURIComponent(name);context.pager.route();};
 const take = path => {
@@ -89,6 +89,11 @@ const take = path => {
   assert.equal(data.analytics.stages[0].stage,'compact');
   assert.equal(data.analytics.quotas[0].model,'detail');
   assert.equal(renders.at(-1).page,'Models');
+  location.hash='#Models?records=deferrals';
+  context.pager.route();
+  assert.equal(context.pager.getPage(),'Models');
+  assert.equal(context.pager.routeOptions.records,'deferrals');
+  assert.equal(pending.length,0,'Deep links reuse the existing pipeline cache');
 
   navigate('SQL Editor');
   const sql = mounts[0].node;
