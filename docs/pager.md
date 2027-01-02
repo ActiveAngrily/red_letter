@@ -91,7 +91,7 @@ red-letter-pager --env staging web --port 0
 The dashboard binds to `127.0.0.1` and connects over the existing authenticated
 SSH gateway. It requires no browser-facing admin endpoint or additional VM
 service. The appearance menu changes between light, dark and system themes.
-Use Cmd/Ctrl+K to navigate and Cmd/Ctrl+B to toggle the sidebar. Open Assistant from the top bar to keep the conversation beside any workspace page. Stop the
+Use Cmd/Ctrl+K to navigate and Cmd/Ctrl+B to toggle the sidebar. Open Assistant from the top bar to keep the conversation beside any workspace page. Use Assistant in the navigation or the expand button on the dock for the full conversation workspace. Both views share the active chat, draft and up to eight recent session conversations. Replies support safe Markdown, including tables and code blocks, and can be copied or branched from their checkpoints. Stop the
 local process with Ctrl+C; launch again to create a new private session.
 
 | Workspace | Function |
@@ -136,7 +136,7 @@ terminal export supports longer windows up to 720 hours.
 The interface draws on [Databricks workspace navigation and themes](https://docs.databricks.com/gcp/en/workspace/navigate-workspace),
 [SQL editor interactions](https://docs.databricks.com/aws/en/sql/user/sql-editor/),
 [query history](https://docs.databricks.com/aws/en/sql/user/queries/query-history)
-and [shadcn/ui's AI Elements](https://ui.shadcn.com/docs/ai-elements), including
+and the [Prompt Kit chat interaction patterns](https://github.com/ibelick/prompt-kit/blob/main/llms-full.txt), as well as [shadcn/ui's AI Elements](https://ui.shadcn.com/docs/ai-elements), including
 its [checkpoint](https://ui.shadcn.com/docs/ai-elements/base/checkpoint) and
 [chat](https://ui.shadcn.com/docs/ai-elements/base/chat) patterns. Pager uses its
 own styles and existing lightweight browser modules.

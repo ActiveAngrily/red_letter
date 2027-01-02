@@ -191,12 +191,26 @@ export function bindDiagnostics(root) {
 }
 
 const assistant = {
-  page:'Workspace', status:null, statusAt:0, statusLoading:false,
-  sessionId:null, slot:null, messages:[], busy:false, trace:[], draft:'', error:''
+  page:'Overview', status:null, statusAt:0, statusLoading:false, statusError:'',
+  threads:[], activeId:0, nextId:1
 }
 const assistantCurrent = () => qs('[data-pager-assistant]')
 const assistantRoot = root => root?.matches?.('[data-pager-assistant]') ? root : root?.querySelector?.('[data-pager-assistant]')
 const assistantReady = () => !!assistant.status?.authenticated
+const activeThread = () => assistant.threads.find(thread => thread.id === assistant.activeId)
+const titleFor = thread => thread.messages.find(message => message.role === 'user')?.text.replace(/\s+/g,' ').slice(0,64) || 'New conversation'
+function createThread(previous = {}) {
+  if (assistant.threads.length >= 8) {
+    const index = assistant.threads.findLastIndex(thread => !thread.busy && thread.id !== assistant.activeId)
+    if (index < 0) return null
+    assistant.threads.splice(index,1)
+  }
+  const thread = {id:assistant.nextId++, sessionId:null, slot:null, messages:[], busy:false, trace:[], draft:'', error:'', scrollTop:0, follow:true, ...previous}
+  assistant.threads.unshift(thread)
+  assistant.activeId = thread.id
+  return thread
+}
+createThread()
 
 // Render a small Markdown subset. Escape every text fragment before adding
 // fixed markup, and leave links and HTML as ordinary text.
@@ -213,7 +227,23 @@ function formatAssistantText(text) {
     if (items.length) blocks.push('<' + listType + '>' + items.map(item => '<li>' + inline(item) + '</li>').join('') + '</' + listType + '>')
     paragraph = []; items = []; listType = ''
   }
-  for (const line of String(text).split(/\r?\n/)) {
+  const lines = String(text).split(/\r?\n/)
+  const cells = line => line.trim().replace(/^\||\|$/g,'').split('|').map(cell=>cell.trim())
+  for (let i=0; i<lines.length; i++) {
+    const line=lines[i]
+    if (/^\s*```/.test(line)) {
+      flush();const code=[]
+      while(i+1<lines.length&&!/^\s*```/.test(lines[i+1]))code.push(lines[++i])
+      if(i+1<lines.length)i++
+      blocks.push('<pre><code>'+escapeHTML(code.join('\n'))+'</code></pre>');continue
+    }
+    if (line.includes('|') && i+1<lines.length && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i+1])) {
+      const head=cells(line);flush();i++;const rows=[]
+      while(i+1<lines.length&&lines[i+1].includes('|')&&lines[i+1].trim()&&cells(lines[i+1]).length===head.length)rows.push(cells(lines[++i]))
+      blocks.push('<div class="chat-table-scroll"><table><thead><tr>'+head.map(value=>'<th>'+inline(value)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(value=>'<td>'+inline(value)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>');continue
+    }
+    const heading=/^#{1,4}\s+(.+)$/.exec(line)
+    if(heading){flush();blocks.push('<h3>'+inline(heading[1])+'</h3>');continue}
     const match = /^\s*(?:([-*])|([0-9]+)\.)\s+(.+)$/.exec(line)
     if (!line.trim()) { flush(); continue }
     if (match) {
@@ -229,163 +259,186 @@ function formatAssistantText(text) {
   return blocks.join('')
 }
 
+const suggestions = [
+  ['Feed health', 'Which feeds have repeated failures, and what are the recorded reasons?'],
+  ['Edition readiness', 'How close is the latest edition to its fresh-article target?'],
+  ['Model quotas', 'Which model quotas or rate limits are affecting the pipeline?'],
+  ['Article quality', 'Summarize the latest available article-quality measurements and review flags.']
+]
+const arrowUp = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>'
+const arrowDown = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14m-6-6 6 6 6-6"/></svg>'
+const copyIcon = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>'
+const branchIcon = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 8v9m12-9a9 9 0 0 1-9 9H6"/></svg>'
+let paintedThread = null, paintedMessages = '', paintedHistory = ''
+
 export function renderAssistant() {
-  return '<div class="pager-assistant" data-pager-assistant></div>'
+  return `<div class="pager-assistant" data-pager-assistant data-mode="dock">
+    <aside class="chat-history" aria-label="Conversation history">
+      <div class="chat-history-head"><h2>Conversations</h2><button type="button" class="chat-icon-button" data-new-thread aria-label="New conversation" title="New conversation">+</button></div>
+      <div class="chat-history-list" data-chat-history></div>
+      <div class="chat-history-foot">Session history · up to 8 chats</div>
+    </aside>
+    <div class="chat-main"><div class="sr-only" role="status" data-chat-announcement></div>
+      <div class="chat-toolbar"><div class="chat-heading"><span class="chat-workspace-label">Workspace assistant</span><strong data-chat-title>New conversation</strong></div><div class="chat-toolbar-actions"><button class="chat-icon-button" data-chat-history-toggle type="button" aria-label="Show conversations" aria-expanded="false" title="Conversations">${branchIcon}</button><button type="button" data-new-thread class="chat-icon-button" aria-label="New conversation" title="New conversation">+</button></div></div>
+      <div class="chat-context-bar"><span class="chat-context-label" data-assistant-page></span><button type="button" class="chat-connection" data-chat-status title="Refresh Codex sign-in status"><span class="chat-status-dot"></span><span data-chat-status-text>Checking Codex…</span></button></div>
+      <div class="chat-scroll-region"><div class="diagnostic-transcript" tabindex="0" aria-label="Chat conversation"><div class="chat-reading-column" data-chat-messages></div></div><button type="button" class="chat-jump" data-chat-jump hidden>${arrowDown} Latest</button></div>
+      <div class="chat-composer-area"><div class="chat-composer-inner"><div data-chat-error class="chat-error" role="alert" hidden></div>
+        <form class="diagnostic-compose chat-composer" data-chat-form><label class="sr-only" for="diagnostic-question">Ask Pager</label><textarea id="diagnostic-question" data-chat-input maxlength="1500" rows="1" placeholder="Ask about newsroom analytics…"></textarea><div class="chat-composer-actions"><span class="chat-model-label">Codex · ChatGPT</span><span data-chat-count class="chat-count" hidden></span><button type="submit" class="chat-send" aria-label="Send message" title="Send message (Enter)">${arrowUp}</button></div></form>
+        <div class="chat-composer-note">Enter to send · Shift+Enter for a new line<span class="chat-data-note">Aggregate analytics are sent to your signed-in Codex service.</span></div>
+      </div></div>
+    </div>
+  </div>`
 }
 
 export function setAssistantPage(page) {
-  assistant.page = String(page || 'Workspace').slice(0, 80)
-  const label = assistantCurrent()?.querySelector('[data-assistant-page]')
-  if (label) label.textContent = assistant.page
-}
-
-function paintAssistant(root=assistantCurrent()) {
-  root = assistantRoot(root)
-  if (!root?.isConnected) return
-  const codex = assistant.status
-  const messageHTML = assistant.messages.map(m => {
-    const checkpoint = m.role === 'assistant' && m.jobId
-      ? `<button type="button" class="diagnostic-checkpoint" data-checkpoint="${escapeHTML(m.jobId)}" ${assistant.busy ? 'disabled' : ''}>◇ Continue from checkpoint</button>` : ''
-    return `<div class="diagnostic-message" data-role="${m.role === 'user' ? 'user' : 'assistant'}">
-      <div class="diagnostic-message-label">${m.role === 'user' ? 'You' : 'Pager assistant'}</div>
-      <div class="diagnostic-message-text">${m.role === 'user' ? escapeHTML(m.text) : formatAssistantText(m.text)}</div>${checkpoint}</div>`
-  }).join('')
-  const trace = assistant.trace.length ? `<div class="diagnostic-trace" role="status">${escapeHTML(assistant.trace.join(' · '))}</div>` : ''
-  root.innerHTML = `<div class="assistant-context"><span>Context</span><strong data-assistant-page>${escapeHTML(assistant.page)}</strong></div>
-    <div class="assistant-status">${statusPill(codex?.authenticated ? 'ChatGPT signed in' : 'Unavailable', codex?.authenticated ? 'good' : 'warn')}
-      <span>${escapeHTML(codex?.message || (assistant.statusLoading ? 'Checking local Codex…' : 'Codex status unavailable.'))}</span></div>
-    <div class="assistant-thread-head"><span>Conversation</span>
-      <button type="button" class="button-secondary" data-new-thread ${assistant.busy || !assistant.messages.length ? 'disabled' : ''}>New thread</button></div>
-    <div class="diagnostic-transcript" aria-live="polite">
-      ${messageHTML || '<p class="diagnostic-chat-empty">Ask about feeds, pipeline activity, model quotas or edition quality.</p>'}${trace}
-    </div>
-    ${assistant.error ? `<div class="diagnostic-error" role="alert">${escapeHTML(assistant.error)}</div>` : ''}
-    <form class="diagnostic-compose" data-chat-form>
-      <label for="diagnostic-question">Question</label>
-      <textarea id="diagnostic-question" data-chat-input maxlength="1500" rows="3"
-        placeholder="Ask about newsroom analytics…" ${!assistantReady() || assistant.busy ? 'disabled' : ''}>${escapeHTML(assistant.draft)}</textarea>
-      <div class="diagnostic-compose-actions"><span>Enter to send</span>
-        <button type="submit" class="button-primary" ${!assistantReady() || assistant.busy ? 'disabled' : ''}>${assistant.busy ? 'Working…' : 'Send'}</button></div>
-      <p class="diagnostic-note">Aggregate analytics and your question are sent to your signed-in Codex service. Avoid including credentials.</p>
-    </form>`
-  const transcript = root.querySelector('.diagnostic-transcript')
-  if (transcript) transcript.scrollTop = transcript.scrollHeight
-}
-
-export async function loadAssistant(root=assistantCurrent()) {
-  root = assistantRoot(root)
-  if (!root) return
-  if (assistant.status && Date.now() - assistant.statusAt < 30000) {
-    paintAssistant(root)
-    return
-  }
-  if (assistant.statusLoading) return
-  assistant.statusLoading = true
-  assistant.error = ''
-  paintAssistant(root)
-  try {
-    assistant.status = await api('/api/diagnostics/status')
-    assistant.statusAt = Date.now()
-  } catch (error) {
-    assistant.status = null
-    assistant.error = error.message || 'Unable to check local Codex.'
-  } finally {
-    assistant.statusLoading = false
-    paintAssistant()
-  }
-}
-
-function resetThread() {
-  assistant.sessionId = null
-  assistant.slot = null
-  assistant.messages = []
-  assistant.trace = []
-  assistant.draft = ''
-  assistant.error = ''
-}
-
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
-async function sendQuestion(text) {
-  if (assistant.busy || !assistantReady() || !text.trim()) return
-  const question = text.trim().slice(0, 1500)
-  assistant.busy = true
-  assistant.error = ''
-  assistant.draft = ''
-  assistant.trace = ['Submitting question']
-  const userMessage = {role:'user', text:question}
-  assistant.messages.push(userMessage)
+  if (page !== 'Assistant') assistant.page = String(page || 'Workspace').slice(0,80)
   paintAssistant()
-  try {
-    // A thread retains its edition context across page navigation.
-    const slot = assistant.sessionId ? assistant.slot : (assistant.page === 'Diagnostics' ? selectedSlot() : null)
-    const job = await api('/api/diagnostics/chat', {message:question, sessionId:assistant.sessionId || undefined, slot:slot || undefined})
-    assistant.sessionId = job.sessionId
-    assistant.slot = slot
-    const started = Date.now()
-    let result = job
-    while (result.status === 'running') {
-      await sleep(1100)
-      if (Date.now() - started > 120000) throw Error('The response timed out. Start a new thread before retrying.')
-      result = await api('/api/diagnostics/chat/' + encodeURIComponent(job.jobId))
-      assistant.trace = result.trace?.length ? result.trace : ['Waiting for Codex']
-      paintAssistant()
-    }
-    if (result.status !== 'completed') throw Error(result.error || 'The assistant could not complete the request.')
-    assistant.slot = result.slot || assistant.slot
-    assistant.messages.push({role:'assistant', text:result.answer || '', jobId:job.jobId})
-  } catch (error) {
-    assistant.error = error.message || 'The assistant could not complete the request.'
-    if (assistant.messages.at(-1) === userMessage) assistant.messages.pop()
-    assistant.draft = question
-  } finally {
-    assistant.busy = false
-    assistant.trace = []
-    paintAssistant()
+}
+export function setAssistantMode(mode) {
+  const root = assistantCurrent()
+  if (!root) return
+  const next=mode==='full'?'full':'dock'
+  if(root.dataset.mode===next){paintAssistant(root);return}
+  root.dataset.mode=next
+  root.classList.remove('history-open')
+  root.querySelector('[data-chat-history-toggle]')?.setAttribute('aria-expanded','false')
+  paintAssistant(root,true)
+  fitComposer(root.querySelector('[data-chat-input]'))
+}
+function fitComposer(input) {
+  input.style.height = 'auto'
+  input.style.height = Math.min(144, Math.max(44, input.scrollHeight)) + 'px'
+}
+function scrollToLatest(root, smooth=false) {
+  const viewport = root.querySelector('.diagnostic-transcript')
+  if (smooth && typeof viewport.scrollTo === 'function' && !matchMedia('(prefers-reduced-motion: reduce)').matches) viewport.scrollTo({top:viewport.scrollHeight,behavior:'smooth'})
+  else viewport.scrollTop=viewport.scrollHeight
+  activeThread().follow = true
+  root.querySelector('[data-chat-jump]').hidden = true
+}
+function savePosition(root=assistantCurrent()) {
+  if (!root||root.closest('[hidden]')) return
+  const viewport = root.querySelector('.diagnostic-transcript')
+  const thread = activeThread()
+  thread.scrollTop=viewport.scrollTop
+  thread.follow=viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<48
+}
+function threadHistory() {
+  return assistant.threads.map(thread => `<button type="button" class="chat-history-item" data-thread-id="${thread.id}" aria-current="${thread.id===assistant.activeId?'true':'false'}"><span>${escapeHTML(titleFor(thread))}</span>${thread.busy?'<i class="chat-history-busy" aria-label="Working"></i>':''}</button>`).join('')
+}
+function messageMarkup(thread) {
+  if (!thread.messages.length) return `<div class="chat-welcome"><div class="chat-welcome-mark" aria-hidden="true"></div><h2>What would you like to know?</h2><p>Explore your newsroom’s activity, investigate an edition, or uncover operational issues.</p><div class="chat-suggestions">${suggestions.map(([label,prompt],i)=>`<button type="button" data-suggestion="${i}"><strong>${label}</strong><span>${escapeHTML(prompt)}</span></button>`).join('')}</div></div>`
+  return thread.messages.map((message,index)=>{
+    const reply=message.role==='assistant'
+    return `<article class="chat-message" data-role="${reply?'assistant':'user'}">${reply?'<div class="chat-response-heading"><span class="chat-response-mark" aria-hidden="true"></span><span>Pager</span></div>':''}<div class="chat-message-text">${reply?formatAssistantText(message.text):escapeHTML(message.text)}</div><div class="chat-message-actions"><button type="button" class="chat-icon-button" data-copy-message="${index}" title="Copy message" aria-label="Copy message">${copyIcon}</button>${reply&&message.jobId?`<button type="button" class="chat-icon-button" data-checkpoint="${escapeHTML(message.jobId)}" title="Branch from this reply" aria-label="Branch from this reply" ${thread.busy?'disabled':''}>${branchIcon}<span>Branch</span></button>`:''}</div></article>`
+  }).join('')
+}
+function paintAssistant(root=assistantCurrent(), force=false) {
+  root=assistantRoot(root)
+  if(!root?.isConnected)return
+  const thread=activeThread(), viewport=root.querySelector('.diagnostic-transcript'), input=root.querySelector('[data-chat-input]')
+  const history=threadHistory()
+  if(history!==paintedHistory||force){root.querySelector('[data-chat-history]').innerHTML=history;paintedHistory=history}
+  root.querySelector('[data-chat-title]').textContent=titleFor(thread)
+  root.querySelector('[data-assistant-page]').textContent=thread.slot?`Edition · ${date(thread.slot)}`:assistant.page==='Diagnostics'?'Selected edition':'Newsroom analytics'
+  const status=root.querySelector('[data-chat-status]')
+  status.dataset.state=assistantReady()?'ready':assistant.statusLoading?'loading':'unavailable'
+  root.querySelector('[data-chat-status-text]').textContent=assistantReady()?'Connected':assistant.statusLoading?'Connecting…':'Sign-in required'
+  status.title=assistant.status?.message||'Refresh Codex connection status'
+  const key=JSON.stringify(thread.messages)
+  if(paintedThread!==thread.id||key!==paintedMessages||force){
+    const switched=paintedThread!==thread.id
+    root.querySelector('[data-chat-messages]').innerHTML=messageMarkup(thread)+'<div class="chat-task" data-chat-task hidden></div>'
+    paintedThread=thread.id;paintedMessages=key
+    if(switched||force)viewport.scrollTop=thread.scrollTop
+    if(thread.follow)scrollToLatest(root)
   }
+  const task=root.querySelector('[data-chat-task]')
+  task.hidden=!thread.busy
+  const trace=thread.trace.at(-1)||'Working…'
+  if(task.dataset.trace!==trace){task.dataset.trace=trace;task.innerHTML=`<span class="chat-working-dot"></span><span role="status">${escapeHTML(trace)}</span>`}
+  if(thread.busy&&thread.follow)scrollToLatest(root)
+  root.querySelector('[data-chat-jump]').hidden=thread.follow
+  const error=root.querySelector('[data-chat-error]'), message=thread.error||assistant.statusError
+  error.textContent=message;error.hidden=!message
+  if(input.value!==thread.draft){input.value=thread.draft;fitComposer(input)}
+  input.disabled=!assistantReady()||thread.busy
+  const atLimit=thread.messages.filter(m=>m.role==='user').length>=6
+  input.placeholder=atLimit?'Start a new conversation to continue.':'Ask about newsroom analytics…'
+  input.disabled ||= atLimit
+  root.querySelectorAll('[data-checkpoint]').forEach(button=>{button.disabled=thread.busy})
+  root.querySelector('.chat-send').disabled=input.disabled||!thread.draft.trim()||assistant.threads.filter(t=>t.busy).length>=2
+  const count=root.querySelector('[data-chat-count]');count.textContent=`${thread.draft.length} / 1500`;count.hidden=thread.draft.length<1200
 }
 
-const boundAssistants = new WeakSet()
+export async function loadAssistant(root=assistantCurrent(), force=false) {
+  root=assistantRoot(root);if(!root)return
+  if(!force&&assistant.status&&Date.now()-assistant.statusAt<30000){paintAssistant(root);return}
+  if(assistant.statusLoading)return
+  assistant.statusLoading=true;assistant.statusError='';paintAssistant(root,true)
+  try{assistant.status=await api('/api/diagnostics/status');assistant.statusAt=Date.now()}
+  catch(error){assistant.status=null;assistant.statusError=error.message||'Unable to check local Codex.'}
+  finally{assistant.statusLoading=false;paintAssistant()}
+}
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+async function sendQuestion(text) {
+  const thread=activeThread(), question=text.trim().slice(0,1500)
+  if(thread.busy||!assistantReady()||!question||assistant.threads.filter(t=>t.busy).length>=2||thread.messages.filter(m=>m.role==='user').length>=6)return
+  thread.busy=true;thread.error='';thread.draft='';thread.follow=true;thread.trace=['Submitting question']
+  const userMessage={role:'user',text:question};thread.messages.push(userMessage);paintAssistant()
+  try {
+    const slot=thread.sessionId?thread.slot:assistant.page==='Diagnostics'?selectedSlot():null
+    const job=await api('/api/diagnostics/chat',{message:question,sessionId:thread.sessionId||undefined,slot:slot||undefined})
+    thread.sessionId=job.sessionId;thread.slot=slot
+    const started=Date.now();let result=job
+    while(result.status==='running'){
+      await sleep(1100)
+      if(Date.now()-started>120000)throw Error('The response timed out. Start a new conversation before retrying.')
+      result=await api('/api/diagnostics/chat/'+encodeURIComponent(job.jobId));thread.trace=result.trace?.length?result.trace:['Waiting for Codex'];if(activeThread()===thread)paintAssistant()
+    }
+    if(result.status!=='completed')throw Error(result.error||'The assistant could not complete the request.')
+    thread.slot=result.slot||thread.slot;thread.messages.push({role:'assistant',text:result.answer||'',jobId:job.jobId})
+    if(activeThread()===thread){const announcement=assistantCurrent()?.querySelector('[data-chat-announcement]');if(announcement)announcement.textContent='Pager replied.'}
+  }catch(error){thread.error=error.message||'Unable to complete the request.';if(thread.messages.at(-1)===userMessage)thread.messages.pop();thread.draft=question}
+  finally{thread.busy=false;thread.trace=[];paintAssistant()}
+}
+
+const boundAssistants=new WeakSet()
 export function bindAssistant(root) {
-  if (!root || boundAssistants.has(root)) return
+  root=assistantRoot(root);if(!root||boundAssistants.has(root))return
   boundAssistants.add(root)
-  root.addEventListener('input', event => {
-    if (event.target.matches('[data-chat-input]')) assistant.draft = event.target.value
-  })
-  root.addEventListener('keydown', event => {
-    if (event.target.matches('[data-chat-input]') && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-      event.preventDefault()
-      sendQuestion(event.target.value)
+  const viewport=root.querySelector('.diagnostic-transcript')
+  viewport.addEventListener('scroll',()=>{savePosition(root);root.querySelector('[data-chat-jump]').hidden=activeThread().follow},{passive:true})
+  root.addEventListener('input',event=>{if(event.target.matches('[data-chat-input]')){activeThread().draft=event.target.value;fitComposer(event.target);paintAssistant(root)}})
+  root.addEventListener('keydown',event=>{if(event.key==='Escape'&&root.classList.contains('history-open')){event.stopPropagation();root.classList.remove('history-open');const toggle=root.querySelector('[data-chat-history-toggle]');toggle.setAttribute('aria-expanded','false');toggle.focus();return}if(event.target.matches('[data-chat-input]')&&event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();sendQuestion(event.target.value)}})
+  root.addEventListener('submit',event=>{if(event.target.matches('[data-chat-form]')){event.preventDefault();sendQuestion(event.target.querySelector('[data-chat-input]').value)}})
+  root.addEventListener('click',async event=>{
+    const target=event.target.closest('button');if(!target)return
+    const thread=activeThread()
+    if(target.matches('[data-new-thread]')){
+      if(!thread.messages.length&&!thread.busy&&!thread.draft){root.querySelector('[data-chat-input]').focus();return}
+      savePosition(root);if(createThread()){paintAssistant(root,true);root.querySelector('[data-chat-input]').focus()}
+    }else if(target.matches('[data-thread-id]')){
+      savePosition(root);assistant.activeId=Number(target.dataset.threadId);root.classList.remove('history-open');root.querySelector('[data-chat-history-toggle]').setAttribute('aria-expanded','false');paintAssistant(root,true)
+    }else if(target.matches('[data-chat-history-toggle]')){
+      const opened=root.classList.toggle('history-open');target.setAttribute('aria-expanded',String(opened))
+    }else if(target.matches('[data-suggestion]')){
+      thread.draft=suggestions[Number(target.dataset.suggestion)]?.[1]||'';paintAssistant(root);root.querySelector('[data-chat-input]').focus()
+    }else if(target.matches('[data-chat-jump]'))scrollToLatest(root,true)
+    else if(target.matches('[data-chat-status]'))loadAssistant(root,true)
+    else if(target.matches('[data-copy-message]')){
+      try{await navigator.clipboard.writeText(thread.messages[Number(target.dataset.copyMessage)].text);target.title='Copied';target.setAttribute('aria-label','Copied');target.dataset.copied='true';setTimeout(()=>{target.title='Copy message';target.setAttribute('aria-label','Copy message');delete target.dataset.copied},1500)}catch{thread.error='Clipboard unavailable.';paintAssistant(root)}
+    }else if(target.matches('[data-checkpoint]')&&!thread.busy){
+      const oldMessages=thread.messages.slice();thread.busy=true;thread.trace=['Restoring checkpoint'];paintAssistant(root)
+      try{
+        const fork=await api('/api/diagnostics/chat/checkpoint',{jobId:target.dataset.checkpoint})
+        const messages=(fork.messages||[]).map((message,i)=>({role:message.role,text:message.text,jobId:oldMessages[i]?.text===message.text?oldMessages[i].jobId:undefined}))
+        const prior=assistant.activeId
+        if(!createThread({sessionId:fork.sessionId,slot:fork.slot,messages}))thread.error='Conversation limit reached.'
+        else if(prior!==thread.id)assistant.activeId=prior
+      }catch(error){thread.error=error.message||'This checkpoint is unavailable.'}
+      finally{thread.busy=false;thread.trace=[];paintAssistant(root,true)}
     }
   })
-  root.addEventListener('submit', event => {
-    if (!event.target.matches('[data-chat-form]')) return
-    event.preventDefault()
-    sendQuestion(event.target.querySelector('[data-chat-input]').value)
-  })
-  root.addEventListener('click', async event => {
-    const newThread = event.target.closest('[data-new-thread]')
-    const checkpoint = event.target.closest('[data-checkpoint]')
-    if (newThread && !assistant.busy) {
-      resetThread()
-      paintAssistant()
-      assistantCurrent()?.querySelector('[data-chat-input]')?.focus()
-    } else if (checkpoint && !assistant.busy) {
-      assistant.busy = true
-      assistant.error = ''
-      paintAssistant()
-      try {
-        const fork = await api('/api/diagnostics/chat/checkpoint', {jobId:checkpoint.dataset.checkpoint})
-        assistant.sessionId = fork.sessionId
-        assistant.messages = (fork.messages || []).map(m => ({role:m.role, text:m.text}))
-        assistant.slot = fork.slot
-        assistant.draft = ''
-      } catch (error) {
-        assistant.error = error.message || 'This checkpoint is unavailable.'
-      } finally {
-        assistant.busy = false
-        paintAssistant()
-        assistantCurrent()?.querySelector('[data-chat-input]')?.focus()
-      }
-    }
-  })
+  paintAssistant(root,true)
 }

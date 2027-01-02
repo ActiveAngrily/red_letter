@@ -8,6 +8,7 @@ const symbols = {
   'SQL Editor':'M3 6c0-2 4-4 9-4s9 2 9 4-4 4-9 4-9-2-9-4z M3 6v6c0 2 4 4 9 4s9-2 9-4V6 M3 12v6c0 2 4 4 9 4s9-2 9-4v-6',
   'Terminal':'M3 4h18v16H3z M6 8l4 4-4 4 M13 16h5',
   Diagnostics:'M3 13h4l3-8 4 14 3-6h4 M3 3h18v18H3z',
+  Assistant:'M4 4h16v13h-7l-5 4v-4H4z M8 9h8 M8 13h6',
   Chat:'M4 4h16v13h-7l-5 4v-4H4z M8 9h8 M8 13h6',
   refresh:'M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6 M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6',
   menu:'M4 4h16v16H4z M9 4v16 M5.5 8h1 M5.5 12h1',

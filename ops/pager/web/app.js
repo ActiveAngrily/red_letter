@@ -1,7 +1,7 @@
 import { icon } from './icons.js';
 import { renderOverview, bindOverview } from './overview.js';
 import { renderView, bindViews } from './views.js';
-import { renderDiagnostics, bindDiagnostics, loadDiagnostics, renderAssistant, bindAssistant, loadAssistant, setAssistantPage } from './diagnostics.js';
+import { renderDiagnostics, bindDiagnostics, loadDiagnostics, renderAssistant, bindAssistant, loadAssistant, setAssistantPage, setAssistantMode } from './diagnostics.js';
 import { renderTools, bindTools } from './tools.js';
 
 const $ = selector => document.querySelector(selector);
@@ -10,7 +10,7 @@ const sections = [
   {name: 'Workspace', pages: ['Overview']},
   {name: 'Newsroom', pages: ['Pipeline','Sources','Editions','Models']},
   {name: 'Data & compute', pages: ['SQL Editor','Terminal','Operations']},
-  {name: 'Investigation', pages: ['Diagnostics']}
+  {name: 'Investigation', pages: ['Diagnostics','Assistant']}
 ];
 const pages = sections.flatMap(section => section.pages);
 const viewRoutes = {Overview:'overview', Pipeline:'pipeline', Sources:'sources', Editions:'editions', Models:'models', Operations:'operations'};
@@ -79,18 +79,26 @@ async function getJSON(path) {
 }
 getJSON('/api/workspace').then(value => { workspace = value || {}; renderResource(); }).catch(() => {});
 
-let assistantMounted = false;
-const assistantDock = $('#assistant-dock'), assistantContent = $('#assistant-content'), assistantToggle = $('#assistant-toggle');
-assistantToggle.insertAdjacentHTML('afterbegin', icon('Chat',17));
-$('#assistant-close').innerHTML = icon('close',18);
-function openAssistant() {
-  if(!assistantMounted){assistantContent.innerHTML=renderAssistant();bindAssistant(assistantContent);assistantMounted=true;}
-  assistantDock.hidden=false;document.body.classList.add('assistant-open');assistantToggle.setAttribute('aria-expanded','true');assistantToggle.setAttribute('aria-label','Close assistant');
-  setAssistantPage(page||'Overview');loadAssistant(assistantContent.querySelector('[data-pager-assistant]')||assistantContent);
+let assistantNode, dockWanted=false, previousWorkspace='Overview';
+const assistantDock=$('#assistant-dock'), assistantContent=$('#assistant-content'), assistantToggle=$('#assistant-toggle');
+assistantToggle.insertAdjacentHTML('afterbegin',icon('Chat',17));
+$('#assistant-expand').innerHTML=icon('external',16);
+$('#assistant-close').innerHTML=icon('close',18);
+function mountAssistant(container, mode) {
+  if(!assistantNode){container.innerHTML=renderAssistant();assistantNode=container.querySelector('[data-pager-assistant]');bindAssistant(assistantNode);}
+  else if(assistantNode.parentElement!==container)container.append(assistantNode);
+  setAssistantPage(page==='Assistant'?previousWorkspace:page||'Overview');setAssistantMode(mode);loadAssistant(assistantNode);
 }
-function closeAssistant() { assistantDock.hidden=true;document.body.classList.remove('assistant-open');assistantToggle.setAttribute('aria-expanded','false');assistantToggle.setAttribute('aria-label','Open assistant');assistantToggle.focus(); }
-assistantToggle.onclick=()=>assistantDock.hidden?openAssistant():closeAssistant();
+function showDock() {
+  if(page==='Assistant')return;
+  assistantDock.hidden=false;mountAssistant(assistantContent,'dock');document.body.classList.add('assistant-open');assistantToggle.setAttribute('aria-expanded','true');assistantToggle.setAttribute('aria-label','Close assistant');
+}
+function openAssistant(){dockWanted=true;if(page==='Assistant'){location.hash='#'+encodeURIComponent(previousWorkspace);return;}showDock();}
+function hideDock(){assistantDock.hidden=true;document.body.classList.remove('assistant-open');assistantToggle.setAttribute('aria-expanded','false');assistantToggle.setAttribute('aria-label','Open assistant');}
+function closeAssistant(){dockWanted=false;hideDock();assistantToggle.focus();}
+assistantToggle.onclick=()=>page==='Assistant'?openAssistant():assistantDock.hidden?openAssistant():closeAssistant();
 $('#assistant-close').onclick=closeAssistant;
+$('#assistant-expand').onclick=()=>{location.hash='#Assistant';};
 
 function openModal(markup) {
   closeMenus();
@@ -185,18 +193,22 @@ async function refresh(force=true) {
   } finally { if(token===generation){button.disabled=false;button.querySelector('span').textContent='Refresh';} }
 }
 function route() {
-  const oldChat=location.hash==='#Chat';
-  page=getPage();generation++;notice();
-  if(oldChat){window.history.replaceState(null,'','#Overview');openAssistant();}
-  if(assistantMounted)setAssistantPage(page);
+  if(location.hash==='#Chat')window.history.replaceState(null,'','#Assistant');
+  const oldPage=page;page=getPage();generation++;notice();
+  if(page==='Assistant'&&oldPage&&oldPage!=='Assistant')previousWorkspace=oldPage;
+  if(oldPage==='Assistant'&&assistantNode)assistantContent.append(assistantNode);
+  document.body.classList.toggle('assistant-full',page==='Assistant');
+  if(page==='Assistant'){hideDock();assistantToggle.setAttribute('aria-label','Return to workspace with assistant panel');}
+  else if(assistantNode){setAssistantPage(page);if(dockWanted)showDock();else hideDock();}
   const section=sections.find(group=>group.pages.includes(page));
   $('#section-name').textContent=section.name;$('#breadcrumb-current').textContent=page;$('h1').textContent=page;
   document.title=`${page} · Pager`;
   for(const anchor of $('nav').querySelectorAll('a'))anchor.setAttribute('aria-current',anchor.dataset.page===page?'page':'false');
   if(matchMedia('(max-width:820px)').matches)document.body.classList.remove('fold');
-  const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal'].includes(page);
+  const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal','Assistant'].includes(page);
   root.replaceChildren();
-  if(viewRoutes[page]){draw();if(!loaded.has(page))refresh(false);}
+  if(page==='Assistant'){mountAssistant(root,'full');}
+  else if(viewRoutes[page]){draw();if(!loaded.has(page))refresh(false);}
   else mountSpecial();
   window.scrollTo(0,0);
 }
