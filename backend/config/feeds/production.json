@@ -518,8 +518,8 @@
     "id": "rbi",
     "publisher": "Reserve Bank of India",
     "section": "india",
-    "url": "https://www.rbi.org.in/pressreleases_rss.xml",
-    "source_page": "https://www.rbi.org.in/Scripts/rss.aspx",
+    "url": "https://web.rbi.org.in/pressreleases_rss.xml",
+    "source_page": "https://web.rbi.org.in/Scripts/rss.aspx",
     "default_offset": "+0530",
     "public_reuse": true,
     "synthesis_allowed": true,
@@ -530,14 +530,16 @@
     "poll_minutes": 15,
     "min_poll_minutes": 15,
     "article_hosts": [
-      "www.rbi.org.in"
+      "www.rbi.org.in",
+      "web.rbi.org.in"
     ],
     "embedding_allowed": true,
     "body_model_allowed": true,
     "permission_basis": "owner_confirmed",
     "permission_note": "Owner confirmed publisher retrieval, editorial synthesis and image reuse. Honor item-specific restrictions and access controls.",
     "image_hosts": [
-      "www.rbi.org.in"
+      "www.rbi.org.in",
+      "web.rbi.org.in"
     ]
   },
   {
@@ -9293,5 +9295,113 @@
     "image_storage_allowed": false,
     "image_publication_allowed": false,
     "source_page": "https://www.bing.com/news/search?q=ESPN&format=rss"
+  },
+  {
+    "id": "cbc-politics",
+    "publisher": "CBC News",
+    "section": "politics",
+    "url": "https://www.cbc.ca/webfeed/rss/rss-politics",
+    "source_page": "https://www.cbc.ca/rss/",
+    "terms_url": "https://www.cbc.ca/termsofuse",
+    "public_reuse": true,
+    "synthesis_allowed": true,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
+    "poll_minutes": 15,
+    "feed_brief_allowed": false,
+    "article_hosts": [
+      "www.cbc.ca"
+    ],
+    "independence_group": "cbc",
+    "min_poll_minutes": 15,
+    "feed_brief_fallback_allowed": true,
+    "embedding_allowed": true,
+    "body_model_allowed": true,
+    "permission_basis": "owner_confirmed",
+    "permission_note": "Owner confirmed publisher retrieval, editorial synthesis and image reuse. Honor item-specific restrictions and access controls.",
+    "image_hosts": [
+      "www.cbc.ca"
+    ]
+  },
+  {
+    "id": "cbc-world",
+    "publisher": "CBC News",
+    "section": "world",
+    "url": "https://www.cbc.ca/webfeed/rss/rss-world",
+    "source_page": "https://www.cbc.ca/rss/",
+    "terms_url": "https://www.cbc.ca/termsofuse",
+    "public_reuse": true,
+    "synthesis_allowed": true,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": true,
+    "image_publication_allowed": true,
+    "poll_minutes": 15,
+    "feed_brief_allowed": false,
+    "article_hosts": [
+      "www.cbc.ca"
+    ],
+    "independence_group": "cbc",
+    "min_poll_minutes": 15,
+    "feed_brief_fallback_allowed": true,
+    "embedding_allowed": true,
+    "body_model_allowed": true,
+    "permission_basis": "owner_confirmed",
+    "permission_note": "Owner confirmed publisher retrieval, editorial synthesis and image reuse. Honor item-specific restrictions and access controls.",
+    "image_hosts": [
+      "www.cbc.ca"
+    ]
+  },
+  {
+    "id": "guardian-us-politics",
+    "publisher": "The Guardian",
+    "section": "politics",
+    "url": "https://www.theguardian.com/us-news/us-politics/rss",
+    "public_reuse": true,
+    "synthesis_allowed": true,
+    "independence_group": "guardian",
+    "poll_minutes": 15,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": false,
+    "article_hosts": [
+      "www.theguardian.com"
+    ],
+    "min_poll_minutes": 15,
+    "feed_brief_fallback_allowed": true,
+    "embedding_allowed": true,
+    "body_model_allowed": true,
+    "permission_basis": "owner_confirmed",
+    "permission_note": "Same publisher and editorial scope as guardian-world. Respect item-specific restrictions and access controls. Text only.",
+    "source_page": "https://www.theguardian.com/us-news/us-politics/rss"
+  },
+  {
+    "id": "guardian-australia-politics",
+    "publisher": "The Guardian",
+    "section": "politics",
+    "url": "https://www.theguardian.com/australia-news/australian-politics/rss",
+    "public_reuse": true,
+    "synthesis_allowed": true,
+    "independence_group": "guardian",
+    "poll_minutes": 15,
+    "body_retrieval_allowed": true,
+    "article_evidence_allowed": true,
+    "image_storage_allowed": false,
+    "image_publication_allowed": false,
+    "feed_brief_allowed": false,
+    "article_hosts": [
+      "www.theguardian.com"
+    ],
+    "min_poll_minutes": 15,
+    "feed_brief_fallback_allowed": true,
+    "embedding_allowed": true,
+    "body_model_allowed": true,
+    "permission_basis": "owner_confirmed",
+    "permission_note": "Same publisher and editorial scope as guardian-world. Respect item-specific restrictions and access controls. Text only.",
+    "source_page": "https://www.theguardian.com/australia-news/australian-politics/rss"
   }
 ]

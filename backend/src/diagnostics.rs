@@ -13,7 +13,7 @@ pub async fn report(pool: &PgPool, hours: i64) -> Result<Value> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SET LOCAL statement_timeout = '12s'")
+    sqlx::query("SET LOCAL statement_timeout = '20s'")
         .execute(&mut *tx)
         .await?;
     let base = crate::runtime_config::base_registry()?;

@@ -1344,14 +1344,23 @@ fn title_matches(report: &str, title: &str) -> bool {
     let common = a.intersection(&b).count();
     common >= 2 && common as f64 / a.len() as f64 >= 0.65
 }
+pub(crate) fn bbc_rss_tracking(url: &Url) -> bool {
+    matches!(url.host_str(), Some("www.bbc.co.uk" | "www.bbc.com"))
+        && url.query_pairs().any(|(key, value)| {
+            matches!(key.as_ref(), "at_medium" | "at_campaign") && value.eq_ignore_ascii_case("rss")
+        })
+}
+
 fn same_article(a: &Url, b: &Url) -> bool {
     fn relevant_query(url: &Url) -> Vec<(String, String)> {
         let mut pairs: Vec<_> = url
             .query_pairs()
-            .filter(|(k, _)| {
+            .filter(|(k, value)| {
                 let key = k.to_ascii_lowercase();
                 !key.starts_with("utm_")
                     && !matches!(key.as_str(), "fbclid" | "gclid" | "mc_cid" | "mc_eid")
+                    && !(bbc_rss_tracking(url) && matches!(key.as_str(), "at_medium" | "at_campaign")
+                        && value.eq_ignore_ascii_case("rss"))
             })
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
@@ -3562,6 +3571,17 @@ mod tests {
             Some("Workers prepare beds")
         );
     }
+    #[test]
+    fn bbc_rss_tracking_preserves_article_identity() {
+        let canonical = Url::parse("https://www.bbc.co.uk/news/articles/cw0kkx3gdgz4o").unwrap();
+        let feed = Url::parse("https://www.bbc.co.uk/news/articles/cw0kkx3gdgz4o?at_medium=RSS&at_campaign=rss").unwrap();
+        assert!(same_article(&canonical, &feed));
+        let different = Url::parse("https://www.bbc.co.uk/news/articles/cw0kkx3gdgz4o?at_medium=RSS&at_campaign=rss&id=1").unwrap();
+        assert!(!same_article(&canonical, &different));
+        let non_bbc = Url::parse("https://example.org/story?at_medium=RSS&at_campaign=rss").unwrap();
+        assert!(!same_article(&non_bbc, &Url::parse("https://example.org/story").unwrap()));
+    }
+
     #[test]
     fn rejects_paywalls_mismatches_and_previews() {
         let base = Url::parse("https://news.example.org/story").unwrap();

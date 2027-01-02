@@ -117,7 +117,7 @@ job_reasons AS (
         WHEN reason='Expected text' OR reason='Expected an array' THEN 'invalid_model_output'
         WHEN reason IN ('job_age_exhausted','job_claims_exhausted','job_failures_exhausted') THEN reason
         WHEN reason='Daily model call budget exhausted' THEN 'daily_limit'
-        WHEN reason='Gemini edition-window budget exhausted' THEN 'edition_limit'
+        WHEN reason IN ('Gemini edition-window budget exhausted','Gemini editor allocation exhausted') THEN 'edition_limit'
         WHEN reason='Gemini rate limited' THEN 'minute_limit'
         WHEN reason='Model provider rate limited' THEN 'provider_429'
         WHEN reason='Model provider temporarily unavailable' THEN 'provider_unavailable'
@@ -273,8 +273,8 @@ activity AS (
     UNION ALL SELECT started_at, 'polls' FROM polls
     UNION ALL SELECT started_at, 'poll_errors' FROM polls WHERE outcome='error'
     UNION ALL SELECT event_at, 'expired_feed_claims' FROM feed_claim_events WHERE outcome='expired'
-    UNION ALL SELECT discovered_at, 'reports' FROM feed_reports,bounds WHERE discovered_at>=since AND discovered_at<now()
-    UNION ALL SELECT created_at, 'embeddings' FROM report_embeddings,bounds WHERE created_at>=since AND created_at<now()
+    UNION ALL SELECT discovered_at, 'reports' FROM feed_reports WHERE discovered_at>=now()-make_interval(hours=>$1::int) AND discovered_at<now()
+    UNION ALL SELECT created_at, 'embeddings' FROM report_embeddings WHERE created_at>=now()-make_interval(hours=>$1::int) AND created_at<now()
     UNION ALL SELECT created_at, 'clusters' FROM discovery_clusters,bounds WHERE created_at>=since AND created_at<now()
     UNION ALL SELECT created_at, 'assignments' FROM newsroom_assignments,bounds WHERE created_at>=since AND created_at<now()
     UNION ALL SELECT observed_at, 'evidence' FROM retrieval WHERE result IN ('cache_hit','fetched')

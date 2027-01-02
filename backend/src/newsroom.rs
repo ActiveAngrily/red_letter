@@ -352,8 +352,38 @@ fn evidence_priority(candidate: &Value, history: &HashMap<String, bool>) -> u8 {
     rank
 }
 
-// Revisit evidence-only holds once per improved extractor and assignment version.
-// Keep the existing commission, capacity, independence and coverage checks.
+async fn queue_recovered_hold(
+    db: &mut PgConnection,
+    key: &str,
+    assignment: &str,
+    version: i32,
+    status: &str,
+) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE newsroom_jobs SET state='pending',attempts=0,failure_count=0,
+         first_started_at=NULL,lease_token=NULL,lease_until=NULL,due_at=now(),reason=NULL,updated_at=now()
+         WHERE key=$1 AND state='held'",
+    )
+    .bind(key)
+    .execute(&mut *db)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Ok(false);
+    }
+    let updated = sqlx::query(
+        "UPDATE newsroom_assignment_versions SET status=$3,updated_at=now()
+         WHERE assignment_id=$1 AND version=$2 AND status='held'",
+    )
+    .bind(assignment)
+    .bind(version)
+    .bind(status)
+    .execute(&mut *db)
+    .await?;
+    ensure!(updated.rows_affected() == 1, "Recovery assignment changed");
+    Ok(true)
+}
+
+// Revisit current holds once per verified retrieval or response-contract fix.
 async fn recover_evidence_holds(pool: &PgPool, edition_slot: DateTime<Utc>, target: usize) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -376,81 +406,115 @@ async fn recover_evidence_holds(pool: &PgPool, edition_slot: DateTime<Utc>, targ
         return Ok(());
     }
     let mut coverage: Vec<_> = existing.iter().map(|(_, c)| Coverage::new(c)).collect();
-    let candidates: Vec<(String, String, i32, Value, Value)> = sqlx::query_as(
+    let candidates: Vec<(String, String, i32, Value, Value, bool, bool)> = sqlx::query_as(
         "SELECT j.key,j.assignment_id,j.version,v.commission,
            jsonb_agg(jsonb_build_object('reportId',s.report_id,'url',p.requested_url,
-                 'extractor',p.extraction_version,'unavailable',p.http_metadata->>'pageUnavailable'))
+                 'extractor',p.extraction_version,'unavailable',p.http_metadata->>'pageUnavailable',
+                 'outcome',s.outcome)),
+           EXISTS (SELECT FROM newsroom_events e WHERE e.job_key=j.key
+                AND e.event='extractor_recovery_queued' AND e.detail->>'extractor'=$2),
+           EXISTS (SELECT FROM newsroom_events e WHERE e.job_key=j.key
+                AND e.event='extractor_recovery_queued' AND e.detail->>'extractor'='bbc-rss-canonical-1')
          FROM newsroom_jobs j JOIN newsroom_assignment_versions v USING(assignment_id,version)
          JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
          JOIN newsroom_assignment_sources s ON s.assignment_id=j.assignment_id AND s.version=j.version
-         JOIN source_snapshots p ON p.id=s.snapshot_id
+         LEFT JOIN source_snapshots p ON p.id=s.snapshot_id
          WHERE j.kind='writer' AND j.state='held' AND j.reason='Insufficient independent retrieved sources'
            AND v.status='held' AND v.kind<>'urgent' AND v.edition_slot=$1
            AND v.deadline>now() AND v.evidence IS NULL
-           AND s.outcome IN ('usable','usable_alternate')
+           AND s.outcome IN ('usable','usable_alternate','article_mismatch')
            AND NOT EXISTS (SELECT FROM newsroom_drafts d WHERE d.assignment_id=j.assignment_id AND d.version=j.version)
-           AND NOT EXISTS (SELECT FROM newsroom_events e WHERE e.job_key=j.key
-                AND e.event='extractor_recovery_queued' AND e.detail->>'extractor'=$2)
          GROUP BY j.key,j.assignment_id,j.version,v.commission,v.priority
-         HAVING count(*)>=2
+         HAVING bool_or(s.outcome='article_mismatch') OR (
+            count(*) FILTER (WHERE s.outcome IN ('usable','usable_alternate'))>=2
             AND count(*) FILTER (WHERE p.retrieval_method IN ('static_html','publisher_api'))=0
             AND bool_or(p.retrieval_method='publisher_feed' AND p.http_metadata->>'pageUnavailable'='incomplete'
-                         AND p.extraction_version<>$2)
+                         AND p.extraction_version<>$2))
          ORDER BY v.priority DESC,j.key",
     )
     .bind(edition_slot)
     .bind(retrieval::SCOPED_VERSION)
     .fetch_all(&mut *tx)
     .await?;
-    for (key, assignment, version, commission, evidence) in candidates {
+    for (key, assignment, version, commission, evidence, scoped_retried, bbc_retried) in candidates {
         if room == 0 {
             break;
         }
         let sources = arr(&evidence)?;
-        if !sources.iter().any(|s| {
+        let Some(reports) = commission["reports"].as_array() else {
+            continue;
+        };
+        let bbc_mismatch = |report: &Value| {
+            report["url"].as_str().and_then(|url| url::Url::parse(url).ok())
+                .is_some_and(|url| retrieval::bbc_rss_tracking(&url))
+                && sources.iter().any(|s| s["reportId"] == report["id"] && s["outcome"] == "article_mismatch")
+        };
+        let recovery = if !bbc_retried && reports.iter().any(bbc_mismatch) {
+            "bbc-rss-canonical-1"
+        } else if !scoped_retried && sources.iter().any(|s| {
             s["unavailable"] == "incomplete"
                 && retrieval::improved_publisher_extractor(
                     s["url"].as_str().unwrap_or(""), s["extractor"].as_str().unwrap_or(""),
                 )
         }) {
-            continue;
-        }
-        let Some(reports) = commission["reports"].as_array() else {
+            retrieval::SCOPED_VERSION
+        } else {
             continue;
         };
         let usable: Vec<_> = reports.iter()
-            .filter(|r| sources.iter().any(|s| s["reportId"] == r["id"])
-                && report_available(r, edition_slot))
+            .filter(|r| report_available(r, edition_slot)
+                && (sources.iter().any(|s| s["reportId"] == r["id"]
+                    && matches!(s["outcome"].as_str(), Some("usable" | "usable_alternate")))
+                    || (recovery == "bbc-rss-canonical-1" && bbc_mismatch(r))))
             .cloned()
             .collect();
         let signature = Coverage::new(&commission);
         if independent_count(&usable) < 2 || coverage.iter().any(|c| signature.same_as(c)) {
             continue;
         }
-        let updated = sqlx::query(
-            "UPDATE newsroom_jobs SET state='pending',attempts=0,failure_count=0,
-             first_started_at=NULL,lease_token=NULL,lease_until=NULL,due_at=now(),reason=NULL,updated_at=now()
-             WHERE key=$1 AND state='held' AND reason='Insufficient independent retrieved sources'",
-        )
-        .bind(&key)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() != 1 {
+        if !queue_recovered_hold(&mut tx, &key, &assignment, version, "commissioned").await? {
             continue;
         }
-        let updated = sqlx::query(
-            "UPDATE newsroom_assignment_versions SET status='commissioned',updated_at=now()
-             WHERE assignment_id=$1 AND version=$2 AND status='held'",
-        )
-        .bind(&assignment)
-        .bind(version)
-        .execute(&mut *tx)
-        .await?;
-        ensure!(updated.rows_affected() == 1, "Recovery assignment changed");
         event(&mut tx, Some(&assignment), Some(&key), "extractor_recovery_queued",
-              &json!({"extractor":retrieval::SCOPED_VERSION,"editionSlot":timestamp(edition_slot)})).await?;
+              &json!({"extractor":recovery,"editionSlot":timestamp(edition_slot)})).await?;
         coverage.push(signature);
         room -= 1;
+    }
+    // The new claim-only response contract can repair citation-structure holds.
+    // Retry each affected assignment once, preserving its frozen evidence.
+    if room > 0 {
+        let structurally_held: Vec<(String, String, i32, Value)> = sqlx::query_as(
+            "SELECT j.key,j.assignment_id,j.version,v.commission
+             FROM newsroom_jobs j JOIN newsroom_assignment_versions v USING(assignment_id,version)
+             JOIN newsroom_assignments a ON a.id=v.assignment_id AND a.current_version=v.version
+             WHERE j.kind='writer' AND j.state='held' AND v.status='held'
+               AND v.kind<>'urgent' AND v.edition_slot=$1 AND v.deadline>now() AND v.evidence IS NOT NULL
+               AND j.reason IN ('Claim evidence is absent from paragraph citations',
+                   'Paragraph citation sources differ from claims','Paragraph citation order or blocks differ from claims',
+                   'Repeated paragraph source','Invalid claim target','Expected text','Expected an array')
+               AND NOT EXISTS (SELECT FROM newsroom_drafts d WHERE d.assignment_id=j.assignment_id AND d.version=j.version)
+               AND NOT EXISTS (SELECT FROM newsroom_events e WHERE e.job_key=j.key AND e.event='writer_contract_recovery_queued')
+             ORDER BY v.priority DESC,j.key",
+        )
+        .bind(edition_slot)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (key, assignment, version, commission) in structurally_held {
+            if room == 0 {
+                break;
+            }
+            let signature = Coverage::new(&commission);
+            if coverage.iter().any(|c| signature.same_as(c)) {
+                continue;
+            }
+            if !queue_recovered_hold(&mut tx, &key, &assignment, version, "drafting").await? {
+                continue;
+            }
+            event(&mut tx, Some(&assignment), Some(&key), "writer_contract_recovery_queued",
+                &json!({"editionSlot":timestamp(edition_slot),"contract":"claims-only-1"})).await?;
+            coverage.push(signature);
+            room -= 1;
+        }
     }
     tx.commit().await?;
     Ok(())
@@ -572,16 +636,36 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
     .await?;
     let review_revision =
         setting("RED_LETTER_EDITOR_REVIEW_REVISION").unwrap_or_else(|| "initial".into());
+    let sources = retrieval::evidence_sources()?;
     let considered: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT detail->>'snapshotId' FROM newsroom_events
-         WHERE event='editor_decision' AND detail->>'editionSlot'=$1
-           AND detail->>'decision' IN ('commission','defer','request_sources','dismiss')
-           AND COALESCE((detail->>'launch')::boolean,false)=$2
-           AND COALESCE(detail->>'reviewRevision','initial')=$3",
+        "WITH decisions AS MATERIALIZED (
+           SELECT DISTINCT detail->>'snapshotId' AS id FROM newsroom_events
+           WHERE event='editor_decision' AND detail->>'editionSlot'=$1
+             AND detail->>'decision' IN ('commission','defer','request_sources','dismiss')
+             AND COALESCE((detail->>'launch')::boolean,false)=$2
+             AND COALESCE(detail->>'reviewRevision','initial')=$3
+         )
+         SELECT id FROM decisions WHERE id IS NOT NULL
+         UNION
+         SELECT c.current_snapshot_id
+         FROM decisions d JOIN discovery_cluster_snapshots old ON old.id=d.id
+         JOIN discovery_clusters c ON c.id=old.cluster_id
+         WHERE c.current_snapshot_id IS NOT NULL
+           AND NOT EXISTS (
+             SELECT FROM discovery_snapshot_reports r
+             WHERE r.snapshot_id=c.current_snapshot_id AND r.report->>'sourceId'=ANY($4::text[])
+               AND NOT EXISTS (
+                 SELECT FROM discovery_snapshot_reports prior
+                 WHERE prior.snapshot_id=old.id AND prior.report_id=r.report_id
+                   AND prior.metadata_hash IS NOT DISTINCT FROM r.metadata_hash
+                   AND prior.report IS NOT DISTINCT FROM r.report
+               )
+           )",
     )
     .bind(timestamp(edition_slot))
     .bind(launch)
     .bind(&review_revision)
+    .bind(&sources)
     .fetch_all(pool)
     .await?;
     let counts: Vec<(String,i64)> = sqlx::query_as(
@@ -590,7 +674,6 @@ async fn editor(pool: &PgPool, current: bool, launch: bool) -> Result<Value> {
          WHERE v.edition_slot=$1 AND v.status NOT IN ('held','superseded','published') GROUP BY s"
     ).bind(edition_slot).fetch_all(pool).await?;
     let counts: HashMap<_, _> = counts.into_iter().collect();
-    let sources = retrieval::evidence_sources()?;
     let raw = discovery::clusters_for_editor(pool, 500, &sources, &considered).await?;
     let limit = number("RED_LETTER_EDITOR_BATCH", 40, 1, 100)
         .min((remaining + urgent_remaining).saturating_mul(3).max(1));
@@ -1133,7 +1216,18 @@ async fn retrieve_reports(
     }
     for report in alternates {
         if failed_selected == 0 && sufficient(&packs, commission) {
-            break;
+            let full: Vec<_> = packs.iter().filter(|pack| full_page(pack)).cloned().collect();
+            if pack_independence(&full, commission) >= 2 || primary_pack(&packs, commission).is_some() {
+                break;
+            }
+            // Use a selected alternate with demonstrated full-page prospects
+            // to supplement briefs when independent full articles are scarce.
+            let promising = commission["reports"].as_array().is_some_and(|reports| {
+                reports.iter().any(|r| r["id"] == report && r["recentFullPageSuccess"] == true)
+            });
+            if !promising {
+                continue;
+            }
         }
         let result = retrieve_for_cutoff(pool, &report, cutoff).await;
         match result {
@@ -1335,7 +1429,9 @@ fn normalize_writer_draft(draft: Value, sources: &[Value]) -> Value {
             .as_array_mut()
             .context("Missing paragraphs")?;
         for (paragraph, entries) in paragraphs.iter_mut().zip(citations) {
-            for reference in arr(&paragraph["evidence"])? {
+            // New writer responses omit the redundant paragraph citation array.
+            // Existing responses must still agree with their claim evidence.
+            for reference in paragraph.get("evidence").map(arr).transpose()?.into_iter().flatten() {
                 let snapshot = text(&reference["snapshotId"], 128)?;
                 let blocks = strings(&reference["blockIds"], 12)?;
                 ensure!(
@@ -2279,7 +2375,7 @@ async fn write_job(pool: &PgPool, job: &Job) -> Result<()> {
             "failures":failures,"previousReview":previous_review});
         // A previous response may become usable after a deterministic fix. Only
         // recover a draft for this exact commission and retrieved snapshot set.
-        let recovered = if attempt == 1 && last_rejection.is_some() {
+        let recovered = if attempt == 1 {
             let previous: Vec<(i64, Value)> = sqlx::query_as(
                 "SELECT m.id,m.output FROM newsroom_model_calls m
                  WHERE m.role='writer' AND m.assignment_id=$1 AND m.output IS NOT NULL
@@ -3622,22 +3718,20 @@ async fn cluster_loop(pool: PgPool) -> Result<()> {
 }
 async fn editor_loop(pool: PgPool) -> Result<()> {
     loop {
+        let mut interval = number("RED_LETTER_EDITOR_INTERVAL_SECONDS", 60, 15, 900) as u64;
         if model::ready_for("editor")
             && let Err(e) =
                 crate::analytics::track(&pool, "editor", editor(&pool, false, false)).await
         {
+            if let Some(deferred) = e.downcast_ref::<model::Deferred>() {
+                interval = interval.max(deferred.seconds.clamp(30, 900) as u64);
+            }
             eprintln!("Editor deferred: {e:#}");
         }
         if let Err(e) = queue_revalidations(&pool).await {
             eprintln!("Revalidation scan failed: {e:#}");
         }
-        tokio::time::sleep(StdDuration::from_secs(number(
-            "RED_LETTER_EDITOR_INTERVAL_SECONDS",
-            60,
-            15,
-            900,
-        ) as u64))
-        .await;
+        tokio::time::sleep(StdDuration::from_secs(interval)).await;
     }
 }
 /// Rights containment runs independently of model readiness and publication
@@ -4037,6 +4131,13 @@ mod tests {
             )
             .is_err()
         );
+        let mut claims_only = draft.clone();
+        for paragraph in claims_only["paragraphs"].as_array_mut().unwrap() {
+            paragraph.as_object_mut().unwrap().remove("evidence");
+        }
+        assert!(check_draft(
+            &normalize_writer_draft(claims_only, &offered), &commission, &offered
+        ).is_ok());
         let mut extra = draft.clone();
         extra["paragraphs"][0]["evidence"][0]["blockIds"] = json!(["b1", "b3"]);
         assert!(
