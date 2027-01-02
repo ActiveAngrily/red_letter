@@ -1,16 +1,8 @@
 /* Edition diagnostics and conversation */
 .diagnostic-workspace, .pager-assistant {
-  --d-surface: var(--surface, #fff);
-  --d-raised: var(--surface-raised, #f6f8fa);
-  --d-text: var(--text, #172b37);
-  --d-muted: var(--muted, #596c79);
-  --d-line: var(--line, #dce2e8);
-  --d-accent: var(--accent, #1266ba);
-  --d-accent-soft: var(--accent-soft, #e8f1fb);
-  --d-mono: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace);
   display: grid;
   gap: 18px;
-  color: var(--d-text);
+  color: var(--text);
 }
 .diagnostic-toolbar, .diagnostic-section-heading, .diagnostic-context,
 .diagnostic-compose-actions, .diagnostic-codex-status {
@@ -24,19 +16,19 @@
 .diagnostic-toolbar h2 { font-size: 22px; font-weight: 630; letter-spacing: -.7px; }
 .diagnostic-kicker {
   display: block;
-  color: var(--d-muted);
+  color: var(--muted);
   font-size: 11px;
   font-weight: 650;
   letter-spacing: .055em;
   text-transform: uppercase;
 }
 .diagnostic-description, .diagnostic-note, .diagnostic-codex-status > span:not(.status-pill) {
-  color: var(--d-muted);
+  color: var(--muted);
   font-size: 13px;
   line-height: 1.55;
 }
-.diagnostic-select { display: grid; gap: 5px; color: var(--d-muted); font-size: 12px; }
-.diagnostic-select select { min-width: min(290px, 78vw); max-width: 100%; background: var(--d-surface); }
+.diagnostic-select { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+.diagnostic-select select { min-width: min(290px, 78vw); max-width: 100%; background: var(--surface); }
 .diagnostic-error:not([hidden]) {
   border: 1px solid #d8998e;
   background: #fceae8;
@@ -57,11 +49,11 @@
   align-items: flex-start;
   gap: 12px;
   padding: 13px 0;
-  border-top: 1px solid var(--d-line);
+  border-top: 1px solid var(--line);
 }
 .diagnostic-flag .status-pill { flex: none; }
 .diagnostic-flag strong, .diagnostic-desk strong { font-weight: 600; }
-.diagnostic-flag p { margin: 3px 0 0; color: var(--d-muted); line-height: 1.5; }
+.diagnostic-flag p { margin: 3px 0 0; color: var(--muted); line-height: 1.5; }
 .diagnostic-columns {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -74,9 +66,9 @@
   justify-content: space-between;
   gap: 14px;
   padding: 9px 0;
-  border-top: 1px solid var(--d-line);
+  border-top: 1px solid var(--line);
 }
-.diagnostic-desk span { color: var(--d-muted); }
+.diagnostic-desk span { color: var(--muted); }
 .diagnostic-desk strong { font-variant-numeric: tabular-nums; }
 .diagnostic-context { padding: 13px 16px; }
 .diagnostic-context strong { display: block; margin-top: 4px; }
@@ -84,17 +76,17 @@
 .diagnostic-codex-status { justify-content: flex-start; margin-bottom: 12px; }
 .diagnostic-workspace button:disabled { opacity: .55; cursor: not-allowed; }
 .diagnostic-workspace .button-primary {
-  background: var(--d-accent);
+  background: var(--accent);
   color: #fff;
-  border: 1px solid var(--d-accent);
+  border: 1px solid var(--accent);
   border-radius: 7px;
   padding: 8px 13px;
   font-weight: 600;
 }
 .diagnostic-workspace .button-secondary {
-  background: var(--d-surface);
-  color: var(--d-text);
-  border: 1px solid var(--d-line);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
   border-radius: 7px;
   padding: 8px 12px;
 }
@@ -130,7 +122,7 @@
 .diagnostic-word-bars { display: grid; gap: 10px; padding: 12px 0; }
 .diagnostic-word-row { display: grid; grid-template-columns: minmax(75px, 100px) minmax(35px, 1fr) 28px; gap: 8px; align-items: center; font-size: 12px; }
 .diagnostic-word-track { height: 7px; background: var(--surface-subtle); border-radius: 2px; overflow: hidden; }
-.diagnostic-word-track i { display: block; height: 100%; background: var(--chart, #326eae); border-radius: 2px; }
+.diagnostic-word-track i { display: block; height: 100%; background: var(--chart); border-radius: 2px; }
 .diagnostic-word-row strong { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* One conversation surface, sized for either the workspace or the side panel. */

@@ -71,31 +71,76 @@ fn builtin_profile(profile: Option<&str>) -> bool {
 #[derive(Debug)]
 pub struct Deferred {
     pub seconds: i64,
-    reason: &'static str,
+    reason: DeferredReason,
+}
+#[derive(Debug, Clone, Copy)]
+enum DeferredReason {
+    DailyLimit,
+    EditionLimit,
+    EditorLimit,
+    MinuteLimit,
+    ProviderRate,
+    ProviderUnavailable,
+    ProviderAuth,
+    ProviderBackoff,
+    Paused,
+    RolePaused,
+    CredentialUnconfigured,
+}
+impl DeferredReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::DailyLimit => "daily_limit",
+            Self::EditionLimit | Self::EditorLimit => "edition_limit",
+            Self::MinuteLimit => "minute_limit",
+            Self::ProviderRate => "provider_429",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderAuth => "provider_auth",
+            Self::ProviderBackoff => "provider_backoff",
+            Self::Paused | Self::RolePaused => "paused",
+            Self::CredentialUnconfigured => "credential_unconfigured",
+        }
+    }
+    fn message(self) -> &'static str {
+        match self {
+            Self::DailyLimit => "Daily model call budget exhausted",
+            Self::EditionLimit => "Gemini edition-window budget exhausted",
+            Self::EditorLimit => "Gemini editor allocation exhausted",
+            Self::MinuteLimit => "Gemini rate limited",
+            Self::ProviderRate => "Model provider rate limited",
+            Self::ProviderUnavailable => "Model provider temporarily unavailable",
+            Self::ProviderAuth => "Model provider authorization rejected",
+            Self::ProviderBackoff => "Model provider circuit is waiting for retry",
+            Self::Paused => "Model calls are paused",
+            Self::RolePaused => "Model role is paused",
+            Self::CredentialUnconfigured => "Gemini API key is unconfigured",
+        }
+    }
+    fn allows_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::DailyLimit
+                | Self::EditionLimit
+                | Self::EditorLimit
+                | Self::MinuteLimit
+                | Self::ProviderRate
+                | Self::ProviderUnavailable
+                | Self::ProviderBackoff
+        )
+    }
 }
 impl Deferred {
     pub(crate) fn code(&self) -> &'static str {
-        match self.reason {
-            "Daily model call budget exhausted" => "daily_limit",
-            "Gemini edition-window budget exhausted" | "Gemini editor allocation exhausted" => "edition_limit",
-            "Gemini rate limited" => "minute_limit",
-            "Model provider rate limited" => "provider_429",
-            "Model provider temporarily unavailable" => "provider_unavailable",
-            "Model provider authorization rejected" => "provider_auth",
-            "Model provider circuit is waiting for retry" => "provider_backoff",
-            "Model calls are paused" | "Model role is paused" => "paused",
-            "Gemini API key is unconfigured" => "credential_unconfigured",
-            _ => "other",
-        }
+        self.reason.code()
     }
 }
 impl std::fmt::Display for Deferred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.reason)
+        f.write_str(self.reason.message())
     }
 }
 impl std::error::Error for Deferred {}
-fn deferred(seconds: i64, reason: &'static str) -> anyhow::Error {
+fn deferred(seconds: i64, reason: DeferredReason) -> anyhow::Error {
     Deferred { seconds, reason }.into()
 }
 
@@ -137,18 +182,18 @@ impl Model {
     fn load(role: &str, attempt: usize) -> Result<Self> {
         crate::runtime_config::read_provider_settings(|get, credential| {
             if get("RED_LETTER_MODEL_PAUSED").as_deref() == Some("true") {
-                return Err(deferred(60, "Model calls are paused"));
+                return Err(deferred(60, DeferredReason::Paused));
             }
             if get(&format!("RED_LETTER_{}_PAUSED", role.to_uppercase())).as_deref() == Some("true")
             {
-                return Err(deferred(60, "Model role is paused"));
+                return Err(deferred(60, DeferredReason::RolePaused));
             }
             let profile = get("RED_LETTER_MODEL_PROFILE");
             let (endpoint, model, key, policy) = if builtin_profile(profile.as_deref()) {
                 let (model, policy) = route_model(role, attempt);
                 let key = credential(GEMINI_KEY, GEMINI_URL)?
                     .into_option()
-                    .ok_or_else(|| deferred(300, "Gemini API key is unconfigured"))?;
+                    .ok_or_else(|| deferred(300, DeferredReason::CredentialUnconfigured))?;
                 (GEMINI_URL.to_owned(), model.to_owned(), Some(key), policy)
             } else {
                 ensure!(attempt == 0, "Custom model has no automatic fallback");
@@ -287,18 +332,15 @@ async fn reserve(
          AND lineage->>'provider'=$1 AND (lineage->>'model'=$2 OR http_status IN (401,403))"
     ).bind(provider).bind(model).bind(zone).fetch_one(&mut *tx).await?;
     if auth {
-        return Err(deferred(blocked.max(1), "Model provider authorization rejected"));
+        return Err(deferred(blocked.max(1), DeferredReason::ProviderAuth));
     }
     if blocked > 0 {
-        return Err(deferred(
-            blocked,
-            "Model provider circuit is waiting for retry",
-        ));
+        return Err(deferred(blocked, DeferredReason::ProviderBackoff));
     }
     if daily >= config.daily as i64 {
         return Err(deferred(
             quota_wait(&mut tx, config.policy, true).await?,
-            "Daily model call budget exhausted",
+            DeferredReason::DailyLimit,
         ));
     }
     if config.policy != Policy::Custom {
@@ -306,7 +348,7 @@ async fn reserve(
         if config.policy == Policy::GeminiLite && window >= (config.daily / 2).max(1) as i64 {
             return Err(deferred(
                 quota_wait(&mut tx, config.policy, false).await?,
-                "Gemini edition-window budget exhausted",
+                DeferredReason::EditionLimit,
             ));
         }
         // Batch commissioning uses a bounded share of Lite reservations.
@@ -316,7 +358,7 @@ async fn reserve(
         {
             return Err(deferred(
                 quota_wait(&mut tx, config.policy, false).await?,
-                "Gemini editor allocation exhausted",
+                DeferredReason::EditorLimit,
             ));
         }
         let per_minute = if config.policy == Policy::GeminiFlash {
@@ -325,7 +367,7 @@ async fn reserve(
             LITE_MINUTE
         };
         if minute >= per_minute {
-            return Err(deferred(60, "Gemini rate limited"));
+            return Err(deferred(60, DeferredReason::MinuteLimit));
         }
     }
     // A reservation consumes quota even if the process dies before dispatch.
@@ -510,16 +552,7 @@ pub(crate) async fn call_tracked(
 
 fn fallback_allowed(error: &anyhow::Error) -> bool {
     if let Some(deferred) = error.downcast_ref::<Deferred>() {
-        return matches!(
-            deferred.reason,
-            "Daily model call budget exhausted"
-                | "Gemini edition-window budget exhausted"
-                | "Gemini editor allocation exhausted"
-                | "Gemini rate limited"
-                | "Model provider rate limited"
-                | "Model provider temporarily unavailable"
-                | "Model provider circuit is waiting for retry"
-        );
+        return deferred.reason.allows_fallback();
     }
     error.chain().any(|cause| {
         cause
@@ -530,9 +563,9 @@ fn fallback_allowed(error: &anyhow::Error) -> bool {
 
 fn provider_failure(status: u16, retry: i64) -> Option<Deferred> {
     let (seconds, reason) = match status {
-        401 | 403 => (3600, "Model provider authorization rejected"),
-        429 => (retry, "Model provider rate limited"),
-        408 | 500 | 502 | 503 | 504 => (retry, "Model provider temporarily unavailable"),
+        401 | 403 => (3600, DeferredReason::ProviderAuth),
+        429 => (retry, DeferredReason::ProviderRate),
+        408 | 500 | 502 | 503 | 504 => (retry, DeferredReason::ProviderUnavailable),
         _ => return None,
     };
     Some(Deferred { seconds, reason })
@@ -715,23 +748,70 @@ mod tests {
     }
 
     #[test]
-    fn budgets_and_fallbacks_are_bounded() {
+    fn budgets_are_bounded() {
         assert_eq!(gemini_daily_limit(&|_| None), 480);
         assert_eq!(gemini_daily_limit(&|_| Some("9999".into())), 480);
         assert_eq!(gemini_daily_limit(&|_| Some("240".into())), 240);
         assert_eq!(editor_window_limit(480), 30);
         assert_eq!(editor_window_limit(240), 15);
-        assert!(fallback_allowed(&deferred(600, "Gemini editor allocation exhausted")));
-        assert!(fallback_allowed(&deferred(60, "Gemini rate limited")));
-        assert!(fallback_allowed(&deferred(
-            60,
-            "Model provider temporarily unavailable"
-        )));
-        assert!(!fallback_allowed(&deferred(60, "Model calls are paused")));
-        assert!(!fallback_allowed(&deferred(
-            3600,
-            "Model provider authorization rejected"
-        )));
+    }
+
+    #[test]
+    fn deferred_reasons_preserve_codes_messages_and_fallbacks() {
+        use DeferredReason::*;
+        for (reason, code, message, fallback) in [
+            (
+                DailyLimit,
+                "daily_limit",
+                "Daily model call budget exhausted",
+                true,
+            ),
+            (
+                EditionLimit,
+                "edition_limit",
+                "Gemini edition-window budget exhausted",
+                true,
+            ),
+            (
+                EditorLimit,
+                "edition_limit",
+                "Gemini editor allocation exhausted",
+                true,
+            ),
+            (MinuteLimit, "minute_limit", "Gemini rate limited", true),
+            (ProviderRate, "provider_429", "Model provider rate limited", true),
+            (
+                ProviderUnavailable,
+                "provider_unavailable",
+                "Model provider temporarily unavailable",
+                true,
+            ),
+            (
+                ProviderAuth,
+                "provider_auth",
+                "Model provider authorization rejected",
+                false,
+            ),
+            (
+                ProviderBackoff,
+                "provider_backoff",
+                "Model provider circuit is waiting for retry",
+                true,
+            ),
+            (Paused, "paused", "Model calls are paused", false),
+            (RolePaused, "paused", "Model role is paused", false),
+            (
+                CredentialUnconfigured,
+                "credential_unconfigured",
+                "Gemini API key is unconfigured",
+                false,
+            ),
+        ] {
+            let error = Deferred { seconds: 42, reason };
+            assert_eq!(error.code(), code);
+            assert_eq!(error.to_string(), message);
+            assert_eq!(fallback_allowed(&error.into()), fallback);
+        }
     }
 
     #[test]

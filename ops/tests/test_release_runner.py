@@ -100,6 +100,29 @@ class ReleaseStateTests(unittest.TestCase):
              patch.object(release, "run_command", side_effect=command):
             self.assertEqual(runner.verify_running(self.old), MIGRATIONS)
 
+    def test_service_probes_check_all_three_services(self):
+        with patch.object(release, "run_command", side_effect=["", None, ""]) as command:
+            self.assertFalse(release.services_ready("fixture", timeout=10, optional=True))
+            self.assertEqual(command.call_count, 3)
+            self.assertIn("http://127.0.0.1:8080/ready", command.call_args_list[0].args[0])
+            self.assertIn("http://127.0.0.1:8081/ready", command.call_args_list[1].args[0])
+            self.assertIn("http://127.0.0.1:3000/about", command.call_args_list[2].args[0][-1])
+        with patch.object(release, "run_command", side_effect=release.ReleaseError("probe failed")):
+            with self.assertRaisesRegex(release.ReleaseError, "probe failed"):
+                release.services_ready("fixture", timeout=30)
+
+    def test_poll_checks_quarantine_for_local_and_remote_candidates(self):
+        self.runner.quarantine_release(NEW, "fixture")
+        with patch.object(self.runner, "select") as select:
+            with self.assertRaisesRegex(release.ReleaseError, "quarantined"):
+                self.runner.poll(NEW)
+            select.assert_not_called()
+        with patch.object(self.runner, "select", return_value=(NEW, {})):
+            with self.assertRaisesRegex(release.ReleaseError, "quarantined"):
+                self.runner.poll()
+        self.assertIn(("quarantine_hold", {"commit": NEW}), self.runner.events)
+        self.assertEqual(self.runner.activations, [])
+
     def test_schema_change_requires_fresh_complete_backup_for_current_release(self):
         directory = Path(self.temp.name) / "backup"
         directory.mkdir()
@@ -233,6 +256,15 @@ class ManifestTests(unittest.TestCase):
             manifest = release.read_json(output / "release-manifest.json")
             release.validate_manifest(manifest, NEW)
             release.verify_files(manifest, output)
+            with patch.object(release, "run_command", return_value="") as attest:
+                self.assertEqual(release.verified_manifest(output, NEW), manifest)
+                args = attest.call_args.args[0]
+                self.assertIn("--deny-self-hosted-runners", args)
+                self.assertEqual(args[args.index("--source-digest") + 1], NEW)
+                self.assertEqual(args[args.index("--source-ref") + 1], "refs/heads/prod")
+            with patch.object(release, "run_command", side_effect=release.ReleaseError("attestation failed")):
+                with self.assertRaisesRegex(release.ReleaseError, "attestation failed"):
+                    release.verified_manifest(output, NEW)
             (output / "pager-gateway.py").write_text("tampered")
             with self.assertRaisesRegex(release.ReleaseError, "pager-gateway"):
                 release.verify_files(manifest, output)

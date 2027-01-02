@@ -210,12 +210,10 @@ def article_quality(transport, slot):
         if not edition:
             return unavailable
         groups = _dict(edition.get("groups"))
-        ids = []
-        for sections in groups.values():
-            for group in _list(sections):
-                for article_id in _list(_dict(group).get("articleIds")):
-                    if isinstance(article_id, str) and article_id not in ids:
-                        ids.append(article_id)
+        ids = list(dict.fromkeys(
+            article_id for sections in groups.values() for group in _list(sections)
+            for article_id in _list(_dict(group).get("articleIds")) if isinstance(article_id, str)
+        ))
         if not ids:
             return unavailable
         # Restrict reads to the publication day. Carried articles from earlier
@@ -227,10 +225,11 @@ def article_quality(transport, slot):
         found = {}
         for offset in range(0, 200, 50):
             page = transport.request("table", table="articles", search=day, limit=50, offset=offset)
-            rows = _list(_dict(page).get("rows"))
+            rows = _list(_dict(page).get("rows"))[:50]
             for row in rows:
                 row = _dict(row)
-                if row.get("id") in wanted and row.get("withdrawal") is None and _dict(row.get("content")):
+                if (isinstance(row.get("id"), str) and row["id"] in wanted
+                        and row.get("withdrawal") is None and _dict(row.get("content"))):
                     found[row["id"]] = row["content"]
             if not _dict(page).get("more") or not rows or len(found) == len(wanted):
                 break
@@ -474,7 +473,6 @@ class DiagnosticsService:
         self._sessions = {}
         self._jobs = {}
         self._reports = {}
-        self._active = 0
 
     def status(self):
         executable = shutil.which("codex")
@@ -588,17 +586,22 @@ class DiagnosticsService:
 
     def _prune(self):
         now = time.monotonic()
-        for collection in (self._sessions, self._jobs):
-            expired = [k for k, v in collection.items()
-                       if v["status"] != "running" and now - v["updated"] > SESSION_TTL]
+        running = self._running_sessions()
+        for collection, pinned in ((self._sessions, running),
+                                   (self._jobs, {k for k, v in self._jobs.items() if v["status"] == "running"})):
+            expired = [k for k, v in collection.items() if k not in pinned and now - v["updated"] > SESSION_TTL]
             for key in expired:
                 del collection[key]
+
+    def _running_sessions(self):
+        return {job["sessionId"] for job in self._jobs.values() if job["status"] == "running"}
 
     def _make_session_room(self):
         # Called with the lock held when creating a thread. Running sessions
         # remain pinned until their worker finishes.
         if len(self._sessions) >= MAX_SESSIONS:
-            idle = [k for k, v in self._sessions.items() if v["status"] != "running"]
+            running = self._running_sessions()
+            idle = [k for k in self._sessions if k not in running]
             if idle:
                 oldest = min(idle, key=lambda k: self._sessions[k]["updated"])
                 del self._sessions[oldest]
@@ -616,13 +619,14 @@ class DiagnosticsService:
             raise ValueError("The local Codex CLI is unavailable or signed out.")
         with self._lock:
             self._prune()
-            if self._active >= MAX_ACTIVE:
+            running = self._running_sessions()
+            if len(running) >= MAX_ACTIVE:
                 raise ValueError("The local diagnostic chat is busy. Try again shortly.")
             if session_id is not None:
                 session = self._sessions.get(session_id)
                 if not session:
                     raise ValueError("This chat session has expired. Start a new thread.")
-                if session["status"] == "running":
+                if session_id in running:
                     raise ValueError("This thread is already answering a question.")
                 if requested is None:
                     requested = session["slot"]
@@ -630,28 +634,32 @@ class DiagnosticsService:
                     raise ValueError("Start a new thread when changing editions.")
                 if len(session["messages"]) >= MAX_TURNS * 2:
                     raise ValueError("This thread is full. Start a new thread or use a checkpoint.")
-            else:
-                self._make_session_room()
-                session_id = secrets.token_urlsafe(24)
-                session = {"slot": requested, "messages": [], "status": "idle"}
-                self._sessions[session_id] = session
             if len(self._jobs) >= MAX_JOBS:
-                for key in sorted(self._jobs, key=lambda k: self._jobs[k]["updated"]):
-                    if self._jobs[key]["status"] != "running":
-                        del self._jobs[key]
-                        break
-            if len(self._jobs) >= MAX_JOBS:
-                raise ValueError("Too many diagnostic requests. Try again shortly.")
+                idle = [k for k, job in self._jobs.items() if job["status"] != "running"]
+                if not idle:
+                    raise ValueError("Too many diagnostic requests. Try again shortly.")
+                del self._jobs[min(idle, key=lambda k: self._jobs[k]["updated"])]
             job_id = secrets.token_urlsafe(24)
             now = time.monotonic()
-            session.update(status="running", updated=now)
+            new_session = session_id is None
+            if new_session:
+                self._make_session_room()
+                session_id = secrets.token_urlsafe(24)
+                session = {"slot": requested, "messages": [], "updated": now}
+                self._sessions[session_id] = session
             job = {"jobId": job_id, "sessionId": session_id, "status": "running", "updated": now,
                    "slot": requested, "trace": ["Loading edition aggregates"]}
             self._jobs[job_id] = job
             history = list(session["messages"])
-            self._active += 1
-            threading.Thread(target=self._run_chat, args=(job_id, message, history, requested),
-                             daemon=True).start()
+            try:
+                threading.Thread(target=self._run_chat, args=(job_id, message, history, requested),
+                                 daemon=True).start()
+            except RuntimeError:
+                del self._jobs[job_id]
+                if new_session:
+                    del self._sessions[session_id]
+                raise
+            session["updated"] = now
             return {"jobId": job_id, "sessionId": session_id, "status": "running"}
 
     def poll_chat(self, job_id):
@@ -676,8 +684,7 @@ class DiagnosticsService:
             self._make_session_room()
             session_id = secrets.token_urlsafe(24)
             messages = list(job["messages"])
-            self._sessions[session_id] = {"slot": job["slot"], "messages": messages, "status": "idle",
-                                          "updated": time.monotonic()}
+            self._sessions[session_id] = {"slot": job["slot"], "messages": messages, "updated": time.monotonic()}
             return {"sessionId": session_id, "slot": job["slot"], "messages": messages}
 
     def _run_chat(self, job_id, message, history, requested):
@@ -700,7 +707,7 @@ class DiagnosticsService:
                 session = self._sessions[job["sessionId"]]
                 job.update(status="completed", answer=answer, messages=messages,
                            slot=selected, trace=trace, updated=time.monotonic())
-                session.update(status="idle", slot=selected, messages=messages, updated=time.monotonic())
+                session.update(slot=selected, messages=messages, updated=time.monotonic())
         except Exception as error:
             # Never leave a session locked on an unexpected worker failure.
             trace.append("Request could not be completed")
@@ -710,10 +717,7 @@ class DiagnosticsService:
                 job.update(status="failed", error=str(error) if isinstance(error, CliFailure) else
                            "Unable to complete the local diagnostic chat. Check Codex sign-in and try again.",
                            trace=trace, updated=time.monotonic())
-                session.update(status="idle", updated=time.monotonic())
-        finally:
-            with self._lock:
-                self._active -= 1
+                session["updated"] = time.monotonic()
 
     def _trace(self, job_id, trace):
         with self._lock:

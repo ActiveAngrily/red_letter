@@ -1,8 +1,7 @@
-import { icon } from './icons.js';
+import { icon, escapeHTML as safe } from './icons.js';
 
 const labels = {reports: 'Reports discovered', clusters: 'Clusters created', approvals: 'Reviews approved', calls: 'Model calls'};
 const number = value => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('en-US') : '—';
-const safe = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const time = value => value ? new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}) : '—';
 const date = value => value ? new Date(value).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', timeZone:'UTC', timeZoneName:'short'}) : '—';
 const title = value => String(value ?? '').replaceAll('_',' ').replace(/^./, c => c.toUpperCase());

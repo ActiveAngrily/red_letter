@@ -1,27 +1,8 @@
-import { icon } from './icons.js';
+import { icon, escapeHTML } from './icons.js';
 
-const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const stringify = value => value == null ? 'NULL' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 const fmt = value => typeof value === 'number' ? value.toLocaleString() : '—';
-const sql = {tables:[],selected:new Set(),search:'',query:'',result:null,history:[],busy:false,error:'',tab:'results'};
-const terminal = {target:'azure',command:'',history:[],busy:false,error:''};
-let csrf;
-async function api(path, body) {
-  const init = {cache:'no-store'};
-  if (body !== undefined) {
-    if (!csrf) {
-      const response = await window.pagerFetch('/api/session', init);
-      const wrapper = await response.json().catch(()=>({}));
-      if (!response.ok) throw new Error(wrapper.error || 'Pager session unavailable.');
-      csrf=wrapper.data?.csrfToken;
-    }
-    Object.assign(init,{method:'POST',headers:{'Content-Type':'application/json','X-Pager-CSRF':csrf},body:JSON.stringify(body)});
-  }
-  const response=await window.pagerFetch(path,init);
-  const wrapper=await response.json().catch(()=>({}));
-  if(!response.ok)throw new Error(wrapper.error||'Request failed. Check the Pager session and retry.');
-  return wrapper.data;
-}
+const api = window.pagerJSON;
 
 function sqlMarkup() {
   return `<div class="tools-workspace sql-workspace"><div class="tool-context"><div class="tool-connection">${icon('SQL Editor',19)}<div><strong>Newsroom data</strong><small>SQLite workspace · bounded table rows over SSH</small></div></div><div class="tool-bounds"><span>Read-only</span><span id="sql-limits">Loading limits…</span></div></div>
@@ -53,34 +34,71 @@ function downloadCSV(result) {
 function bindSQL(root) {
   const find=selector=>root.querySelector(selector);
   const editor=find('#query-editor'), output=find('#query-output'), tableContainer=find('#schema-tables');
-  if(!editor)return;
-  editor.value=sql.query;find('#table-search').value=sql.search;
+  const sql = {tables: [], selected: new Set(), result: null, history: [], busy: false, error: '', tab: 'results'};
+  const search = find('#table-search');
   const updateNumbers=lineNumbers(editor,find('#sql-line-numbers'));
-  const setQuery=value=>{sql.query=value;editor.value=value;updateNumbers();};
-  const selectTable=table=>{
-    if(!sql.selected.has(table)&&sql.selected.size>=6){sql.error='Select up to six tables for each query.';updateStatus();return;}
+  function setQuery(value) {
+    editor.value = value;
+    updateNumbers();
+  }
+
+  function select(table) {
+    if (!sql.selected.has(table) && sql.selected.size >= 6) {
+      sql.error = 'Select up to six tables for each query.';
+      updateStatus();
+      return false;
+    }
     sql.selected.add(table);
+    sql.error = '';
+    return true;
+  }
+  function selectTable(table) {
+    if (!select(table)) return;
     setQuery(`SELECT *\nFROM ${table}\nLIMIT 25;`);
-    drawTables();sql.error='';updateStatus();editor.focus();
-  };
+    drawTables();
+    updateStatus();
+    if (root.isConnected) editor.focus();
+  }
   function drawTables() {
-    const filtered=sql.tables.filter(table=>table.toLowerCase().includes(sql.search.toLowerCase()));
+    const term = search.value.toLowerCase();
+    const filtered = sql.tables.filter(table => table.toLowerCase().includes(term));
     tableContainer.innerHTML=filtered.length?filtered.map(table=>`<div class="catalog-row"><label title="Include ${escapeHTML(table)}"><input type="checkbox" data-table-select="${escapeHTML(table)}" ${sql.selected.has(table)?'checked':''}></label><button data-table-open="${escapeHTML(table)}" title="Create SELECT query for ${escapeHTML(table)}">${icon('SQL Editor',13)}<span>${escapeHTML(table)}</span></button></div>`).join(''):'<div class="empty-state">No matching tables.</div>';
     find('#selected-tables').textContent=`${sql.selected.size} of 6 tables selected`;
   }
   async function loadTables() {
-    find('#tables-refresh').disabled=true;
+    const refresh = find('#tables-refresh');
+    refresh.disabled = true;
     try {
-      const result=await api('/api/sql/tables');sql.tables=result.tables||[];
-      for(const table of sql.selected)if(!sql.tables.includes(table))sql.selected.delete(table);
-      if(!sql.query&&sql.tables.length){const initial=sql.tables.includes('newsroom_jobs')?'newsroom_jobs':sql.tables[0];sql.selected.add(initial);setQuery(`SELECT *\nFROM ${initial}\nLIMIT 25;`);}
-      if(!root.contains(editor))return;
-      find('#sql-limits').textContent=`Up to ${fmt(result.rowLimit)} rows per table`;
-      drawTables();updateStatus();
-    } catch(error){if(root.contains(editor)){tableContainer.innerHTML=`<div class="empty-state">${escapeHTML(error.message)}</div>`;find('#sql-limits').textContent='Table registry unavailable';}}
-    finally{if(root.contains(editor))find('#tables-refresh').disabled=false;}
+      const result = await api('/api/sql/tables');
+      sql.tables = result.tables || [];
+      for (const table of sql.selected) {
+        if (!sql.tables.includes(table)) sql.selected.delete(table);
+      }
+      find('#sql-limits').textContent = `Up to ${fmt(result.rowLimit)} rows per table`;
+      if (!editor.value && sql.tables.length && !sql.selected.size) {
+        const table = sql.tables.includes('newsroom_jobs') ? 'newsroom_jobs' : sql.tables[0];
+        select(table);
+        setQuery(`SELECT *\nFROM ${table}\nLIMIT 25;`);
+      }
+      drawTables();
+      updateStatus();
+    } catch (error) {
+      tableContainer.innerHTML = `<div class="empty-state">${escapeHTML(error.message)}</div>`;
+      find('#sql-limits').textContent = 'Table registry unavailable';
+    } finally {
+      refresh.disabled = false;
+    }
   }
-  function updateStatus(){find('#sql-editor-status').textContent=sql.error|| (sql.busy?'Fetching selected tables and running query…':'SQLite SELECT or WITH · samples are bounded and refreshed each run');find('#sql-editor-status').classList.toggle('tool-error',Boolean(sql.error));find('#run-query').disabled=sql.busy||!sql.selected.size;editor.readOnly=sql.busy;}
+
+  function updateStatus() {
+    const status = find('#sql-editor-status');
+    status.textContent = sql.error || (sql.busy
+      ? 'Fetching selected tables and running query…'
+      : 'SQLite SELECT or WITH · samples are bounded and refreshed each run');
+    status.classList.toggle('tool-error', Boolean(sql.error));
+    find('#run-query').disabled = sql.busy || !sql.selected.size;
+    editor.readOnly = sql.busy;
+  }
   function drawOutput() {
     for(const tab of root.querySelectorAll('[data-sql-tab]'))tab.setAttribute('aria-selected',String(tab.dataset.sqlTab===sql.tab));
     if(sql.tab==='history') {
@@ -96,42 +114,203 @@ function bindSQL(root) {
     find('#result-filter').oninput=renderRows;find('#download-results').onclick=()=>downloadCSV(result);renderRows();
   }
   async function run() {
-    if(sql.busy||!sql.selected.size||!editor.value.trim())return;
-    sql.query=editor.value;const query=sql.query, tables=[...sql.selected], started=Date.now();sql.busy=true;sql.error='';sql.result=null;sql.tab='results';updateStatus();drawOutput();
-    try {sql.result=await api('/api/sql',{query,tables});}
-    catch(error){sql.error=error.message;}
-    finally {sql.busy=false;sql.history.unshift({query,tables,seconds:Math.round((Date.now()-started)/100)/10,rows:sql.result?.rows.length,error:sql.error,time:new Date(started).toLocaleTimeString()});sql.history=sql.history.slice(0,25);if(root.contains(editor)){updateStatus();drawOutput();}}
+    const query = editor.value;
+    if (sql.busy || !sql.selected.size || !query.trim()) return;
+    const tables = [...sql.selected];
+    const started = Date.now();
+    sql.busy = true;
+    sql.error = '';
+    sql.result = null;
+    sql.tab = 'results';
+    updateStatus();
+    drawOutput();
+    try {
+      sql.result = await api('/api/sql', {query, tables});
+    } catch (error) {
+      sql.error = error.message;
+    } finally {
+      sql.busy = false;
+      sql.history.unshift({
+        query, tables, seconds: Math.round((Date.now() - started) / 100) / 10,
+        rows: sql.result?.rows.length, error: sql.error, time: new Date(started).toLocaleTimeString(),
+      });
+      if (sql.history.length > 25) sql.history.pop();
+      updateStatus();
+      drawOutput();
+    }
   }
-  editor.addEventListener('input',()=>{sql.query=editor.value;});
-  editor.onkeydown=event=>{if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();run();}else if(event.key==='Tab'){event.preventDefault();const start=editor.selectionStart;editor.setRangeText('  ',start,editor.selectionEnd,'end');sql.query=editor.value;updateNumbers();}};
-  find('#table-search').oninput=event=>{sql.search=event.target.value;drawTables();};
-  tableContainer.addEventListener('change',event=>{const target=event.target.closest('[data-table-select]');if(!target)return;const table=target.dataset.tableSelect;if(target.checked){if(sql.selected.size>=6){target.checked=false;sql.error='Select up to six tables.';}else sql.selected.add(table);}else sql.selected.delete(table);drawTables();updateStatus();});
-  tableContainer.addEventListener('click',event=>{const button=event.target.closest('[data-table-open]');if(button)selectTable(button.dataset.tableOpen);});
-  find('#tables-refresh').onclick=loadTables;
-  find('#run-query').onclick=run;
-  find('#copy-query').onclick=()=>saveClipboard(editor.value);
-  find('#clear-query').onclick=()=>{if(sql.busy)return;setQuery('');sql.result=null;sql.error='';sql.tab='results';updateStatus();drawOutput();editor.focus();};
-  for(const tab of root.querySelectorAll('[data-sql-tab]'))tab.onclick=()=>{sql.tab=tab.dataset.sqlTab;drawOutput();};
-  output.addEventListener('click',event=>{const button=event.target.closest('[data-history-index]');if(!button||sql.busy)return;const entry=sql.history[Number(button.dataset.historyIndex)];if(entry){sql.selected=new Set(entry.tables);setQuery(entry.query);sql.error='';drawTables();updateStatus();editor.focus();}});
-  if(sql.tables.length){drawTables();find('#sql-limits').textContent='Up to 100 rows per table';}else loadTables();
-  updateStatus();drawOutput();
+
+  editor.onkeydown = event => {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      run();
+    } else if (event.key === 'Tab' && !sql.busy) {
+      event.preventDefault();
+      editor.setRangeText('  ', editor.selectionStart, editor.selectionEnd, 'end');
+      updateNumbers();
+    }
+  };
+  search.oninput = drawTables;
+  tableContainer.addEventListener('change', event => {
+    const input = event.target.closest('[data-table-select]');
+    if (!input) return;
+    const table = input.dataset.tableSelect;
+    if (input.checked) select(table);
+    else {
+      sql.selected.delete(table);
+      sql.error = '';
+    }
+    drawTables();
+    updateStatus();
+  });
+  tableContainer.addEventListener('click', event => {
+    const button = event.target.closest('[data-table-open]');
+    if (button && !sql.busy) selectTable(button.dataset.tableOpen);
+  });
+  find('#tables-refresh').onclick = loadTables;
+  find('#run-query').onclick = run;
+  find('#copy-query').onclick = () => saveClipboard(editor.value);
+  find('#clear-query').onclick = () => {
+    if (sql.busy) return;
+    setQuery('');
+    sql.result = null;
+    sql.error = '';
+    sql.tab = 'results';
+    updateStatus();
+    drawOutput();
+    editor.focus();
+  };
+  for (const tab of root.querySelectorAll('[data-sql-tab]')) {
+    tab.onclick = () => {
+      sql.tab = tab.dataset.sqlTab;
+      drawOutput();
+    };
+  }
+  output.addEventListener('click', event => {
+    const button = event.target.closest('[data-history-index]');
+    if (!button || sql.busy) return;
+    const entry = sql.history[Number(button.dataset.historyIndex)];
+    if (!entry) return;
+    sql.selected = new Set(entry.tables);
+    setQuery(entry.query);
+    sql.error = '';
+    drawTables();
+    updateStatus();
+    editor.focus();
+  });
+  loadTables();
+  updateStatus();
+  drawOutput();
+}
+
+function terminalEntry(entry) {
+  let status, content;
+  if (entry.pending) {
+    status = 'Running';
+    content = '<div class="terminal-pending">Executing command…</div>';
+  } else if (entry.error) {
+    status = 'Failed';
+    content = `<pre class="stderr">${escapeHTML(entry.error)}</pre>`;
+  } else {
+    const {exitCode, stdout, stderr, truncated} = entry.result;
+    status = `Exit ${exitCode ?? '—'}`;
+    content = `<pre>${escapeHTML(stdout || '')}${truncated ? '\n[Output truncated]' : ''}</pre>`;
+    if (stderr) content += `<pre class="stderr">${escapeHTML(stderr)}</pre>`;
+  }
+  return `<div class="terminal-entry">
+    <div class="terminal-entry-header">
+      <span>${escapeHTML(entry.target)} <span class="terminal-prompt">$</span> ${escapeHTML(entry.command)}</span>
+      <small>${status}</small>
+    </div>${content}</div>`;
 }
 
 function bindTerminal(root, workspace) {
-  const find=selector=>root.querySelector(selector), output=find('#terminal-output'), input=find('#terminal-command'), target=find('#terminal-target');
-  if(!input)return;
-  let capabilities=workspace.terminal||{};
-  target.value=terminal.target;input.value=terminal.command;
-  const defaults={azure:['az account show','az vm list','az group list','az resource list','az --version'],ssh:['uptime','hostname','df -h','free -h','docker ps','release status','backup status','watchdog status'],'remote-azure':['az --version','az account show','az vm list','az group list']};
-  function drawCommands(){const list=terminal.target==='ssh'?(capabilities.sshCommands||defaults.ssh):[...new Set(['az --version',...(capabilities.azureCommands||defaults[terminal.target])])];find('#terminal-commands').innerHTML=list.map(command=>`<button class="terminal-command-option" data-command="${escapeHTML(command)}"><code>${escapeHTML(command)}</code>${icon('arrow',13)}</button>`).join('');}
-  function drawOutput(){output.innerHTML=terminal.history.length?terminal.history.map(entry=>`<div class="terminal-entry"><div class="terminal-entry-header"><span>${escapeHTML(entry.target)} <span class="terminal-prompt">$</span> ${escapeHTML(entry.command)}</span><small>${entry.pending?'Running':entry.error?'Failed':`Exit ${entry.result?.exitCode ?? '—'}`}</small></div>${entry.pending?'<div class="terminal-pending">Executing command…</div>':entry.error?`<pre class="stderr">${escapeHTML(entry.error)}</pre>`:`<pre>${escapeHTML(entry.result?.stdout||'')}${entry.result?.truncated?'\n[Output truncated]':''}</pre>${entry.result?.stderr?`<pre class="stderr">${escapeHTML(entry.result.stderr)}</pre>`:''}`}</div>`).join(''):'<div class="terminal-empty">Select a target and run an available command.</div>';output.scrollTop=output.scrollHeight;find('#terminal-run').disabled=terminal.busy;target.disabled=terminal.busy;find('#terminal-status').textContent=terminal.busy?'Executing read-only command…':'Read-only commands · output limited';}
-  async function run(event){event.preventDefault();if(terminal.busy||!input.value.trim())return;const entry={target:terminal.target,command:input.value.trim(),pending:true};terminal.command=input.value;terminal.history.push(entry);terminal.busy=true;drawOutput();try{entry.result=await api('/api/terminal',{target:entry.target,command:entry.command});}catch(error){entry.error=error.message;}finally{entry.pending=false;terminal.busy=false;terminal.history=terminal.history.slice(-25);if(root.contains(input)){drawOutput();input.focus();}}}
-  target.onchange=()=>{terminal.target=target.value;terminal.command='';input.value='';input.placeholder=defaults[terminal.target][0];drawCommands();};
-  input.oninput=()=>{terminal.command=input.value;};input.onkeydown=event=>{if(event.key==='ArrowUp'&&!terminal.busy){const previous=[...terminal.history].reverse().find(entry=>entry.target===terminal.target);if(previous){event.preventDefault();input.value=previous.command;terminal.command=input.value;}}};
-  find('#terminal-form').onsubmit=run;
-  find('#terminal-clear').onclick=()=>{if(!terminal.busy){terminal.history=[];drawOutput();}};
-  find('#terminal-commands').onclick=event=>{const button=event.target.closest('[data-command]');if(button){input.value=button.dataset.command;terminal.command=input.value;input.focus();}};
-  drawCommands();drawOutput();
-  if(!workspace.terminal)api('/api/workspace').then(value=>{capabilities=value.terminal||{};if(root.contains(input))drawCommands();}).catch(()=>{});
+  const find = selector => root.querySelector(selector);
+  const output = find('#terminal-output');
+  const input = find('#terminal-command');
+  const target = find('#terminal-target');
+  const history = [];
+  let capabilities = workspace.terminal || {};
+  const defaults = {
+    azure: ['az account show', 'az vm list', 'az group list', 'az resource list', 'az --version'],
+    ssh: ['uptime', 'hostname', 'df -h', 'free -h', 'docker ps', 'release status', 'backup status', 'watchdog status'],
+    'remote-azure': ['az --version', 'az account show', 'az group list'],
+  };
+
+  function drawCommands() {
+    const commands = target.value === 'ssh'
+      ? capabilities.sshCommands || defaults.ssh
+      : [...new Set(['az --version', ...(capabilities.azureCommands || defaults[target.value])])];
+    find('#terminal-commands').innerHTML = commands.map(command =>
+      `<button class="terminal-command-option" data-command="${escapeHTML(command)}">
+        <code>${escapeHTML(command)}</code>${icon('arrow', 13)}</button>`
+    ).join('');
+  }
+
+  function drawOutput() {
+    const busy = history.at(-1)?.pending === true;
+    output.innerHTML = history.length
+      ? history.map(terminalEntry).join('')
+      : '<div class="terminal-empty">Select a target and run an available command.</div>';
+    output.scrollTop = output.scrollHeight;
+    find('#terminal-run').disabled = target.disabled = busy;
+    find('#terminal-status').textContent = busy
+      ? 'Executing read-only command…'
+      : 'Read-only commands · output limited';
+  }
+
+  find('#terminal-form').onsubmit = async event => {
+    event.preventDefault();
+    const command = input.value.trim();
+    if (history.at(-1)?.pending || !command) return;
+    const entry = {target: target.value, command, pending: true};
+    history.push(entry);
+    if (history.length > 25) history.shift();
+    drawOutput();
+    try {
+      entry.result = await api('/api/terminal', {target: entry.target, command});
+    } catch (error) {
+      entry.error = error.message;
+    } finally {
+      entry.pending = false;
+      drawOutput();
+      if (root.isConnected) input.focus();
+    }
+  };
+  target.onchange = () => {
+    input.value = '';
+    input.placeholder = defaults[target.value][0];
+    drawCommands();
+  };
+  input.onkeydown = event => {
+    if (event.key !== 'ArrowUp' || history.at(-1)?.pending) return;
+    const previous = history.findLast(entry => entry.target === target.value);
+    if (previous) {
+      event.preventDefault();
+      input.value = previous.command;
+    }
+  };
+  find('#terminal-clear').onclick = () => {
+    if (!history.at(-1)?.pending) {
+      history.length = 0;
+      drawOutput();
+    }
+  };
+  find('#terminal-commands').onclick = event => {
+    const button = event.target.closest('[data-command]');
+    if (button) {
+      input.value = button.dataset.command;
+      input.focus();
+    }
+  };
+  drawCommands();
+  drawOutput();
+  if (!workspace.terminal) {
+    api('/api/workspace').then(value => {
+      capabilities = value.terminal || {};
+      drawCommands();
+    }).catch(() => {});
+  }
 }
+
 export function bindTools(root,page,workspace){if(page==='SQL Editor')bindSQL(root);else bindTerminal(root,workspace);}

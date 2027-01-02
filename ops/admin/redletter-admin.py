@@ -49,6 +49,7 @@ TABLE_GROUPS = {
     "Images": ["source_snapshot_images", "media_assets", "article_revision_evidence"],
     "History": ["admin_audit"],
 }
+TABLE_TABS = {*TABLE_GROUPS, "Database"}
 FEED_FLAGS = [
     "embedding_allowed",
     "synthesis_allowed",
@@ -137,11 +138,12 @@ def row_summary(row):
 
 def field_summary(entry):
     health = entry.get("health") or {}
-    evidence = (
-        "full+rss" if entry.get("feed_brief_fallback_allowed") else "full"
-    ) if all(entry.get(key) for key in (
+    if all(entry.get(key) for key in (
         "body_retrieval_allowed", "body_model_allowed", "article_evidence_allowed"
-    )) else "brief" if entry.get("feed_brief_allowed") else "discovery"
+    )):
+        evidence = "full+rss" if entry.get("feed_brief_fallback_allowed") else "full"
+    else:
+        evidence = "brief" if entry.get("feed_brief_allowed") else "discovery"
     rights = [
         evidence,
         "approved" if entry.get("permission_basis") == "owner_confirmed" else "",
@@ -153,6 +155,10 @@ def field_summary(entry):
         str(entry.get("poll_minutes", 20)) + "m",
         "/".join(x for x in rights if x) or "discovery",
     )
+
+
+def feed_entry(row):
+    return {k: v for k, v in row.items() if k not in ("health", "override", "enabled")}
 
 
 class Console:
@@ -260,10 +266,7 @@ class Console:
                     limit=20,
                 )
                 self.rows, self.more = data["rows"], data["more"]
-            if (
-                name in ("Overview", "Feeds", "Settings", "Models", "System", "Access")
-                and self.search
-            ):
+            if name not in TABLE_TABS and self.search:
                 query = self.search.casefold()
                 self.rows = [r for r in self.rows if query in compact(r).casefold()]
             self.last_refresh = time.monotonic()
@@ -364,7 +367,7 @@ class Console:
         x = nav_width + 2
         title = TABS[self.tab] + (
             "  /  " + self.table
-            if self.table and TABS[self.tab] in (*TABLE_GROUPS, "Database")
+            if self.table and TABS[self.tab] in TABLE_TABS
             else ""
         )
         self.put(2, x, title, self.color(2) | curses.A_BOLD)
@@ -550,9 +553,7 @@ class Console:
 
     def edit_feed(self):
         row = self.chosen()
-        entry = {
-            k: v for k, v in row.items() if k not in ("health", "override", "enabled")
-        }
+        entry = feed_entry(row)
         self.result(
             {"source": row["id"], "editable fields": entry, "policy flags": FEED_FLAGS}
         )
@@ -620,9 +621,7 @@ class Console:
         row = self.chosen()
         if row.get("independence_group") == "aggregator":
             raise RuntimeError("Add the original publisher as its own feed to approve article evidence.")
-        entry = {
-            k: v for k, v in row.items() if k not in ("health", "override", "enabled")
-        }
+        entry = feed_entry(row)
         raw = self.input(
             "Cleared article hosts (exact HTTPS hostnames as a JSON array)",
             json.dumps(entry.get("article_hosts", [])),
@@ -689,17 +688,14 @@ class Console:
             self.details = None
             return True
         if key in ("\t", curses.KEY_BTAB) or (
-            isinstance(key, str) and key in "123456789" and key
+            isinstance(key, str) and len(key) == 1 and key in "123456789"
         ):
-            self.tab = (
-                (
-                    int(key) - 1
-                    if key in "123456789"
-                    else (self.tab + (-1 if key == curses.KEY_BTAB else 1)) % len(TABS)
-                )
-                if isinstance(key, str)
-                else (self.tab - 1) % len(TABS)
-            )
+            if key == "\t":
+                self.tab = (self.tab + 1) % len(TABS)
+            elif key == curses.KEY_BTAB:
+                self.tab = (self.tab - 1) % len(TABS)
+            else:
+                self.tab = int(key) - 1
             self.index = self.scroll = self.offset = 0
             self.search = ""
             self.table = None
@@ -717,7 +713,7 @@ class Console:
             delta = 1 if key == curses.KEY_NPAGE else -1
             if self.details is not None:
                 self.detail_scroll = max(0, self.detail_scroll + delta * 10)
-            elif name in (*TABLE_GROUPS, "Database"):
+            elif name in TABLE_TABS:
                 if delta < 0 or self.more:
                     self.offset = max(0, self.offset + delta * 20)
                     self.index = self.scroll = 0
@@ -737,7 +733,7 @@ class Console:
             self.details = None
             self.load()
             self.status = "Refreshed"
-        elif key == "g" and name in (*TABLE_GROUPS, "Database"):
+        elif key == "g" and name in TABLE_TABS:
             self.choose_table()
         elif key == "s" and name == "Database":
             query = self.input(

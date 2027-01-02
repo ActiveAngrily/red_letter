@@ -16,12 +16,13 @@ Red Letter runs a single, versioned newsroom pipeline. The editor commissions a 
 | Reader | Public REST, edition and section groups, article and live data, catch-up, permitted asset bytes | `reader.rs` |
 | Administration | Live settings, credentials, registry changes, role tokens, database inspection and audit trail | `admin.rs`, `runtime_config.rs`, `ops/admin` |
 | Interface | Server-rendered newspaper, navigation and reader interaction | `frontend` |
+| Pager | Private SSH transport, terminal and browser workspaces, scoped operational diagnostics | `ops/pager` |
 
 The shared Rust executable uses Axum, SQLx, Tokio and the JSON schemas in [contracts](../backend/contracts). Production runs PostgreSQL with pgvector, a read-only API role, a publishing role, the worker, scheduler and Next.js. The root [Dockerfile](../Dockerfile) builds the complete image. The database and image store are named volumes.
 
 ## Discovery
 
-Each enabled feed has a scheduled next-poll time, health state, failure backoff and optional HTTP conditional retrieval state. Successful production polls are spaced at 60 minutes. A feed may be direct or an aggregator serving regional or topical searches. The registry records publisher, section, URL, language, independence group and syndication group. Reports retain stable identifiers and sightings across feeds.
+Each enabled feed has a scheduled next-poll time, health state, failure backoff and optional HTTP conditional retrieval state. The production registry schedules successful polls every 15 minutes. A feed may be direct or an aggregator serving regional or topical searches. The registry records publisher, section, URL, language, independence group and syndication group. Reports retain stable identifiers and sightings across feeds.
 
 A model-specific vector is computed for each eligible headline plus description. Production uses the pinned quantized MiniLM-L6-v2 model (384 dimensions) on the VM CPU. The worker processes at most 256 pending local embeddings per clustering pass in small subprocess batches. Other environments can configure an HTTPS embedding service. The input hash and model identity allow cached vector reuse and protect against dimension changes during a model upgrade.
 
@@ -77,9 +78,9 @@ The public API serves compact cards, full articles and citation/source metadata.
 | Editorial workflow | `newsroom_assignments`, versions, sources, jobs, drafts, reviews, dependencies, events and model calls |
 | Edition lifecycle | `newsroom_edition_plans`, `staged_editions`, `editions` |
 | Published content | `articles`, `article_revisions`, `article_revision_evidence`, `article_aliases`, `live_events`, `briefing` |
-| Runtime administration | `admin_settings`, `admin_secrets`, `admin_access_tokens`, `admin_audit` |
+| Runtime administration | `admin_settings`, `admin_access_tokens`, `admin_audit`, `credential_active`, `credential_versions`, protected credential volume |
 
-Database migrations remain ordered and are applied at startup. The schema history includes previously applied migrations to support existing installations. The private owner and publisher roles can access editorial configuration; the read-only API role has the public content and policy views it needs. Credentials are excluded from public reader contracts and administrative audit values.
+Database migrations remain ordered and are applied at startup. The schema history includes previously applied migrations to support existing installations. The credentials volume stores model keys, and the database records active versions and verification metadata. The private owner and publisher roles can access editorial configuration. The read-only API role has the public content and policy views it needs.
 
 ## Release flow
 

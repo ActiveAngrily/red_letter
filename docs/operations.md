@@ -86,13 +86,14 @@ active version unchanged. Never put a key in a command argument or chat.
 ./ops/pager/red-letter-pager secret history gemini
 ```
 
-The active profile is `gemini-free`. Gemini 3.8 Flash handles commissioning,
-with Gemini 3.5 Flash-Lite for writing and review and bounded Gemini fallbacks.
-See [model setup](model-setup.md) for quota safeguards and credential rotation.
+The active profile is `gemini-free`. See [model setup](model-setup.md) for
+the role assignments, quota safeguards, fallbacks and credential rotation.
 
-Production registers 353 endpoints, including 63 discovery-only endpoints.
-Successful polling is spaced at 15-minute intervals, with failure backoff and
-Retry-After respected. Check `edition explain` and `analytics status` for
+The [production registry](../backend/config/feeds/production.json) lists the
+shipped endpoints and source permissions. Successful polling is spaced at
+15-minute intervals, with failure backoff and Retry-After respected. Use Pager's
+`feed list` to inspect the effective registry, including overrides. Check
+`edition explain` and `analytics status` for
 missing desks, waiting evidence, reviews and quota deferrals. The target of 100
 fresh stories counts distinct, approved coverage. The planner excludes published
 IDs and recent overlapping stories before building the layout. A shortage
@@ -105,14 +106,9 @@ window. If the following slot is short of the target, the scheduler keeps
 the early edition live and the editor commissions for the next full shift.
 The `early_edition_already_published` reason records the hold in Pager.
 
-The registry includes additional desk-specific feeds from approved publishers
-and discovery feeds from PBS NewsHour, Euronews, India Today, News18 and Firstpost.
 Feeds from the same publisher or ownership group count as one source of
-independent evidence. The newsroom requires its usual evidence and review gates.
-Five Bing topic queries now use narrower searches, and compressed RSS such as
-UN News is decoded within the existing response size limit. RBI, the two EIA
-feeds, Indian Express and ESPN were still inaccessible during the production
-feed audit. Their endpoints retain adaptive failure backoff.
+independent evidence. Use `feed test` and the feed diagnostics to inspect a
+particular endpoint. The newsroom requires its usual evidence and review gates.
 
 Check `evidenceHolds` and `publisherPages` in an analytics report before
 retrying held writer assignments. These show which holds have only brief

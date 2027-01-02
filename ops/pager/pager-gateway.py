@@ -176,6 +176,29 @@ def host_status():
     }
 
 
+def admin_request(action, params):
+    request = json.dumps({"action": action, **params}, ensure_ascii=False)
+    try:
+        result = subprocess.run(["redletter-admin", "--json"], input=request, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30 if action == "analytics_dump" else 200, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ValueError("Administration service unavailable or timed out") from None
+    if result.returncode or len(result.stdout.encode()) > MAX_RESPONSE:
+        # Provider and setting requests may contain credentials. Never relay their output on failure.
+        if action in SECRET_ACTIONS:
+            raise ValueError("Credential or setting update failed. Check the configured destination and retry.")
+        message = "Administration request failed"
+        if result.stderr:
+            line = result.stderr.splitlines()[-1]
+            if line.startswith("Red Letter admin: "):
+                message = "".join(c for c in line.removeprefix("Red Letter admin: ") if c.isprintable())[:300]
+        raise ValueError(message)
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise ValueError("Invalid administration response") from None
+
+
 def dispatch(action, params):
     if action == "ping" and params == {}:
         return {"protocol": 1}
@@ -189,37 +212,17 @@ def dispatch(action, params):
         hours = params.get("hours", 168)
         if type(hours) is not int or not 1 <= hours <= 720:
             raise ValueError("Diagnostic window must be between 1 and 720 hours")
-    request = json.dumps({"action": action, **params}, ensure_ascii=False)
     try:
-        result = subprocess.run(["redletter-admin", "--json"], input=request, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30 if action == "analytics_dump" else 200, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        if action == "analytics_dump":
-            return partial_diagnostics(hours)
-        raise ValueError("Administration service unavailable or timed out") from None
-    if result.returncode or len(result.stdout.encode()) > MAX_RESPONSE:
-        if action == "analytics_dump":
-            return partial_diagnostics(hours)
-        # Provider and setting requests may contain credentials. Never relay their output on failure.
-        if action in SECRET_ACTIONS:
-            raise ValueError("Credential or setting update failed. Check the configured destination and retry.")
-        message = "Administration request failed"
-        if result.stderr:
-            line = result.stderr.splitlines()[-1]
-            if line.startswith("Red Letter admin: "):
-                message = "".join(c for c in line.removeprefix("Red Letter admin: ") if c.isprintable())[:300]
-        raise ValueError(message)
-    try:
-        data = json.loads(result.stdout)
+        data = admin_request(action, params)
         if action == "analytics_dump":
             if not isinstance(data, dict) or data.get("schemaVersion") != 1:
-                return partial_diagnostics(hours)
+                raise ValueError("Invalid administration response")
             data["server"] = host_status()
         return data
     except ValueError:
         if action == "analytics_dump":
             return partial_diagnostics(hours)
-        raise ValueError("Invalid administration response") from None
+        raise
 
 
 def main():

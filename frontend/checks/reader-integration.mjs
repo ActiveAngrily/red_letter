@@ -69,12 +69,16 @@ article.inlineMedia = [
   },
 ];
 let editionDown = false;
+let incompleteEdition = false;
+let emptyBriefing = false;
+let articleReads = 0;
 let frontpageGroups = groups;
 let liveDown = false;
 let liveReads = 0;
 let cardReads = 0;
 const backend = createServer((req, res) => {
   res.setHeader('Content-Type', 'application/json');
+  if (req.url.startsWith('/v1/articles/')) articleReads++;
   if (req.url === managed) {
     if (withdrawn) {
       res.writeHead(404);
@@ -94,9 +98,16 @@ const backend = createServer((req, res) => {
         s === 'frontpage' ? frontpageGroups : groups,
       ]),
     );
+    if (incompleteEdition) delete groupsBySection.culture;
     return res.end(JSON.stringify({ ...metadata, groupsBySection }));
   }
-  if (req.url === '/v1/catch-up') return res.end(JSON.stringify(briefing));
+  if (req.url === '/v1/catch-up') {
+    if (emptyBriefing) {
+      res.writeHead(204);
+      return res.end();
+    }
+    return res.end(JSON.stringify(briefing));
+  }
   if (req.url === '/v1/sections/world')
     return res.end(JSON.stringify({ ...metadata, section: 'world', groups }));
   if (req.url.startsWith('/v1/article-cards?')) {
@@ -224,6 +235,37 @@ try {
     } finally {
       frontpageGroups = groups;
       briefing.items.pop();
+    }
+  });
+  await test('edition validation requires every section and only accepts authorized media', async () => {
+    incompleteEdition = true;
+    try {
+      await response('/', 503, /Front page unavailable/);
+    } finally {
+      incompleteEdition = false;
+    }
+    const originalImage = card.image;
+    card.image = { url: 'https://untrusted.example/media/photo.jpg', alt: 'Untrusted image' };
+    try {
+      const { body } = await response('/', 200, /Fixture story/);
+      assert.doesNotMatch(body, /untrusted\.example/);
+    } finally {
+      card.image = originalImage;
+    }
+  });
+  await test('invalid IDs are rejected before reaching the reader API', async () => {
+    const before = articleReads;
+    await response('/article/bad.id', 404);
+    await response('/api/saved?id=bad.id', 400);
+    await response('/api/saved?id=' + 'a'.repeat(129), 400);
+    assert.equal(articleReads, before);
+  });
+  await test('an empty briefing is returned as 204', async () => {
+    emptyBriefing = true;
+    try {
+      await response('/api/catch-up', 204);
+    } finally {
+      emptyBriefing = false;
     }
   });
   await test('article source, body, and live link', async () => {

@@ -86,6 +86,11 @@ struct Policy {
     max_age_seconds: i64,
     api_template: Option<String>,
 }
+impl Policy {
+    fn permits_article_evidence(&self) -> bool {
+        self.brief || (self.body_retrieval && self.body_model && self.article_evidence)
+    }
+}
 fn hash(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes.as_ref()))
 }
@@ -2620,7 +2625,7 @@ pub fn evidence_sources() -> Result<Vec<String>> {
     for source in entries.as_array().context("Expected a source list")? {
         let id = source["id"].as_str().context("Missing source ID")?;
         let policy = policy_from(&entries, id)?;
-        if (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
+        if policy.permits_article_evidence()
             && !policy.article_hosts.is_empty()
         {
             ids.push(id.to_owned());
@@ -2679,7 +2684,7 @@ pub fn report_evidence_allowed(
     let Ok(policy) = policy_from(&entries, source_id) else {
         return false;
     };
-    (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
+    policy.permits_article_evidence()
         && Url::parse(url).is_ok_and(|u| validate_url(&u, &policy.article_hosts).is_ok())
         && (!policy.brief || sufficient_dispatch(headline, summary))
 }
@@ -2692,7 +2697,7 @@ pub fn source_eligible(source_id: &str, url: &str) -> bool {
     let Ok(policy) = policy_from(&registry, source_id) else {
         return false;
     };
-    (policy.brief || (policy.body_retrieval && policy.body_model && policy.article_evidence))
+    policy.permits_article_evidence()
         && Url::parse(url)
             .ok()
             .is_some_and(|u| validate_url(&u, &policy.article_hosts).is_ok())
@@ -2770,8 +2775,7 @@ async fn snapshot_allowed(
     };
     Ok(row.try_get::<bool, _>("body_model_allowed")?
         && row.try_get::<bool, _>("article_evidence_allowed")?
-        && (policy.brief
-            || (policy.body_retrieval && policy.body_model && policy.article_evidence))
+        && policy.permits_article_evidence()
         && authorized
         && Url::parse(&canonical)
             .ok()
@@ -2782,11 +2786,26 @@ pub async fn evidence_allowed(pool: &PgPool, snapshot_id: &str) -> Result<bool> 
     let registry = live_registry(&mut db).await?;
     snapshot_allowed(&mut db, snapshot_id, &registry, false).await
 }
-fn current_image_rights(
-    row: &sqlx::postgres::PgRow,
-    registry: &Value,
-    policy: &Policy,
-) -> Result<bool> {
+fn image_authorized(row: &sqlx::postgres::PgRow, registry: &Value) -> Result<bool> {
+    let source: String = row.try_get("source_id")?;
+    let Ok(policy) = policy_from(registry, &source) else {
+        return Ok(false);
+    };
+    let version: String = row.try_get("policy_version")?;
+    let text_version: Option<String> = row.try_get("text_authorization_version")?;
+    let canonical: String = row.try_get("canonical_url")?;
+    let allowed = row.try_get::<bool, _>("storage_allowed")?
+        && row.try_get::<bool, _>("publication_allowed")?
+        && row.try_get::<bool, _>("body_model_allowed")?
+        && row.try_get::<bool, _>("article_evidence_allowed")?
+        && row.try_get::<Option<DateTime<Utc>>, _>("revoked_at")?.is_none()
+        && policy.permits_article_evidence()
+        && text_authorized(text_version.as_deref(), &version, &policy)
+        && Url::parse(&canonical)
+            .is_ok_and(|u| validate_url(&u, &policy.article_hosts).is_ok());
+    if !allowed {
+        return Ok(false);
+    }
     let original: String = row.try_get("original_url")?;
     let Ok(url) = Url::parse(&original) else {
         return Ok(false);
@@ -2794,7 +2813,6 @@ fn current_image_rights(
     let rights: Value = row.try_get("rights")?;
     let provenance: String = row.try_get("provenance")?;
     if provenance == "licensed_reference" {
-        let canonical: String = row.try_get("canonical_url")?;
         let entry = registry
             .as_array()
             .and_then(|items| items.iter().find(|e| e["id"] == policy.id));
@@ -2821,7 +2839,7 @@ fn current_image_rights(
         width: None,
         height: None,
     };
-    let (storage, publication, _, credit) = item_rights(registry, policy, &picture);
+    let (storage, publication, _, credit) = item_rights(registry, &policy, &picture);
     Ok(storage && publication && credit == picture.credit)
 }
 
@@ -2857,8 +2875,7 @@ pub(crate) async fn text_revoked(
         let version: Option<String> = row.try_get("text_authorization_version")?;
         if !row.try_get::<bool, _>("body_model_allowed")?
             || !row.try_get::<bool, _>("article_evidence_allowed")?
-            || !(policy.brief
-                || (policy.body_retrieval && policy.body_model && policy.article_evidence))
+            || !policy.permits_article_evidence()
             || !Url::parse(&canonical)
                 .is_ok_and(|url| validate_url(&url, &policy.article_hosts).is_ok())
             || version.as_ref().is_some_and(|v| v != &policy.text_version)
@@ -2902,26 +2919,7 @@ pub(crate) async fn public_image_allowed(
          WHERE i.id=$1 AND i.snapshot_id=ANY($2) AND s.images_discovered",
     ).bind(candidate).bind(snapshots).fetch_optional(&mut *db).await?;
     let Some(row) = row else { return Ok(false) };
-    let source: String = row.try_get("source_id")?;
-    let Ok(policy) = policy_from(registry, &source) else {
-        return Ok(false);
-    };
-    let legacy: String = row.try_get("policy_version")?;
-    let version: Option<String> = row.try_get("text_authorization_version")?;
-    let canonical: String = row.try_get("canonical_url")?;
-    Ok(row.try_get::<bool, _>("storage_allowed")?
-        && row.try_get::<bool, _>("publication_allowed")?
-        && row.try_get::<bool, _>("body_model_allowed")?
-        && row.try_get::<bool, _>("article_evidence_allowed")?
-        && row
-            .try_get::<Option<DateTime<Utc>>, _>("revoked_at")?
-            .is_none()
-        && (policy.brief
-            || (policy.body_retrieval && policy.body_model && policy.article_evidence))
-        && text_authorized(version.as_deref(), &legacy, &policy)
-        && Url::parse(&canonical)
-            .is_ok_and(|url| validate_url(&url, &policy.article_hosts).is_ok())
-        && current_image_rights(&row, registry, &policy)?)
+    image_authorized(&row, registry)
 }
 
 async fn candidate_image(
@@ -2931,53 +2929,27 @@ async fn candidate_image(
     registry: &Value,
     lock: bool,
 ) -> Result<Option<Value>> {
-    let query = if lock {
-        "SELECT i.asset_id,i.alt,i.caption,i.credit,i.original_url,i.rights,i.provenance,i.storage_allowed,i.publication_allowed,
-         s.source_id,s.policy_version,s.text_authorization_version,s.canonical_url,s.body_model_allowed,s.article_evidence_allowed,a.revoked_at,a.object_key,a.content_hash,a.byte_size,a.media_type FROM source_snapshot_images i
+    let mut query = String::from(
+        "SELECT i.asset_id,i.alt,i.caption,i.credit,i.original_url,i.rights,i.provenance,
+         i.storage_allowed,i.publication_allowed,s.source_id,s.policy_version,s.text_authorization_version,
+         s.canonical_url,s.body_model_allowed,s.article_evidence_allowed,a.revoked_at,
+         a.object_key,a.content_hash,a.byte_size,a.media_type
+         FROM source_snapshot_images i
          JOIN source_snapshots s ON s.id=i.snapshot_id JOIN media_assets a ON a.id=i.asset_id
-         WHERE i.id=$1 AND i.snapshot_id=ANY($2) AND s.images_discovered FOR SHARE OF i,s,a"
-    } else {
-        "SELECT i.asset_id,i.alt,i.caption,i.credit,i.original_url,i.rights,i.provenance,i.storage_allowed,i.publication_allowed,
-         s.source_id,s.policy_version,s.text_authorization_version,s.canonical_url,s.body_model_allowed,s.article_evidence_allowed,a.revoked_at,a.object_key,a.content_hash,a.byte_size,a.media_type FROM source_snapshot_images i
-         JOIN source_snapshots s ON s.id=i.snapshot_id JOIN media_assets a ON a.id=i.asset_id
-         WHERE i.id=$1 AND i.snapshot_id=ANY($2) AND s.images_discovered"
-    };
-    let Some(row) = sqlx::query(query)
+         WHERE i.id=$1 AND i.snapshot_id=ANY($2) AND s.images_discovered",
+    );
+    if lock {
+        query.push_str(" FOR SHARE OF i,s,a");
+    }
+    let Some(row) = sqlx::query(&query)
         .bind(candidate_id)
         .bind(snapshot_ids)
-        .fetch_optional(&mut *db)
+        .fetch_optional(db)
         .await?
     else {
         return Ok(None);
     };
-    let source: String = row.try_get("source_id")?;
-    let Ok(policy) = policy_from(registry, &source) else {
-        return Ok(None);
-    };
-    let version: String = row.try_get("policy_version")?;
-    let text_version: Option<String> = row.try_get("text_authorization_version")?;
-    let original: String = row.try_get("original_url")?;
-    let canonical: String = row.try_get("canonical_url")?;
-    let allowed = Url::parse(&canonical)
-        .ok()
-        .is_some_and(|u| validate_url(&u, &policy.article_hosts).is_ok())
-        && row.try_get::<bool, _>("storage_allowed")?
-        && row.try_get::<bool, _>("publication_allowed")?
-        && row.try_get::<bool, _>("body_model_allowed")?
-        && row.try_get::<bool, _>("article_evidence_allowed")?
-        && row
-            .try_get::<Option<DateTime<Utc>>, _>("revoked_at")?
-            .is_none()
-        && (policy.brief
-            || (policy.body_retrieval && policy.body_model && policy.article_evidence))
-        && policy.image_storage
-        && policy.image_publication
-        && text_authorized(text_version.as_deref(), &version, &policy)
-        && Url::parse(&original)
-            .ok()
-            .is_some_and(|u| validate_url(&u, &policy.image_hosts).is_ok())
-        && current_image_rights(&row, registry, &policy)?;
-    if !allowed {
+    if !image_authorized(&row, registry)? {
         return Ok(None);
     }
     let alt: Option<String> = row.try_get("alt")?;
@@ -3191,27 +3163,19 @@ async fn media(
     {
         return missing();
     }
-    let result = (|| -> Result<(String, String, i64)> {
-        let key: String = row.try_get("object_key")?;
-        let checksum: String = row.try_get("content_hash")?;
-        let size: i64 = row.try_get("byte_size")?;
-        let mime: String = row.try_get("media_type")?;
-        ensure!(
-            checksum.len() == 64
-                && checksum.bytes().all(|c| c.is_ascii_hexdigit())
-                && key == format!("sha256/{}/{}.jpg", &checksum[..2], checksum)
-                && mime == "image/jpeg"
-                && size > 0
-                && size <= MAX_IMAGE as i64,
-            "Invalid stored media"
-        );
-        Ok((key, checksum, size))
+    let result = (|| -> Result<_> {
+        Ok((
+            row.try_get::<String, _>("object_key")?,
+            row.try_get::<String, _>("content_hash")?,
+            row.try_get::<i64, _>("byte_size")?,
+            row.try_get::<String, _>("media_type")?,
+        ))
     })();
-    let Ok((key, checksum, size)) = result else {
+    let Ok((key, checksum, size, mime)) = result else {
         return missing();
     };
     drop(db);
-    let Ok(bytes) = read_verified_media(key, checksum, size, "image/jpeg".into()).await else {
+    let Ok(bytes) = read_verified_media(key, checksum, size, mime).await else {
         return missing();
     };
     jpeg_response(bytes)
@@ -3692,6 +3656,24 @@ mod tests {
         assert!(storage && !publication);
         let minimal = policy_from(&json!([{"id":"source"}]), "source").unwrap();
         assert!(!minimal.body_retrieval && !minimal.article_evidence && !minimal.image_publication);
+    }
+    #[test]
+    fn article_evidence_requires_a_brief_or_all_body_permissions() {
+        let mut policy = policy_from(&json!([{"id":"source"}]), "source").unwrap();
+        for (brief, retrieval, model, evidence, allowed) in [
+            (false, false, false, false, false),
+            (false, false, true, true, false),
+            (false, true, false, true, false),
+            (false, true, true, false, false),
+            (false, true, true, true, true),
+            (true, false, false, false, true),
+        ] {
+            policy.brief = brief;
+            policy.body_retrieval = retrieval;
+            policy.body_model = model;
+            policy.article_evidence = evidence;
+            assert_eq!(policy.permits_article_evidence(), allowed);
+        }
     }
     #[test]
     fn nested_quotes_lists_and_repeated_paragraphs_are_preserved_in_order() {

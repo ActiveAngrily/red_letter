@@ -27,8 +27,15 @@ const symbols = {
   server:'M3 4h18v7H3z M3 13h18v7H3z M7 7h.1 M7 17h.1',
   terminal:'M4 5l7 7-7 7M13 19h7',
   close:'M6 6l12 12 M18 6L6 18',
-  external:'M13 4h7v7 M20 4l-9 9 M10 4H4v16h16v-6'
+  external:'M13 4h7v7 M20 4l-9 9 M10 4H4v16h16v-6',
+  filter:'M3 6h18 M6 12h12 M9 18h6',
+  left:'M15 5l-7 7 7 7', right:'M9 5l7 7-7 7',
+  sort:'M8 5v14 M5 8l3-3 3 3 M16 19V5 M13 16l3 3 3-3',
+  up:'M12 19V5 M6 11l6-6 6 6', down:'M12 5v14 M6 13l6 6 6-6'
 };
+export const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+})[c]);
 export function icon(name, size = 16) {
   const path = symbols[name] || symbols.Overview;
   return `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65"><path d="${path}"/></svg>`;

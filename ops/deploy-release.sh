@@ -180,6 +180,29 @@ def run_command(args, *, env=None, timeout=180, optional=False):
     return result.stdout.strip()
 
 
+def verified_manifest(directory, sha):
+    path = directory / "release-manifest.json"
+    run_command(["gh", "attestation", "verify", path,
+                 "--bundle", directory / "provenance.jsonl", "--repo", REPOSITORY,
+                 "--signer-workflow", f"{REPOSITORY}/{WORKFLOW}",
+                 "--source-ref", "refs/heads/prod", "--source-digest", sha,
+                 "--deny-self-hosted-runners"], timeout=120)
+    manifest = read_json(path)
+    validate_manifest(manifest, sha)
+    return manifest
+
+
+def services_ready(container, *, timeout, optional=False):
+    probes = (
+        ["red-letter", "probe", "http://127.0.0.1:8080/ready"],
+        ["red-letter", "probe", "http://127.0.0.1:8081/ready"],
+        ["node", "-e", "fetch('http://127.0.0.1:3000/about').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"],
+    )
+    results = [run_command(["docker", "exec", container, *probe],
+                           timeout=timeout, optional=optional) for probe in probes]
+    return all(result is not None for result in results)
+
+
 class Runner:
     def __init__(self, root=LIVE_DIR):
         self.root = root
@@ -312,11 +335,7 @@ class Runner:
         processes = run_command(["docker", "top", container, "-eo", "pid,args"])
         if "red-letter scheduler" not in processes or "red-letter newsroom-worker" not in processes:
             raise ReleaseError("Scheduler or newsroom worker process is missing")
-        run_command(["docker", "exec", container, "red-letter", "probe", "http://127.0.0.1:8080/ready"], timeout=30)
-        run_command(["docker", "exec", container, "red-letter", "probe", "http://127.0.0.1:8081/ready"], timeout=30)
-        run_command(["docker", "exec", container, "node", "-e",
-                     "fetch('http://127.0.0.1:3000/about').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"],
-                    timeout=30)
+        services_ready(container, timeout=30)
         return actual_schema
 
     def verify_config(self, entry):
@@ -369,14 +388,7 @@ class Runner:
                                           timeout=10, optional=True)
                     if running != "true":
                         raise ReleaseError("Candidate preflight container exited")
-                    reader = run_command(["docker", "exec", container, "red-letter", "probe",
-                                          "http://127.0.0.1:8080/ready"], timeout=10, optional=True)
-                    publisher = run_command(["docker", "exec", container, "red-letter", "probe",
-                                             "http://127.0.0.1:8081/ready"], timeout=10, optional=True)
-                    web = run_command(["docker", "exec", container, "node", "-e",
-                                       "fetch('http://127.0.0.1:3000/about').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"],
-                                      timeout=10, optional=True)
-                    if reader is not None and publisher is not None and web is not None:
+                    if services_ready(container, timeout=10, optional=True):
                         if self.schema_names(container) != [item["name"] for item in entry["migrations"]]:
                             raise ReleaseError("Candidate preflight migration inventory differs")
                         return
@@ -691,13 +703,7 @@ class Runner:
     def stage(self, sha, sizes):
         existing = self.release_dir(sha)
         if (self.catalog / f"{sha}.json").exists() and existing.is_dir():
-            run_command(["gh", "attestation", "verify", existing / "release-manifest.json",
-                         "--bundle", existing / "provenance.jsonl", "--repo", REPOSITORY,
-                         "--signer-workflow", f"{REPOSITORY}/{WORKFLOW}",
-                         "--source-ref", "refs/heads/prod", "--source-digest", sha,
-                         "--deny-self-hosted-runners"], timeout=120)
-            manifest = read_json(existing / "release-manifest.json")
-            validate_manifest(manifest, sha)
+            manifest = verified_manifest(existing, sha)
             verify_files(manifest, existing)
             if self.image_id(manifest["image"]["tag"]) != manifest["image"]["id"]:
                 raise ReleaseError("Existing image ID differs from the signed manifest")
@@ -711,13 +717,7 @@ class Runner:
                 if sizes[name] > 10 * 1024 * 1024:
                     raise ReleaseError("Manifest or provenance bundle is too large")
                 self.download(sha, name, directory / name, sizes[name])
-            run_command(["gh", "attestation", "verify", directory / "release-manifest.json",
-                         "--bundle", directory / "provenance.jsonl", "--repo", REPOSITORY,
-                         "--signer-workflow", f"{REPOSITORY}/{WORKFLOW}",
-                         "--source-ref", "refs/heads/prod", "--source-digest", sha,
-                         "--deny-self-hosted-runners"], timeout=120)
-            manifest = read_json(directory / "release-manifest.json")
-            validate_manifest(manifest, sha)
+            manifest = verified_manifest(directory, sha)
             for name in asset_names(sha):
                 self.download(sha, name, directory / name, sizes[name])
             verify_files(manifest, directory)
@@ -754,32 +754,28 @@ class Runner:
             raise ReleaseError("Invalid requested release")
         # An explicitly selected, locally cataloged release can be recovered
         # without GitHub access. Its image and configuration are checked again.
-        if requested and (self.catalog / f"{requested}.json").exists():
-            if (self.quarantine / f"{requested}.json").exists():
-                raise ReleaseError("Release is quarantined. Review it before clearing quarantine")
-            if (self.state / "review" / f"{requested}.json").exists() and not allow_schema_change:
-                raise ReleaseError("Release is held for schema review. Follow the recovery runbook")
-            self.switch(self.known(requested), allow_schema_change=allow_schema_change, owner_rollback=True)
-            return
-        sha, sizes = self.select(requested)
+        local = requested and (self.catalog / f"{requested}.json").exists()
+        sha, sizes = (requested, None) if local else self.select(requested)
         if (self.quarantine / f"{sha}.json").exists():
-            self.event("quarantine_hold", commit=sha)
+            if not local:
+                self.event("quarantine_hold", commit=sha)
             raise ReleaseError("Release is quarantined. Review it before clearing quarantine")
         if (self.state / "review" / f"{sha}.json").exists() and not allow_schema_change:
             raise ReleaseError("Release is held for schema review. Follow the recovery runbook")
+        if local:
+            self.switch(self.known(sha), allow_schema_change=allow_schema_change, owner_rollback=True)
+            return
         current = self.current()
         baseline = self.high_water()
         is_forward = self.advances(baseline, sha)
         if not is_forward and not owner_selected:
             raise ReleaseError("Automatic promotion would replay or diverge from the high-water release")
-        if sha == current:
-            entry = self.known(current)
-            self.verify_running(entry, [self.active_schema(entry)])
-            self.event("already_current", commit=sha)
-            return
         # Establish the rollback point before downloading or changing the host.
         entry = self.known(current)
         self.verify_running(entry, [self.active_schema(entry)])
+        if sha == current:
+            self.event("already_current", commit=sha)
+            return
         manifest = self.stage(sha, sizes)
         self.switch(manifest, allow_schema_change=allow_schema_change, owner_rollback=owner_selected)
         if is_forward:

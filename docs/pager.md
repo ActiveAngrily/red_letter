@@ -133,13 +133,10 @@ usage allowance. Pager's deterministic diagnostics run without model requests.
 Detailed web diagnostics cover six hours to keep database load bounded; the
 terminal export supports longer windows up to 720 hours.
 
-The interface draws on [Databricks workspace navigation and themes](https://docs.databricks.com/gcp/en/workspace/navigate-workspace),
-[SQL editor interactions](https://docs.databricks.com/aws/en/sql/user/sql-editor/),
-[query history](https://docs.databricks.com/aws/en/sql/user/queries/query-history)
-and the [Prompt Kit chat interaction patterns](https://github.com/ibelick/prompt-kit/blob/main/llms-full.txt), as well as [shadcn/ui's AI Elements](https://ui.shadcn.com/docs/ai-elements), including
-its [checkpoint](https://ui.shadcn.com/docs/ai-elements/base/checkpoint) and
-[chat](https://ui.shadcn.com/docs/ai-elements/base/chat) patterns. Pager uses its
-own styles and existing lightweight browser modules.
+Pager's interface draws on workspace, editor and conversation patterns from
+[Databricks](https://docs.databricks.com/gcp/en/workspace/navigate-workspace),
+[Prompt Kit](https://github.com/ibelick/prompt-kit/blob/main/llms-full.txt) and
+[AI Elements](https://ui.shadcn.com/docs/ai-elements).
 
 ## Daily operations
 

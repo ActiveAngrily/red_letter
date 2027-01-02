@@ -2,7 +2,7 @@ import Link from 'next/link';
 import { useState } from 'react';
 import { photoSources, safeMediaPath } from '@/lib/media';
 import type { ArticleCard, Group } from '@/lib/types';
-import { sectionName } from './Navigation';
+import { sectionName } from '@/lib/sections';
 import { Save } from './Save';
 import { ImageCredit } from './reader/ImageCredit';
 

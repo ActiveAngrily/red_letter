@@ -144,6 +144,15 @@ fn cache() -> &'static RwLock<Snapshot> {
     SNAPSHOT.get_or_init(|| RwLock::new(Snapshot::default()))
 }
 
+// A stored empty value masks the environment just as a nonempty value does.
+pub fn setting_value(stored: Option<&Value>, environment: impl FnOnce() -> Option<String>) -> Option<String> {
+    stored
+        .map(|value| value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()))
+        .or_else(environment)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 impl Snapshot {
     fn setting(&self, key: &str) -> Option<String> {
         if !self.available && self.registry.is_some() && key == "RED_LETTER_NEWSROOM_MODE" {
@@ -152,16 +161,7 @@ impl Snapshot {
         if is_credential(key) {
             return None;
         }
-        self.settings
-            .get(key)
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .or_else(|| env::var(key).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
+        setting_value(self.settings.get(key), || env::var(key).ok())
     }
 
     fn credential(&self, key: &str, endpoint: &str) -> Result<Credential> {
@@ -317,22 +317,20 @@ pub async fn refresh(pool: &PgPool, include_secrets: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn initialize(pool: &PgPool, include_secrets: bool, continuous: bool) -> Result<()> {
+pub async fn initialize(pool: &PgPool, include_secrets: bool) -> Result<()> {
     refresh(pool, include_secrets)
         .await
         .context("Load live administration configuration")?;
-    if continuous {
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                if let Err(error) = refresh(&pool, include_secrets).await {
-                    cache().write().unwrap().available = false;
-                    eprintln!("Live configuration refresh failed: {error:#}");
-                }
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if let Err(error) = refresh(&pool, include_secrets).await {
+                cache().write().unwrap().available = false;
+                eprintln!("Live configuration refresh failed: {error:#}");
             }
-        });
-    }
+        }
+    });
     Ok(())
 }
 
@@ -344,6 +342,19 @@ pub fn available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_settings_mask_the_environment_even_when_empty() {
+        assert_eq!(setting_value(None, || Some(" env ".into())).as_deref(), Some("env"));
+        assert_eq!(setting_value(Some(&json!("  ")), || Some("env".into())), None);
+        assert_eq!(setting_value(Some(&json!(42)), || Some("env".into())).as_deref(), Some("42"));
+        let snapshot = Snapshot {
+            registry: Some(json!([])),
+            settings: [("RED_LETTER_NEWSROOM_MODE".into(), json!("publish"))].into(),
+            ..Snapshot::default()
+        };
+        assert_eq!(snapshot.setting("RED_LETTER_NEWSROOM_MODE").as_deref(), Some("shadow"));
+    }
 
     #[test]
     fn revoked_credentials_do_not_fall_back_to_environment() {

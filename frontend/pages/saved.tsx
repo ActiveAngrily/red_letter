@@ -3,41 +3,44 @@ import Link from 'next/link';
 import { useState, useEffect } from 'react';
 import { Save, useSaved } from '@/components/Save';
 import { Story } from '@/components/Story';
-import type { ArticleCard } from '@/lib/types';
+import type { CardLookup } from '@/lib/types';
 
-type Entry = { id: string; status: string; card?: ArticleCard };
 export default function Saved() {
   const { ids, error } = useSaved();
-  const [records, set] = useState<Entry[]>([]);
+  const [byId, setById] = useState(() => new Map<string, CardLookup>());
   const [count, show] = useState(12);
   const [retry, reload] = useState(0);
-  const key = ids
-    ?.slice(0, count)
-    .map((id) => 'id=' + id)
-    .join('&');
+  const key = ids?.slice(0, count).join(',');
+
   useEffect(() => {
     if (!key) return;
+    const selectedKey = key;
     const controller = new AbortController();
     async function refresh() {
-      const entries: Entry[] = [];
-      for (let i = 0; i < key!.split('&').length; i += 12) {
-        const batch = key!.split('&').slice(i, i + 12);
+      const entries: CardLookup[] = [];
+      const selected = selectedKey.split(',');
+      for (let i = 0; i < selected.length; i += 12) {
+        const batch = selected.slice(i, i + 12);
+        const query = new URLSearchParams();
+        batch.forEach((id) => query.append('id', id));
         try {
-          const res = await fetch('/api/saved?' + batch.join('&'), {
+          const res = await fetch('/api/saved?' + query, {
             signal: controller.signal,
             cache: 'no-store',
           });
           if (!res.ok) throw Error();
           entries.push(...(await res.json()));
         } catch {
-          entries.push(...batch.map((item) => ({ id: item.slice(3), status: 'unavailable' })));
+          if (controller.signal.aborted) return;
+          entries.push(...batch.map((id) => ({ id, status: 'unavailable' as const })));
         }
       }
-      if (!controller.signal.aborted) set(entries);
+      if (!controller.signal.aborted) setById(new Map(entries.map((entry) => [entry.id, entry])));
     }
     void refresh();
     return () => controller.abort();
   }, [key, retry]);
+
   return (
     <main id="main-content">
       <Head>
@@ -56,7 +59,7 @@ export default function Saved() {
       ) : (
         <div className="story-grid">
           {ids.slice(0, count).map((id) => {
-            const item = records.find((r) => r.id === id);
+            const item = byId.get(id);
             if (item?.card) return <Story key={id} article={item.card} />;
             return (
               <div key={id} className="row">

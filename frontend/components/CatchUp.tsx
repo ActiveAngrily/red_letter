@@ -4,55 +4,28 @@ import Link from 'next/link';
 import Icon from './Icons';
 import type { ArticleCard, Briefing } from '@/lib/types';
 import { headlineKey } from './Story';
+import { usePolling } from '@/lib/usePolling';
 export default function CatchUp({ initial, covered = [] }: { initial: Briefing | null; covered?: ArticleCard[] }) {
   const [data, setData] = useState(initial);
   const [lastSuccess, setLastSuccess] = useState(0);
   const [now, setNow] = useState(0);
   useEffect(() => {
-    setLastSuccess(Date.now());
-    setNow(Date.now());
-    let cancelled = false;
-    let inFlight = false;
-    let controller: AbortController | undefined;
-    async function refresh() {
-      if (document.hidden || inFlight) return;
-      inFlight = true;
-      controller = new AbortController();
-      const timeout = window.setTimeout(() => controller?.abort(), 10_000);
-      try {
-        const res = await fetch('/api/catch-up', { cache: 'no-store', signal: controller.signal });
-        if (res.status === 204) {
-          if (!cancelled) {
-            setData(null);
-            setLastSuccess(Date.now());
-          }
-        } else if (res.ok) {
-          const value = await res.json();
-          if (!cancelled) {
-            setData(value);
-            setLastSuccess(Date.now());
-          }
-        }
-      } catch {
-        // The last successful briefing stays visible during an outage.
-      } finally {
-        clearTimeout(timeout);
-        inFlight = false;
-        if (!cancelled) setNow(Date.now());
+    const time = Date.now();
+    setLastSuccess(time);
+    setNow(time);
+  }, []);
+  usePolling('/api/catch-up', async (response, signal) => {
+    if (response.status === 204) {
+      setData(null);
+      setLastSuccess(Date.now());
+    } else if (response.ok) {
+      const value: Briefing = await response.json();
+      if (!signal.aborted) {
+        setData(value);
+        setLastSuccess(Date.now());
       }
     }
-    const timer = window.setInterval(() => {
-      setNow(Date.now());
-      void refresh();
-    }, 60_000);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      cancelled = true;
-      controller?.abort();
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, []);
+  }, () => setNow(Date.now()));
   if (!data) return null;
   const ids = new Set(covered.map((article) => article.id));
   const headlines = new Set(covered.map((article) => headlineKey(article.headline)));

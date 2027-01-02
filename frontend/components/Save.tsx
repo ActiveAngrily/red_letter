@@ -1,11 +1,12 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import Icon from './Icons';
+import { isId } from '@/lib/id';
 
 const key = 'red-letter:saved';
 export function savedIds(): string[] {
   const ids = JSON.parse(localStorage.getItem(key) || '[]');
   return Array.isArray(ids)
-    ? ids.filter((id) => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,127}$/i.test(id))
+    ? [...new Set(ids.filter(isId))]
     : [];
 }
 const SavedContext = createContext<{ ids: string[] | null; error: boolean }>({ ids: null, error: false });

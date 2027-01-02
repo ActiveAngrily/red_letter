@@ -1,9 +1,9 @@
 import Link from 'next/link';
 import CatchUp from './CatchUp';
 import Icon from './Icons';
-import { sectionName } from './Navigation';
+import { sections, sectionName } from '@/lib/sections';
 import { Story, hasPhoto, uniqueStories } from './Story';
-import { sections, type ArticleCard, type Briefing, type Group } from '@/lib/types';
+import type { ArticleCard, Briefing, Group } from '@/lib/types';
 
 type EditionPreview = { count: number; scheduledAt: string };
 

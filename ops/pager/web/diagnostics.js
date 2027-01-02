@@ -1,7 +1,5 @@
 // Edition diagnostics and local Codex chat. All model text is rendered as text.
-const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({
-  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
-})[c])
+import { escapeHTML } from './icons.js'
 const state = {
   report: null, slot: null, loading: false, error: '', request: 0
 }
@@ -141,19 +139,7 @@ function paintReport(root=current()) {
   error.textContent = state.error
 }
 
-async function api(path, body) {
-  const options = {cache:'no-store'}
-  if (body !== undefined) {
-    const session = await api('/api/session')
-    options.method = 'POST'
-    options.headers = {'Content-Type':'application/json', 'X-Pager-CSRF':session.csrfToken}
-    options.body = JSON.stringify(body)
-  }
-  const response = await window.pagerFetch(path, options)
-  const payload = await response.json().catch(() => ({}))
-  if (!response.ok) throw Error(payload.error || 'The diagnostic request failed.')
-  return payload.data
-}
+const api = (path, body) => window.pagerJSON(path, body, 'The diagnostic request failed.')
 
 export async function loadDiagnostics(root=current()) {
   if (!root) return

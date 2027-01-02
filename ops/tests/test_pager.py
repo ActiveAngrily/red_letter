@@ -3,9 +3,11 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -23,6 +25,14 @@ gateway = load("gateway", "ops/pager/pager-gateway.py")
 
 
 class PagerTests(unittest.TestCase):
+    def test_gateway_runs_in_isolated_python(self):
+        request_id = str(uuid.uuid4())
+        request = {"version": 1, "requestId": request_id, "action": "ping", "params": {}}
+        result = subprocess.run([sys.executable, "-I", str(ROOT / "ops/pager/pager-gateway.py")],
+                                input=json.dumps(request), text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(result.stdout),
+                         {"version": 1, "requestId": request_id, "ok": True, "data": {"protocol": 1}})
+
     def test_web_views_use_read_only_summary_requests(self):
         transport = Mock()
         transport.request.return_value = {"counts": {"reports": 12}, "recentEvents": [{"detail": "private"}]}
@@ -42,14 +52,13 @@ class PagerTests(unittest.TestCase):
         args = SimpleNamespace(resource_group="news", vm="news-vm", nsg="news-nsg",
                                rule="TemporarySetupSSH", ip="8.8.8.8")
         prior = pager.ipaddress.ip_network("1.1.1.1/32")
-        scope = ("subscription", ["--subscription", "subscription"], ["rule-show"], prior, "deny", "vm-id")
+        scope = ("subscription", ["-g", "news", "--subscription", "subscription"], prior, "deny", "vm-id")
         with patch.object(pager, "ssh_rule", return_value=scope), \
              patch.object(pager, "set_ssh_rule") as update, \
              patch.object(pager.sys.stdin, "isatty", return_value=True), \
              patch("builtins.input", return_value="replace"):
             pager.repair_access(args)
-        update.assert_called_once_with(args, scope[1], scope[2],
-                                       pager.ipaddress.ip_network("8.8.8.8/32"), "allow")
+        update.assert_called_once_with(scope[1], pager.ipaddress.ip_network("8.8.8.8/32"), "allow")
 
     def test_private_ssh_closure_verifies_interface_and_azure_vm_identity(self):
         transport = pager.Transport("red-letter-prod")
@@ -62,12 +71,54 @@ class PagerTests(unittest.TestCase):
         with patch.object(pager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, public_output, "")):
             self.assertFalse(pager.private_ssh_verified(transport, "vm-id"))
 
+    def test_ssh_rule_requires_attached_nsg_and_single_ipv4(self):
+        args = SimpleNamespace(resource_group="news", vm="news-vm", nsg="news-nsg", rule="setup")
+        rule = {"direction": "Inbound", "access": "Allow", "protocol": "Tcp",
+                "destinationPortRange": "22", "sourceAddressPrefix": "1.1.1.1"}
+
+        def azure(command):
+            if command[:2] == ["account", "show"]:
+                return {"id": "subscription"}
+            if command[:2] == ["vm", "show"]:
+                return {"vmId": "vm-id", "networkProfile": {"networkInterfaces": [{"id": "nic"}]}}
+            if command[:3] == ["network", "nsg", "show"]:
+                return {"id": "nsg-id"}
+            if command[:3] == ["network", "nic", "show"]:
+                return {"ipConfigurations": [{"subnet": {"id": "subnet"}}]}
+            if command[:4] == ["network", "vnet", "subnet", "show"]:
+                return {"networkSecurityGroup": {"id": "NSG-ID"}}
+            if command[:4] == ["network", "nsg", "rule", "show"]:
+                return rule
+            self.fail(f"Unexpected Azure command {command}")
+
+        with patch.object(pager, "az_json", side_effect=azure):
+            subscription, rule_args, prior, access, vm_id = pager.ssh_rule(args)
+            self.assertEqual((subscription, str(prior), access, vm_id),
+                             ("subscription", "1.1.1.1/32", "allow", "vm-id"))
+            self.assertEqual(rule_args[-2:], ["--subscription", "subscription"])
+            for prefix in ("0.0.0.0/0", "2001:db8::1", "*"):
+                rule["sourceAddressPrefix"] = prefix
+                with self.subTest(prefix=prefix), self.assertRaises(RuntimeError):
+                    pager.ssh_rule(args)
+
+    def test_ssh_rule_update_verifies_the_reported_address_and_access(self):
+        args = ["-g", "news", "--nsg-name", "nsg", "-n", "setup", "--subscription", "sub"]
+        target = pager.ipaddress.ip_network("8.8.8.8/32")
+        with patch.object(pager, "az_json", side_effect=[{}, {"sourceAddressPrefix": "8.8.8.8", "access": "Allow"}]) as az:
+            pager.set_ssh_rule(args, target, "allow")
+        self.assertEqual(az.call_args_list[0].args[0], ["network", "nsg", "rule", "update", *args,
+                                                         "--source-address-prefixes", "8.8.8.8/32", "--access", "Allow"])
+        self.assertEqual(az.call_args_list[1].args[0], ["network", "nsg", "rule", "show", *args])
+        with patch.object(pager, "az_json", side_effect=[{}, {"sourceAddressPrefix": "8.8.8.8/32", "access": "Allow"}]):
+            with self.assertRaises(RuntimeError):
+                pager.set_ssh_rule(args, target, "deny")
+
     def test_close_refuses_to_remove_public_access_without_private_connection(self):
         args = SimpleNamespace(resource_group="news", vm="news-vm", nsg="news-nsg",
                                rule="TemporarySetupSSH")
         transport = pager.Transport("red-letter-prod")
         prior = pager.ipaddress.ip_network("1.1.1.1/32")
-        scope = ("subscription", ["--subscription", "subscription"], ["rule-show"], prior, "allow", "vm-id")
+        scope = ("subscription", ["-g", "news", "--subscription", "subscription"], prior, "allow", "vm-id")
         with patch.object(pager, "ssh_rule", return_value=scope), \
              patch.object(pager, "private_ssh_verified", return_value=False), \
              patch.object(pager, "set_ssh_rule") as update:
@@ -78,7 +129,7 @@ class PagerTests(unittest.TestCase):
              patch.object(pager, "private_ssh_verified", return_value=True), \
              patch.object(pager, "confirm"), patch.object(pager, "set_ssh_rule") as update:
             pager.close_access(args, transport)
-            update.assert_called_once_with(args, scope[1], scope[2], prior, "deny")
+            update.assert_called_once_with(scope[1], prior, "deny")
         with patch.object(pager, "ssh_rule", return_value=scope), \
              patch.object(pager, "private_ssh_verified", side_effect=[True, False]), \
              patch.object(pager, "confirm"), patch.object(pager, "set_ssh_rule") as update:
@@ -189,6 +240,30 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("fixture-private-error", json.dumps(report))
         with self.assertRaises(ValueError):
             gateway.dispatch("analytics_dump", {"hours": True})
+
+    def test_gateway_fallback_and_safe_errors_for_invalid_admin_responses(self):
+        responses = [subprocess.CompletedProcess([], 0, "not json", ""),
+                     subprocess.CompletedProcess([], 0, '{"schemaVersion": 2}', ""),
+                     subprocess.CompletedProcess([], 1, "", "Red Letter admin: private detail")]
+        with patch.object(gateway, "host_status", return_value={"release": "fixture"}):
+            for response in responses:
+                with self.subTest(response=response), patch.object(gateway.subprocess, "run", return_value=response):
+                    report = gateway.dispatch("analytics_dump", {"hours": 24})
+                    self.assertEqual((report["windowHours"], report["server"]), (24, {"release": "fixture"}))
+                    self.assertFalse(report["complete"])
+                    self.assertNotIn("private detail", json.dumps(report))
+        with patch.object(gateway.subprocess, "run", side_effect=subprocess.TimeoutExpired("admin", 30)), \
+             patch.object(gateway, "host_status", return_value={}):
+            self.assertFalse(gateway.dispatch("analytics_dump", {})["complete"])
+            with self.assertRaisesRegex(ValueError, "Administration service unavailable or timed out"):
+                gateway.dispatch("overview", {})
+        response = subprocess.CompletedProcess([], 1, "", "Red Letter admin: private detail")
+        with patch.object(gateway.subprocess, "run", return_value=response):
+            with self.assertRaisesRegex(ValueError, "Credential or setting update failed") as error:
+                gateway.dispatch("setting_set", {"key": "CUSTOM_SETTING", "value": "private detail"})
+            self.assertNotIn("private detail", str(error.exception))
+            with self.assertRaisesRegex(ValueError, "private detail"):
+                gateway.dispatch("overview", {})
 
     def test_backup_manifest_status_ignores_incomplete_snapshot(self):
         import datetime

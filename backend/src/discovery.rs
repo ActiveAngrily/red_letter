@@ -543,7 +543,6 @@ async fn save_poll_result(
 
 async fn poll_endpoint(
     pool: PgPool,
-    client: Client,
     sources: Vec<feeds::Source>,
     force: bool,
     run_id: String,
@@ -559,7 +558,7 @@ async fn poll_endpoint(
         .into_iter()
         .filter(|s| claimed.contains(&s.id))
         .collect();
-    let results = feeds::fetch_endpoint(&pool, &client, sources, &states).await?;
+    let results = feeds::fetch_endpoint(&pool, sources, &states).await?;
     let mut outcomes = Vec::new();
     for result in results {
         let id = result.source_id.clone();
@@ -580,7 +579,7 @@ async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
     let overrides = crate::runtime_config::overrides(&mut db).await?;
     let registry = crate::runtime_config::merge_registry(&base, &overrides, false)?;
     drop(db);
-    let sources = feeds::scheduled_sources(&registry.to_string())?;
+    let sources = feeds::parse_sources(&registry.to_string())?;
     let expected: HashMap<String, String> = registry
         .as_array()
         .context("Invalid feed registry")?
@@ -638,12 +637,6 @@ async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
             .or_default()
             .push(source);
     }
-    let client = Client::builder()
-        .user_agent("Red Letter RSS reader")
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(StdDuration::from_secs(6))
-        .timeout(StdDuration::from_secs(15))
-        .build()?;
     let mut groups = groups.into_values();
     let mut tasks = tokio::task::JoinSet::new();
     let mut outcomes = Vec::new();
@@ -653,7 +646,6 @@ async fn poll_inner(pool: &PgPool, force: bool, run_id: &str) -> Result<Value> {
             let Some(sources) = groups.next() else { break };
             tasks.spawn(poll_endpoint(
                 pool.clone(),
-                client.clone(),
                 sources,
                 force,
                 run_id.to_owned(),

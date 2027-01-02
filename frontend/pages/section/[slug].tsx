@@ -2,23 +2,14 @@ import Head from 'next/head';
 import type { GetServerSideProps } from 'next';
 import type { EditionSection, ReadResult } from '@/lib/types';
 import { getSection } from '@/lib/api';
+import { sections, sectionName } from '@/lib/sections';
 import { uniqueStories } from '@/components/Story';
 import { EditorialHighlights, selectHighlights, StoryColumns } from '@/components/FrontPage';
 import { DateLabel, Unavailable } from '@/components/reader/shared';
 
-const sections: Record<string, string> = {
-  world: 'World',
-  india: 'India',
-  politics: 'Politics',
-  business: 'Business',
-  tech: 'Tech',
-  sports: 'Sports',
-  culture: 'Culture',
-};
-
 export const getServerSideProps: GetServerSideProps = async ({ params, res }) => {
   const slug = String(params?.slug || '');
-  if (!Object.hasOwn(sections, slug)) return { notFound: true };
+  if (!sections.some((section) => section === slug)) return { notFound: true };
   const result = await getSection(slug);
   res.setHeader('Cache-Control', 'no-store');
   if (result.status === 'missing') return { notFound: true };
@@ -43,10 +34,10 @@ export default function SectionPage({
   return (
     <main id="main-content">
       <Head>
-        <title>{sections[slug]} | Red Letter</title>
+        <title>{sectionName(slug)} | Red Letter</title>
       </Head>
       <header className="section-page-heading">
-        <h1>{sections[slug]}</h1>
+        <h1>{sectionName(slug)}</h1>
         <div className="section-page-meta">
           {edition.isPreview && <strong>Next edition preview</strong>}
           <span>{stories.length} {stories.length === 1 ? 'story' : 'stories'}</span>
@@ -62,7 +53,7 @@ export default function SectionPage({
           {!!highlights.remaining.length && (
             <section className="desk-band" aria-labelledby="section-more">
               <div className="desk-heading">
-                <h2 id="section-more">More {sections[slug].toLowerCase()} stories</h2>
+                <h2 id="section-more">More {sectionName(slug).toLowerCase()} stories</h2>
               </div>
               <StoryColumns stories={highlights.remaining} section={slug} editionDate={edition.scheduledAt} expanded />
             </section>

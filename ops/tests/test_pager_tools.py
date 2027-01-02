@@ -105,6 +105,13 @@ class SqlTests(unittest.TestCase):
                 web_tools.run_sql(self.transport, request)
         self.assertEqual(self.transport.calls, [])
 
+    def test_connection_is_closed_if_json_connection_cannot_open(self):
+        connection = Mock()
+        with patch.object(web_tools.sqlite3, "connect", side_effect=[connection, web_tools.sqlite3.OperationalError("failed")]):
+            with self.assertRaises(web_tools.sqlite3.OperationalError):
+                self.query("SELECT count(*) FROM feed_reports")
+        connection.close.assert_called_once_with()
+
 
 class TerminalTests(unittest.TestCase):
     def setUp(self):

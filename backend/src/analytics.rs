@@ -247,18 +247,7 @@ pub async fn status(pool: &PgPool, hours: i64) -> Result<Value> {
 }
 
 pub async fn trace(pool: &PgPool, id: &str) -> Result<Value> {
-    ensure!(
-        id.len() == 36
-            && id
-                .bytes()
-                .enumerate()
-                .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_hexdigit()
-                }),
-        "Invalid run identifier"
-    );
+    ensure!(crate::valid_uuid(id), "Invalid run identifier");
     let value: Option<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('run',to_jsonb(r),'events',
            COALESCE((SELECT jsonb_agg(to_jsonb(e) ORDER BY occurred_at) FROM ops_pipeline_events e WHERE e.run_id=r.id),'[]'::jsonb),

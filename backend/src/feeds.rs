@@ -17,7 +17,6 @@ const MAX_SOURCES: usize = 500;
 const MAX_ITEMS: usize = 100;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_XML_ATTRIBUTES: usize = 64;
-const MAX_PARALLEL: usize = 6;
 
 #[derive(Debug)]
 pub struct RelatedLink {
@@ -44,12 +43,6 @@ pub struct Report {
     pub independence_group: Option<String>,
     pub syndication_group: Option<String>,
     pub related_links: Vec<RelatedLink>,
-}
-
-pub struct FeedResult {
-    pub source_id: String,
-    pub error_code: Option<&'static str>,
-    pub result: Result<Vec<Report>>,
 }
 
 #[derive(Clone)]
@@ -101,7 +94,7 @@ pub fn discovery_policies(registry: &str) -> Result<HashMap<String, DiscoveryPol
         .collect())
 }
 
-fn parse_sources(registry: &str) -> Result<Vec<Source>> {
+pub(crate) fn parse_sources(registry: &str) -> Result<Vec<Source>> {
     let document: Value = serde_json::from_str(registry).context("Parse feed registry JSON")?;
     let sources = document
         .as_array()
@@ -111,104 +104,85 @@ fn parse_sources(registry: &str) -> Result<Vec<Source>> {
         "Feed registry size is outside the permitted limits"
     );
     let mut seen = HashSet::new();
-    sources
-        .iter()
-        .map(|entry| {
-            let field = |key: &str| {
-                entry[key]
-                    .as_str()
-                    .filter(|value| !value.trim().is_empty())
-                    .with_context(|| format!("Feed registry entry requires {key}"))
-            };
-            let id = field("id")?;
-            ensure!(
-                crate::reader::valid_id(id) && seen.insert(id),
-                "Feed registry requires unique source IDs"
-            );
-            let url = Url::parse(field("url")?).context("Invalid feed URL")?;
-            ensure!(
-                is_http_domain(&url) && url.scheme() == "https" && url.port().is_none(),
-                "Feed URL must be HTTPS on a public DNS name"
-            );
-            let section = field("section")?;
-            ensure!(
-                crate::SECTIONS[1..].contains(&section),
-                "Unknown feed section {section}"
-            );
-            let publisher = field("publisher")?.trim();
-            ensure!(
-                publisher.chars().count() <= 120,
-                "Feed publisher exceeds the length limit"
-            );
-            let public_reuse = entry
-                .get("public_reuse")
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .context("Feed public_reuse must be a boolean")
-                })
-                .transpose()?
-                .unwrap_or(false);
-            let synthesis_allowed = entry
-                .get("synthesis_allowed")
-                .map(|value| {
-                    value
-                        .as_bool()
-                        .context("Feed synthesis_allowed must be a boolean")
-                })
-                .transpose()?
-                .unwrap_or(false);
-            let embedding_allowed = entry
-                .get("embedding_allowed")
-                .map(|v| {
-                    v.as_bool()
-                        .context("Feed embedding_allowed must be a boolean")
-                })
-                .transpose()?
-                .unwrap_or(true);
-            let poll_minutes = entry.get("poll_minutes").map_or(Ok(20), |v| {
-                v.as_i64()
-                    .filter(|n| (5..=1440).contains(n))
-                    .context("Feed poll_minutes must be an integer between 5 and 1440")
-            })?;
-            // An explicit minimum permits faster polling when a publisher allows it.
-            let min_poll_minutes = entry
-                .get("min_poll_minutes")
-                .map_or(Ok(poll_minutes), |v| {
-                    v.as_i64()
-                        .filter(|n| (5..=poll_minutes).contains(n))
-                        .context("Feed min_poll_minutes must be between 5 and poll_minutes")
-                })?;
-            let optional_text = |key: &str| -> Result<Option<String>> {
-                entry
-                    .get(key)
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && s.chars().count() <= 120)
-                            .map(str::to_owned)
-                            .with_context(|| format!("Feed {key} must be short nonempty text"))
-                    })
-                    .transpose()
-            };
-            Ok(Source {
-                id: id.into(),
-                publisher: publisher.into(),
-                url,
-                section: section.into(),
-                default_offset: optional_offset(entry)?,
-                headline_terms: headline_terms(entry)?,
-                public_reuse,
-                synthesis_allowed,
-                poll_minutes,
-                min_poll_minutes,
-                embedding_allowed,
-                language: optional_text("language")?,
-                independence_group: optional_text("independence_group")?,
-                syndication_group: optional_text("syndication_group")?,
-            })
+    let mut parsed = Vec::with_capacity(sources.len());
+    for entry in sources {
+        let source = parse_source(entry)?;
+        ensure!(seen.insert(source.id.clone()), "Feed registry requires unique source IDs");
+        parsed.push(source);
+    }
+    Ok(parsed)
+}
+
+fn parse_source(entry: &Value) -> Result<Source> {
+    let field = |key: &str| {
+        entry[key]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .with_context(|| format!("Feed registry entry requires {key}"))
+    };
+    let id = field("id")?;
+    ensure!(crate::reader::valid_id(id), "Invalid feed source ID");
+    let url = Url::parse(field("url")?).context("Invalid feed URL")?;
+    ensure!(
+        is_http_domain(&url) && url.scheme() == "https" && url.port().is_none(),
+        "Feed URL must be HTTPS on a public DNS name"
+    );
+    let section = field("section")?;
+    ensure!(
+        crate::SECTIONS[1..].contains(&section),
+        "Unknown feed section {section}"
+    );
+    let publisher = field("publisher")?.trim();
+    ensure!(
+        publisher.chars().count() <= 120,
+        "Feed publisher exceeds the length limit"
+    );
+    let flag = |key: &str, default: bool| {
+        entry.get(key).map_or(Ok(default), |value| {
+            value.as_bool().with_context(|| format!("Feed {key} must be a boolean"))
         })
-        .collect()
+    };
+    let poll_minutes = entry.get("poll_minutes").map_or(Ok(20), |v| {
+        v.as_i64()
+            .filter(|n| (5..=1440).contains(n))
+            .context("Feed poll_minutes must be an integer between 5 and 1440")
+    })?;
+    // An explicit minimum permits faster polling when a publisher allows it.
+    let min_poll_minutes = entry
+        .get("min_poll_minutes")
+        .map_or(Ok(poll_minutes), |v| {
+            v.as_i64()
+                .filter(|n| (5..=poll_minutes).contains(n))
+                .context("Feed min_poll_minutes must be between 5 and poll_minutes")
+        })?;
+    let optional_text = |key: &str| -> Result<Option<String>> {
+        entry
+            .get(key)
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+                    .map(str::to_owned)
+                    .with_context(|| format!("Feed {key} must be short nonempty text"))
+            })
+            .transpose()
+    };
+    Ok(Source {
+        id: id.into(),
+        publisher: publisher.into(),
+        url,
+        section: section.into(),
+        default_offset: optional_offset(entry)?,
+        headline_terms: headline_terms(entry)?,
+        public_reuse: flag("public_reuse", false)?,
+        synthesis_allowed: flag("synthesis_allowed", false)?,
+        poll_minutes,
+        min_poll_minutes,
+        embedding_allowed: flag("embedding_allowed", true)?,
+        language: optional_text("language")?,
+        independence_group: optional_text("independence_group")?,
+        syndication_group: optional_text("syndication_group")?,
+    })
 }
 
 fn optional_offset(entry: &Value) -> Result<Option<String>> {
@@ -249,31 +223,11 @@ fn is_http_domain(url: &Url) -> bool {
             && ![".local", ".localhost", ".internal", ".test"].iter().any(|suffix| name.trim_end_matches('.').ends_with(suffix)))
 }
 
-pub async fn fetch_all(client: &Client, registry: &str) -> Result<Vec<FeedResult>> {
-    let mut sources = parse_sources(registry)?.into_iter();
-    let mut results = Vec::new();
-    let mut tasks = tokio::task::JoinSet::new();
-    loop {
-        while tasks.len() < MAX_PARALLEL {
-            let Some(source) = sources.next() else { break };
-            let client = client.clone();
-            tasks.spawn(async move {
-                let result = fetch_source(&client, &source).await;
-                let error_code = result.as_ref().err().map(classify_feed_error);
-                FeedResult {
-                    source_id: source.id,
-                    error_code,
-                    result,
-                }
-            });
-        }
-        let Some(joined) = tasks.join_next().await else {
-            break;
-        };
-        results.push(joined.context("Feed task failed")?);
-    }
-    results.sort_by(|left, right| left.source_id.cmp(&right.source_id));
-    Ok(results)
+pub async fn test_feed(source: &Value) -> Result<Vec<Report>> {
+    let source = parse_source(source)?;
+    fetch_source(&source)
+        .await
+        .map_err(|error| anyhow::anyhow!("Feed test failed: {}", classify_feed_error(&error)))
 }
 
 #[derive(Clone, Default)]
@@ -299,15 +253,10 @@ pub struct PollResult {
     pub result: Result<Option<Vec<Report>>>,
 }
 
-pub(crate) fn scheduled_sources(registry: &str) -> Result<Vec<Source>> {
-    parse_sources(registry)
-}
-
 /// Registrations sharing an endpoint use one response, while each registration
 /// retains its own parsing rules, rights and desk membership.
 pub(crate) async fn fetch_endpoint(
     pool: &sqlx::PgPool,
-    client: &Client,
     sources: Vec<Source>,
     states: &HashMap<String, PollState>,
 ) -> Result<Vec<PollResult>> {
@@ -333,7 +282,7 @@ pub(crate) async fn fetch_endpoint(
     }
     let attempted_at = Utc::now();
     let (body, etag, last_modified, retry_after_seconds) =
-        fetch_conditional(pool, client, first, &state).await;
+        fetch_conditional(pool, first, &state).await;
     let endpoint_error = body.as_ref().err().map(classify_feed_error);
     // XML parsing is bounded by MAX_BYTES, MAX_ITEMS and MAX_XML_ATTRIBUTES and
     // runs off the async executor.
@@ -424,7 +373,6 @@ async fn reserve_feed_host(pool: &sqlx::PgPool, host: &str) -> Result<Option<i64
 
 async fn fetch_conditional(
     pool: &sqlx::PgPool,
-    _client: &Client,
     source: &Source,
     state: &PollState,
 ) -> (
@@ -463,7 +411,7 @@ async fn fetch_conditional(
     if let Some(modified) = &state.last_modified {
         request = request.header(reqwest::header::IF_MODIFIED_SINCE, modified);
     }
-    let mut response = match request.send().await {
+    let response = match request.send().await {
         Ok(response) => response,
         Err(error) => return (Err(error.into()), None, None, None),
     };
@@ -515,21 +463,7 @@ async fn fetch_conditional(
     }
     let result = async {
         response.error_for_status_ref()?;
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|n| n <= MAX_BYTES as u64),
-            "Feed response exceeds the size limit"
-        );
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                chunk.len() <= MAX_BYTES - bytes.len(),
-                "Feed response exceeds the size limit"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(Some(bytes))
+        read_feed_body(response).await.map(Some)
     }
     .await;
     (result, etag, modified, retry_after)
@@ -599,9 +533,9 @@ fn classify_feed_error(error: &anyhow::Error) -> &'static str {
     "source_error"
 }
 
-async fn fetch_source(_client: &Client, source: &Source) -> Result<Vec<Report>> {
+async fn fetch_source(source: &Source) -> Result<Vec<Report>> {
     let client = public_feed_client(source).await?;
-    let mut response = client
+    let response = client
         .get(source.url.clone())
         .header(
             reqwest::header::ACCEPT,
@@ -615,6 +549,10 @@ async fn fetch_source(_client: &Client, source: &Source) -> Result<Vec<Report>> 
         response.status().is_success() && response.url() == &source.url,
         "Feed endpoint redirected; update the source registry"
     );
+    parse_feed(&read_feed_body(response).await?, source)
+}
+
+async fn read_feed_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
     ensure!(
         response
             .content_length()
@@ -629,7 +567,7 @@ async fn fetch_source(_client: &Client, source: &Source) -> Result<Vec<Report>> 
         );
         bytes.extend_from_slice(&chunk);
     }
-    parse_feed(&bytes, source)
+    Ok(bytes)
 }
 
 #[derive(Default)]
@@ -1155,6 +1093,14 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn feed_test_validates_source_before_fetching() {
+        let error = test_feed(&serde_json::json!({"id":"invalid"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Feed registry entry requires url");
+    }
+
     #[test]
     fn aggregates_keep_the_original_outlet_and_only_public_links() {
         let mut feed = source();
@@ -1197,6 +1143,23 @@ mod tests {
             items[0].related_links[1].url,
             "https://news.google.com/rss/articles/second"
         );
+    }
+
+    #[test]
+    fn single_source_and_registry_enforce_permissions_and_unique_ids() {
+        let mut entry = serde_json::json!({
+            "id":"example", "publisher":"Example", "section":"world", "url":"https://example.org/feed"
+        });
+        let source = parse_source(&entry).unwrap();
+        assert!(source.embedding_allowed);
+        assert!(!source.public_reuse && !source.synthesis_allowed);
+        let repeated = serde_json::json!([entry, entry]);
+        assert!(parse_sources(&repeated.to_string()).is_err());
+        for key in ["embedding_allowed", "public_reuse", "synthesis_allowed"] {
+            entry[key] = serde_json::json!("true");
+            assert!(parse_source(&entry).is_err());
+            entry.as_object_mut().unwrap().remove(key);
+        }
     }
 
     #[test]

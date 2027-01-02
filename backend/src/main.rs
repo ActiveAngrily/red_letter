@@ -31,6 +31,17 @@ use std::{env, time::Duration};
 
 const LOCK_ID: i64 = 20541001;
 
+fn valid_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
 fn environment_is_production(value: Option<&str>) -> bool {
     !matches!(value, Some("development" | "staging"))
 }
@@ -347,6 +358,11 @@ async fn migrate(pool: &PgPool) -> Result<()> {
                 .await?;
         }
     }
+    let worker_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='red_letter_worker')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     for (key, default, grants) in [
         (
             "READER_ROLE",
@@ -496,17 +512,10 @@ async fn migrate(pool: &PgPool) -> Result<()> {
             .await?;
         // The newsroom needs the existing publisher's data grants during the
         // compatibility window, except access to legacy plaintext credentials.
-        if key == "PUBLISHER_ROLE" && !grants.contains("admin_secrets") {
-            let worker_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='red_letter_worker')",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
-            if worker_exists {
-                sqlx::query(&format!("{grants} red_letter_worker"))
-                    .execute(&mut *tx)
-                    .await?;
-            }
+        if key == "PUBLISHER_ROLE" && !grants.contains("admin_secrets") && worker_exists {
+            sqlx::query(&format!("{grants} red_letter_worker"))
+                .execute(&mut *tx)
+                .await?;
         }
     }
     let publisher = env::var("PUBLISHER_ROLE").unwrap_or_else(|_| "red_letter_publisher".into());
@@ -565,17 +574,16 @@ async fn migrate(pool: &PgPool) -> Result<()> {
 
 async fn serve(publisher: bool, address: &str) -> Result<()> {
     let pool = pool()?;
-    runtime_config::initialize(&pool, false, true).await?;
-    let contract = contract::Contract::new(publisher)?;
-    let specification = contract.spec.clone();
-    let router = if publisher {
+    runtime_config::initialize(&pool, false).await?;
+    let (router, specification) = if publisher {
+        let contract = contract::Contract::publisher()?;
         let token = env::var("PUBLISHER_TOKEN").context("PUBLISHER_TOKEN is required")?;
         if token.len() < 32 {
             bail!("Publisher requires a token of at least 32 characters");
         }
-        publication::router(pool.clone(), token, contract)
+        (publication::router(pool.clone(), token, contract), contract.spec.clone())
     } else {
-        reader::router(pool.clone())
+        (reader::router(pool.clone()), contract::Contract::reader_spec()?)
     };
     let app = router
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -632,7 +640,7 @@ async fn serve_preview() -> Result<()> {
         bail!("Preview access is disabled in production");
     }
     let pool = pool()?;
-    runtime_config::initialize(&pool, false, true).await?;
+    runtime_config::initialize(&pool, false).await?;
     let app = reader::preview_router(pool).layer(middleware::map_response(
         |mut response: Response| async {
             response
@@ -691,7 +699,7 @@ async fn main() -> Result<()> {
         }
         Some("scheduler") => {
             let pool = pool()?;
-            runtime_config::initialize(&pool, false, true).await?;
+            runtime_config::initialize(&pool, false).await?;
             publication::schedule(&pool, args.get(1).is_some_and(|arg| arg == "--once")).await
         }
         Some(
@@ -699,7 +707,7 @@ async fn main() -> Result<()> {
             | "newsroom-cluster" | "newsroom-editor" | "newsroom-writer" | "newsroom-stage",
         ) => {
             let pool = pool()?;
-            runtime_config::initialize(&pool, true, true).await?;
+            runtime_config::initialize(&pool, true).await?;
             newsroom::run(&pool, &args).await
         }
         Some("admin-api") => admin::run(&pool()?).await,
@@ -728,6 +736,13 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uuid_identifiers_require_the_canonical_shape() {
+        assert!(valid_uuid("01234567-89AB-cdef-0123-456789abcdef"));
+        assert!(!valid_uuid("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_uuid("01234567-89AB-cdef-0123-456789abcdeg"));
+    }
 
     #[test]
     fn production_is_the_default_for_unknown_environments() {

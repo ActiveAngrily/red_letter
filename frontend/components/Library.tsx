@@ -4,13 +4,7 @@ import Icon from './Icons';
 import type { ArticleCard } from '@/lib/types';
 import { Story } from './Story';
 
-export default function Library({
-  stories,
-  saved = false,
-}: {
-  stories: ArticleCard[];
-  saved?: boolean;
-}) {
+export default function Library({ stories }: { stories: ArticleCard[] }) {
   const router = useRouter();
   const query = String(router.query.q || '')
     .trim()
@@ -24,34 +18,32 @@ export default function Library({
   );
   return (
     <>
-      {!saved && (
-        <form
-          className="find"
-          action="/search"
-          role="search"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void router.replace({ pathname: '/search', query: term ? { q: term } : {} }, undefined, {
-              shallow: true,
-            });
-          }}
-        >
-          <Icon name="search" />
-          <input
-            type="search"
-            name="q"
-            value={term}
-            maxLength={180}
-            onChange={(e) => setTerm(e.target.value)}
-            aria-label="Search this edition"
-            placeholder="Search headlines and summaries"
-          />
-          <button>Search</button>
-        </form>
-      )}
+      <form
+        className="find"
+        action="/search"
+        role="search"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void router.replace({ pathname: '/search', query: term ? { q: term } : {} }, undefined, {
+            shallow: true,
+          });
+        }}
+      >
+        <Icon name="search" />
+        <input
+          type="search"
+          name="q"
+          value={term}
+          maxLength={180}
+          onChange={(e) => setTerm(e.target.value)}
+          aria-label="Search this edition"
+          placeholder="Search headlines and summaries"
+        />
+        <button>Search</button>
+      </form>
       <p className="meta" role="status">
         {results.length === 1 ? '1 story' : results.length + ' stories'}
-        {!saved && (term ? ' matched' : ' in this edition')}
+        {term ? ' matched' : ' in this edition'}
       </p>
       {results.length ? (
         <div className="story-grid">
@@ -61,9 +53,7 @@ export default function Library({
         </div>
       ) : (
         <p className="status">
-          {saved
-            ? 'Use the bookmark on any story to save it on this device.'
-            : 'No stories match your search. Try another word or section.'}
+          No stories match your search. Try another word or section.
         </p>
       )}
     </>

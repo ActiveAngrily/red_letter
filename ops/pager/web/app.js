@@ -1,4 +1,4 @@
-import { icon } from './icons.js';
+import { icon, escapeHTML as esc } from './icons.js';
 import { renderOverview, bindOverview } from './overview.js';
 import { renderView, bindViews } from './views.js';
 import { renderDiagnostics, bindDiagnostics, loadDiagnostics, renderAssistant, bindAssistant, loadAssistant, setAssistantPage, setAssistantMode } from './diagnostics.js';
@@ -14,10 +14,12 @@ const sections = [
 ];
 const pages = sections.flatMap(section => section.pages);
 const viewRoutes = {Overview:'overview', Pipeline:'pipeline', Sources:'sources', Editions:'editions', Models:'models', Operations:'operations'};
-const data = {}, loaded = new Set(), updated = new Map();
-let workspace = {}, page, generation = 0, analyticsLoading = false, analyticsCheckedAt = 0;
+const cache = new Map(), specialPages = new Map(), scrollPositions = new Map();
+const sourceFor = name => ['Pipeline', 'Models'].includes(name) ? 'pipeline' : viewRoutes[name];
+const needsAnalytics = name => ['Overview','Pipeline','Models','Operations','Editions'].includes(name);
+const fresh = record => record && Date.now() - record.updated < 90000;
+let workspace = {}, page, generation = 0, analyticsRequest = null, analyticsCheckedAt = 0, pendingDraw = false;
 const palette = $('#dialog');
-const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const href = name => '#' + encodeURIComponent(name);
 const time = value => new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
 const getPage = () => { try { return pages.find(name => name === decodeURIComponent(location.hash.slice(1))) || 'Overview'; } catch { return 'Overview'; } };
@@ -71,12 +73,7 @@ function renderResource() {
   $('#resource-menu').innerHTML = `<div class="menu-label">Connected workspace</div><a class="menu-option" href="#Operations">${icon('server',18)}<span class="option-text"><span class="option-title">Newsroom VPS</span><small>${esc(host)}</small></span>${icon('check',14)}</a><div class="menu-rule"></div><div class="menu-label">Resources</div><a class="menu-option" href="${href('SQL Editor')}">${icon('SQL Editor',18)}<span class="option-text"><span class="option-title">Newsroom data</span><small>SQL workspace</small></span>${icon('arrow',13)}</a><a class="menu-option" href="#Terminal">${icon('Terminal',18)}<span class="option-text"><span class="option-title">Azure CLI & SSH</span><small>Workstation and server</small></span>${icon('arrow',13)}</a><button class="menu-option" data-open-assistant>${icon('Chat',18)}<span class="option-text"><span class="option-title">Codex assistant</span><small>Newsroom analysis</small></span>${icon('arrow',13)}</button>`;
 }
 renderResource();
-async function getJSON(path) {
-  const response = await window.pagerFetch(path, {cache:'no-store'});
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error || 'Unable to load data from Pager.');
-  return result.data;
-}
+const getJSON = path => window.pagerJSON(path, undefined, 'Unable to load data from Pager.');
 getJSON('/api/workspace').then(value => { workspace = value || {}; renderResource(); }).catch(() => {});
 
 let assistantNode, dockWanted=false, previousWorkspace='Overview';
@@ -137,36 +134,64 @@ function setConnection(connected, timestamp) {
   $('#connection-label').textContent=connected?'SSH connected':'SSH gateway unavailable';
   $('#sync').textContent=timestamp?`Snapshot ${time(timestamp)}`: connected?'Ready':'Refresh to retry';
 }
-function mergedAnalytics() {
-  return data.analytics?.complete ? {...data.compact,...data.analytics} : {...data.analytics,...data.compact};
+function displayData() {
+  const value = source => cache.get(source)?.value;
+  const operations = value('operations');
+  const compact = ['Pipeline','Models'].includes(page) ? value('pipeline') : null;
+  const detailed = value('analytics');
+  // A partial report can omit fields. Keep the compact snapshot for shared fields.
+  const analytics = detailed?.complete ? {...compact,...detailed} : {...detailed,...compact};
+  return {overview:value('overview'), feeds:value('sources'), edition:value('editions'),
+    server:operations?.host, operations:operations?.operations, analytics};
 }
 function draw() {
-  if (!loaded.has(page)) return;
-  const analytics=mergedAnalytics(), display={...data,analytics};
-  if(page==='Overview'){root.innerHTML=renderOverview(data.overview,analytics,analyticsLoading);bindOverview(root,data.overview,analytics,analyticsLoading);}
+  const record = cache.get(sourceFor(page));
+  if (!record) return;
+  const display = displayData();
+  if(page==='Overview'){root.innerHTML=renderOverview(display.overview,display.analytics,!!analyticsRequest);bindOverview(root,display.overview,display.analytics,!!analyticsRequest);}
   else root.innerHTML=renderView(page,display);
-  setConnection(true,updated.get(page));
+  setConnection(true,record.updated);
 }
 function canRedraw() {
   const activeTab=root.querySelector('[data-table-tab][aria-selected="true"]');
   if(activeTab&&activeTab!==root.querySelector('[data-table-tab]'))return false;
   if(root.querySelector('details[open],[data-row-toggle][aria-expanded="true"]'))return false;
+  if(root.contains(document.activeElement))return false;
   return ![...root.querySelectorAll('[data-table-search],[data-column-filter]')].some(element=>element.value);
 }
+function redraw() {
+  if(root.childElementCount&&!canRedraw()){pendingDraw=true;return;}
+  pendingDraw=false;draw();
+}
+// Keep the current controls and focus intact until a deferred refresh is safe.
+for(const event of ['focusout','click','input','change'])root.addEventListener(event,()=>{
+  if(pendingDraw)setTimeout(()=>{if(pendingDraw&&canRedraw())redraw();},0);
+});
 async function enrich(force=false) {
-  if(analyticsLoading||(!force&&Date.now()-analyticsCheckedAt<90000))return;
-  analyticsLoading=true;analyticsCheckedAt=Date.now();
-  if(page==='Overview'&&loaded.has(page))draw();
-  try { data.analytics=await getJSON('/api/views/analytics'); if(data.analytics?.complete===false&&viewRoutes[page])notice('The detailed report was partial. Available summary metrics are shown.'); }
-  catch { if(viewRoutes[page])notice('Detailed diagnostics unavailable. Live summary data remains available.'); }
-  finally {
-    analyticsLoading=false;
-    if(page==='Overview'&&loaded.has(page))draw();
-    else if(['Pipeline','Models','Operations','Editions'].includes(page)&&loaded.has(page)&&canRedraw())draw();
+  if(analyticsRequest||(!force&&Date.now()-analyticsCheckedAt<90000))return;
+  analyticsCheckedAt=Date.now();
+  analyticsRequest=getJSON('/api/views/analytics');
+  if(page==='Overview'&&cache.has('overview'))redraw();
+  try {
+    const value=await analyticsRequest;
+    cache.set('analytics',{value,updated:Date.now()});
+    if(value?.complete===false&&needsAnalytics(page))notice('The detailed report was partial. Available summary metrics are shown.');
+  } catch {
+    if(needsAnalytics(page))notice('Detailed diagnostics unavailable. Live summary data remains available.');
+  } finally {
+    analyticsRequest=null;
+    if(needsAnalytics(page)&&cache.has(sourceFor(page)))redraw();
   }
 }
 function mountSpecial() {
-  if(['SQL Editor','Terminal'].includes(page)){root.innerHTML=renderTools(page,workspace);bindTools(root,page,workspace);return;}
+  if(['SQL Editor','Terminal'].includes(page)){
+    let node=specialPages.get(page);
+    if(!node){
+      node=document.createElement('div');node.innerHTML=renderTools(page,workspace);
+      specialPages.set(page,node);root.append(node);bindTools(node,page,workspace);
+    } else root.append(node);
+    return;
+  }
   root.innerHTML=renderDiagnostics();bindDiagnostics(root);loadDiagnostics(root.querySelector('[data-diagnostic-workspace]'));
 }
 async function refresh(force=true) {
@@ -174,19 +199,14 @@ async function refresh(force=true) {
     if(page==='Diagnostics'){const target=root.querySelector('[data-diagnostic-workspace]');if(target)loadDiagnostics(target);}
     return;
   }
-  const token=++generation, selected=page, button=$('#refresh');
+  const token=++generation, selected=page, source=sourceFor(selected), button=$('#refresh');
   button.disabled=true;button.querySelector('span').textContent='Refreshing…';notice();
   if(!root.childElementCount)root.innerHTML='<div class="loading" role="status">Loading workspace data</div>';
   try {
-    const result=await getJSON('/api/views/'+viewRoutes[selected]);
+    const value=await getJSON('/api/views/'+source);
     if(token!==generation)return;
-    if(selected==='Overview')data.overview=result;
-    else if(selected==='Sources')data.feeds=result;
-    else if(selected==='Editions')data.edition=result;
-    else if(selected==='Operations'){data.server=result.host;data.operations=result.operations;}
-    else data.compact=result;
-    loaded.add(selected);updated.set(selected,Date.now());draw();
-    if(['Overview','Pipeline','Models','Operations','Editions'].includes(selected))enrich(force);
+    cache.set(source,{value,updated:Date.now()});redraw();
+    if(needsAnalytics(selected))enrich(force);
   } catch(error) {
     if(token!==generation)return;
     root.querySelector('.loading')?.remove();notice(error.message);setConnection(false);
@@ -194,7 +214,7 @@ async function refresh(force=true) {
 }
 function route() {
   if(location.hash==='#Chat')window.history.replaceState(null,'','#Assistant');
-  const oldPage=page;page=getPage();generation++;notice();
+  const oldPage=page;if(oldPage)scrollPositions.set(oldPage,window.scrollY);page=getPage();generation++;pendingDraw=false;notice();
   if(page==='Assistant'&&oldPage&&oldPage!=='Assistant')previousWorkspace=oldPage;
   if(oldPage==='Assistant'&&assistantNode)assistantContent.append(assistantNode);
   document.body.classList.toggle('assistant-full',page==='Assistant');
@@ -208,9 +228,9 @@ function route() {
   const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal','Assistant'].includes(page);
   root.replaceChildren();
   if(page==='Assistant'){mountAssistant(root,'full');}
-  else if(viewRoutes[page]){draw();if(!loaded.has(page))refresh(false);}
+  else if(viewRoutes[page]){const record=cache.get(sourceFor(page));draw();if(!fresh(record))refresh(false);else if(needsAnalytics(page))enrich();}
   else mountSpecial();
-  window.scrollTo(0,0);
+  window.scrollTo(0,scrollPositions.get(page)||0);
 }
 bindViews(root);
 window.addEventListener('hashchange',route);

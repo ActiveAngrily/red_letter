@@ -2,7 +2,7 @@
 
 **Audit snapshot:** 1 January 2027, production branch `prod`, commit `dbf7b0c95d568fd5c498725034d908c7f4a46b75`.
 
-**Status:** Architecture and code review only. The application, database, server, firewall, credentials, provider quotas and deployment configuration were left unchanged. This report is a proposed work backlog. See the [detailed implementation plan](README.md) and [analytics engine design](analytics.md).
+**Status:** Historical architecture and code review. Findings and line references describe the audited commit. See the [implementation status](status.md) for delivered work and remaining gates, the [production roadmap](README.md) and the [analytics design](analytics.md).
 
 ## What this repository does
 
@@ -88,7 +88,7 @@ The migration bootstrap creates database roles only when absent, granting privil
 
 **Evidence.** [admin.rs, generic secret settings](../../backend/src/admin.rs#L468), [OpenRouter configuration](../../backend/src/admin.rs#L553), [Gemini configuration](../../backend/src/admin.rs#L608), [runtime precedence](../../backend/src/runtime_config.rs#L25), [full secret refresh](../../backend/src/runtime_config.rs#L120), [custom model endpoint resolution and auth](../../backend/src/model.rs#L126), [model request](../../backend/src/model.rs#L341), [rotation runbook](../../docs/model-setup.md#L97).
 
-**Fix.** A single credential lifecycle, independent from model route and automation settings. The user enters a replacement directly in a masked terminal connected by pinned SSH. Verify it using the expected provider origin before activation. Record provider/project label, version, permitted consumers, last verification and status, with no secret value in the general DB/browser, command args, audit logs or analytics. Bind secrets to provider origin and purpose. A profile change is a separate atomic config operation. Reset means an explicit unset state with no silent fallback. See the [secret management plan](README.md#5-secrets-and-configuration).
+**Fix.** A single credential lifecycle, independent from model route and automation settings. The user enters a replacement directly in a masked terminal connected by pinned SSH. Verify it using the expected provider origin before activation. Record provider/project label, version, permitted consumers, last verification and status, with no secret value in the general DB/browser, command args, audit logs or analytics. Bind secrets to provider origin and purpose. A profile change is a separate atomic config operation. Reset means an explicit unset state with no silent fallback. See the [secret management plan](README.md#secrets-and-configuration).
 
 **Verify.** Rotate OpenRouter while the Gemini writer/reviewer stay selected, and rotate Gemini while the editor stays selected. Wrong credentials leave the previous working version active. Changing the endpoint does not transmit the old bearer to a test sink. Revoke/unset cannot resurrect an old key. Verify values never appear in logs, tables, exported reports, Docker inspection or process arguments. Test restart, profile and billing policy changes.
 
@@ -134,7 +134,7 @@ The public reader returns 503 if no edition row exists. A healthy container and 
 
 **Evidence.** [Compose targets and batch/concurrency](../../compose.production.yaml#L28), [model limits](../../backend/src/model.rs#L48), [quota/target rules](../../backend/src/model.rs#L103), [reservation](../../backend/src/model.rs#L205), [editor validation](../../backend/src/newsroom.rs#L420), [carried inventory](../../backend/src/newsroom.rs#L2262), [edition completeness](../../backend/src/newsroom.rs#L2487).
 
-**Fix.** Budget actual capacity by provider/project/model/role, UTC edition and provider reset, with token usage, reserved correction/review capacity and measured yields. Batch candidate selection by token and expected decisions. Commit valid partial outcomes. Increase batch/concurrency only after fixture and resource testing. Keep editor free model route and Gemini writer/reviewer as the initial profile, with role-specific health. Make Pager display requested, attainable, commissioned, approved, new and carried counts. See [capacity and quotas](README.md#8-edition-throughput-and-model-routing).
+**Fix.** Budget actual capacity by provider/project/model/role, UTC edition and provider reset, with token usage, reserved correction/review capacity and measured yields. Batch candidate selection by token and expected decisions. Commit valid partial outcomes. Increase batch/concurrency only after fixture and resource testing. Keep editor free model route and Gemini writer/reviewer as the initial profile, with role-specific health. Make Pager display requested, attainable, commissioned, approved, new and carried counts. See [capacity and quotas](README.md#edition-throughput-and-model-routing).
 
 **Verify.** Simulate quotas, large/truncated editor responses, varying yields and restart across both daily and 12-hour boundaries. Track projected vs actual accepted stories. No request exceeds route/billing policy, including failures and retries. A target shortfall is visible before cutoff.
 

@@ -1,7 +1,5 @@
 // Read-only tables. Every value received from the server is escaped before it enters markup.
-const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
-  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-})[c]);
+import { icon, escapeHTML as esc } from './icons.js';
 const arr = value => Array.isArray(value) ? value : [];
 const obj = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 const human = value => String(value ?? '').replace(/([a-z])([A-Z])/g, '$1 $2')
@@ -53,15 +51,6 @@ function tone(value) {
   if (['held','deferred','pending','paused','shadow','backoff','expired','warning','disabled','unpolled','rolled_back','quarantined','attention'].includes(v)) return 'warn';
   return 'neutral';
 }
-const svgPaths = {
-  search:'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0 M16 16l5 5',
-  filter:'M3 6h18 M6 12h12 M9 18h6',
-  chevron:'M9 5l7 7-7 7', left:'M15 5l-7 7 7 7', right:'M9 5l7 7-7 7',
-  sort:'M8 5v14 M5 8l3-3 3 3 M16 19V5 M13 16l3 3 3-3',
-  up:'M12 19V5 M6 11l6-6 6 6', down:'M12 5v14 M6 13l6 6 6-6',
-  close:'M6 6l12 12 M18 6L6 18'
-};
-const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${svgPaths[name]}"/></svg>`;
 const get = (row, accessor) => typeof accessor === 'function' ? accessor(row) : row[accessor];
 const col = (title, key, kind = 'text', extra = {}) => ({title, key, kind, ...extra});
 const filter = (title, key, format = plain) => ({title, key, format});
@@ -101,7 +90,7 @@ function cell(row, column, index, id) {
   const attr = ` data-order="${esc(sort)}" data-order-kind="${typeof sort === 'number' ? 'number' : 'text'}"`;
   if (index === 0) {
     const sub = column.sub ? get(row, column.sub) : null;
-    return `<td class="name-cell"${attr}><button class="table-name" type="button" data-row-toggle aria-expanded="false" aria-controls="${id}">${icon('chevron')}<span><strong>${esc(format(column.kind, value))}</strong>${
+    return `<td class="name-cell"${attr}><button class="table-name" type="button" data-row-toggle aria-expanded="false" aria-controls="${id}">${icon('right')}<span><strong>${esc(format(column.kind, value))}</strong>${
       missing(sub) ? '' : `<small>${esc(plain(sub))}</small>`
     }</span></button></td>`;
   }

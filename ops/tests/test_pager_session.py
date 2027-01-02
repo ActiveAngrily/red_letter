@@ -49,6 +49,69 @@ assert.equal(reloads, 1);
                                 text=True, capture_output=True, timeout=10, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_json_requests_share_csrf_and_keep_safe_errors(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const location = {origin:'http://127.0.0.1:8765', pathname:'/', search:'',
+  hash:'#pager-key=' + 'a'.repeat(43), reload(){}};
+let onHash, requests = [], replies = [];
+const window = {addEventListener:(_, handler)=>{onHash=handler;}};
+const context = {window, location, URL, Headers, setTimeout,
+  sessionStorage:{getItem:()=>null, setItem(){}},
+  history:{replaceState(){location.hash='';}},
+  document:{querySelector:()=>null},
+  fetch:async (url, options)=>{
+    requests.push({url, options});
+    const reply = replies.shift();
+    return {ok:reply.status === 200, status:reply.status, json:async ()=>{
+      if (reply.invalid) throw Error('invalid JSON');
+      return reply.body;
+    }};
+  }};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), context);
+(async()=>{
+  replies.push({status:200,body:{data:{csrfToken:'csrf'}}},
+    {status:200,body:{data:1}}, {status:200,body:{data:2}});
+  assert.deepEqual(await Promise.all([
+    window.pagerJSON('/api/sql',{query:'SELECT 1'}),
+    window.pagerJSON('/api/terminal',{command:'uptime'})
+  ]), [1,2]);
+  assert.equal(requests.length,3);
+  assert.equal(requests[0].url.pathname,'/api/session');
+  for (const {options} of requests.slice(1)) {
+    assert.equal(options.method,'POST');
+    assert.equal(options.headers.get('X-Pager-CSRF'),'csrf');
+    assert.equal(options.headers.get('Authorization'),'Bearer ' + 'a'.repeat(43));
+    assert.equal(options.credentials,'omit');
+    assert.equal(options.redirect,'error');
+  }
+  replies.push({status:403,body:{error:'Session expired'}});
+  await assert.rejects(window.pagerJSON('/api/sql',{}), /Session expired/);
+  replies.push({status:200,body:{data:{csrfToken:'new'}}}, {status:200,body:{data:3}});
+  assert.equal(await window.pagerJSON('/api/sql',{}),3);
+  assert.equal(requests.at(-1).options.headers.get('X-Pager-CSRF'),'new');
+  replies.push({status:200,invalid:true});
+  await assert.rejects(window.pagerJSON('/api/views/overview',undefined,'Safe fallback'), /Safe fallback/);
+  location.hash='#pager-key='+'b'.repeat(43);onHash();
+  replies.push({status:200,body:{data:{csrfToken:'relaunched'}}}, {status:200,body:{data:4}});
+  assert.equal(await window.pagerJSON('/api/sql',{}),4);
+  assert.equal(requests.at(-1).options.headers.get('X-Pager-CSRF'),'relaunched');
+  assert.equal(requests.at(-1).options.headers.get('Authorization'),'Bearer '+'b'.repeat(43));
+  await assert.rejects(window.pagerJSON('https://example.test/api/sql',{}));
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+        result = subprocess.run([NODE, "-e", script, str(ROOT / "ops/pager/web/session.js")],
+                                text=True, capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_browser_cache_and_navigation(self):
+        result = subprocess.run([NODE, str(ROOT / "ops/tests/pager_browser.cjs"),
+                                 str(ROOT / "ops/pager/web/app.js")],
+                                text=True, capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

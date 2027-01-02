@@ -10,17 +10,16 @@ services:
     stop_grace_period: 60s
     env_file:
       - .env
-      - backend/config/local-news.env
     environment:
       RED_LETTER_ENVIRONMENT: staging
       RED_LETTER_FEED_REGISTRY: /etc/red-letter/feeds.json
       RED_LETTER_MEDIA_DIR: /var/lib/red-letter/media
       RED_LETTER_MEDIA_BASE_URL: http://127.0.0.1:18870
       RED_LETTER_NEWSROOM_MODE: publish
-      RED_LETTER_SYNTHESIS_URL: http://host.docker.internal:18627/v1/chat/completions
-      RED_LETTER_SYNTHESIS_MODEL: Qwen3-8B-4bit
-      RED_LETTER_WRITER_MODEL: Qwen3-8B-4bit
-      RED_LETTER_VALIDATOR_MODEL: Qwen3-8B-4bit
+      RED_LETTER_MODEL_PROFILE: gemini-free
+      RED_LETTER_MODEL_TIMEOUT_SECONDS: 300
+      RED_LETTER_EMBEDDING_MODEL: local/minilm-l6-v2
+      RED_LETTER_DISCOVERY_HOURS: 168
       RED_LETTER_ARTICLE_TARGET: 100
       RED_LETTER_CLUSTER_SIMILARITY: "0.72"
       RED_LETTER_EDITOR_TARGET: 100

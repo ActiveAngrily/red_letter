@@ -119,6 +119,28 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(quality["unknownCitationArticles"], 1)
         self.assertEqual(quality["citationOrderMismatchArticles"], 1)
 
+    def test_article_quality_caps_search_and_deduplicates_ids(self):
+        class Transport:
+            def __init__(self):
+                self.offsets = []
+
+            def request(self, action, **params):
+                if params["table"] == "editions":
+                    ids = [str(i) for i in range(205)]
+                    return {"rows": [{"scheduled_at": SLOT, "published_at": SLOT,
+                                      "groups": {"world": [{"articleIds": ids}],
+                                                 "frontpage": [{"articleIds": ids[:2]}]}}]}
+                offset = params["offset"]
+                self.offsets.append(offset)
+                return {"rows": [{"id": str(i), "content": {"headline": str(i)}}
+                                 for i in range(offset, min(offset + 50, 205))], "more": True}
+
+        transport = Transport()
+        quality = article_quality(transport, SLOT)
+        self.assertEqual(transport.offsets, [0, 50, 100, 150])
+        self.assertEqual((quality["status"], quality["editionArticles"], quality["sampledArticles"]),
+                         ("partial", 205, 200))
+
     def test_report_is_scoped_and_allowlisted(self):
         report = build_report(fixture(), {"inventory": [{"status": "held", "stories": 200}]}, SLOT)
         self.assertEqual(report["edition"]["inventory"], {"held": 2, "ready": 4})
@@ -279,6 +301,59 @@ class CliTests(unittest.TestCase):
                 gate.set()
             self.assertEqual(self.completed(first)["status"], "completed")
             self.assertEqual(self.completed(second)["status"], "completed")
+
+    def test_full_job_cache_does_not_allocate_a_session_and_running_jobs_are_pinned(self):
+        import threading
+        gate = threading.Event()
+        with patch("web_diagnostics.MAX_JOBS", 1), \
+             patch.object(self.service, "_invoke_cli", side_effect=lambda *args: gate.wait(3) and "Answer"):
+            first = self.service.start_chat("One", slot=SLOT)
+            try:
+                with self.service._lock:
+                    self.service._sessions[first["sessionId"]]["updated"] = 0
+                    self.service._jobs[first["jobId"]]["updated"] = 0
+                self.assertEqual(self.service.poll_chat(first["jobId"])["status"], "running")
+                with self.assertRaisesRegex(ValueError, "Too many diagnostic requests"):
+                    self.service.start_chat("Two", slot=SLOT)
+                self.assertEqual(set(self.service._sessions), {first["sessionId"]})
+                self.assertEqual(set(self.service._jobs), {first["jobId"]})
+            finally:
+                gate.set()
+            self.assertEqual(self.completed(first)["status"], "completed")
+
+    def test_worker_start_failure_releases_new_and_existing_sessions(self):
+        with patch("web_diagnostics.threading.Thread.start", side_effect=RuntimeError("cannot start")):
+            with self.assertRaises(RuntimeError):
+                self.service.start_chat("One", slot=SLOT)
+        self.assertEqual(self.service._sessions, {})
+        self.assertEqual(self.service._jobs, {})
+        first = self.service.start_chat("One", slot=SLOT)
+        self.assertEqual(self.completed(first)["status"], "completed")
+        with patch("web_diagnostics.threading.Thread.start", side_effect=RuntimeError("cannot start")):
+            with self.assertRaises(RuntimeError):
+                self.service.start_chat("Two", first["sessionId"], SLOT)
+        self.assertEqual(set(self.service._jobs), {first["jobId"]})
+        retry = self.service.start_chat("Two", first["sessionId"], SLOT)
+        self.assertEqual(self.completed(retry)["status"], "completed")
+
+    def test_thread_turn_limit_and_session_lru_preserve_checkpoints(self):
+        with patch.object(self.service, "status", return_value={"authenticated": True}), \
+             patch.object(self.service, "_invoke_cli", return_value="Answer"), \
+             patch("web_diagnostics.MAX_SESSIONS", 2):
+            first = self.service.start_chat("One", slot=SLOT)
+            self.assertEqual(self.completed(first)["status"], "completed")
+            second = self.service.start_chat("Two", slot=SLOT)
+            self.assertEqual(self.completed(second)["status"], "completed")
+            for _ in range(5):
+                turn = self.service.start_chat("Follow up", first["sessionId"], SLOT)
+                self.assertEqual(self.completed(turn)["status"], "completed")
+            with self.assertRaisesRegex(ValueError, "thread is full"):
+                self.service.start_chat("One too many", first["sessionId"], SLOT)
+            third = self.service.start_chat("Three", slot=SLOT)
+            self.assertEqual(self.completed(third)["status"], "completed")
+            self.assertNotIn(second["sessionId"], self.service._sessions)
+            checkpoint = self.service.restore_checkpoint(second["jobId"])
+            self.assertEqual(len(checkpoint["messages"]), 2)
 
     def test_unavailable_cli_never_starts_a_job(self):
         with patch("web_diagnostics.shutil.which", return_value=None):

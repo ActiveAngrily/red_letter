@@ -19,18 +19,7 @@ pub async fn request(db: &mut PgConnection, kind: &str, actor: &str) -> Result<S
 }
 
 pub async fn inspect(pool: &PgPool, id: &str) -> Result<Option<Value>> {
-    ensure!(
-        id.len() == 36
-            && id
-                .bytes()
-                .enumerate()
-                .all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_hexdigit()
-                }),
-        "Invalid operation ID"
-    );
+    ensure!(crate::valid_uuid(id), "Invalid operation ID");
     Ok(sqlx::query_scalar(
         "SELECT to_jsonb(o)-'lease_token' FROM ops_admin_operations o WHERE id=$1::uuid",
     )

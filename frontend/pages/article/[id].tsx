@@ -4,7 +4,7 @@ import type { GetServerSideProps } from 'next';
 import type { Article, ArticleCard, ReadResult } from '@/lib/types';
 import ReadingTools from '@/components/reader/ReadingTools';
 import Body from '@/components/reader/Body';
-import { sectionName } from '@/components/Navigation';
+import { sectionName } from '@/lib/sections';
 import { getArticle, getSection } from '@/lib/api';
 import { Story, uniqueStories } from '@/components/Story';
 import Icon from '@/components/Icons';

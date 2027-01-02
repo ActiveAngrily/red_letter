@@ -28,7 +28,7 @@ The sample has explicitly fictional articles, illustrations, live timeline and s
 
 ## Continuous newsroom
 
-Configure the intended provider and rights in the private environment or the administration console. The optional `news` profile runs the active newsroom worker. The separate Docker backend image uses an OpenAI-compatible remote embedding endpoint; local embeddings come bundled in the unified staging/production image.
+Set `RED_LETTER_MODEL_PROFILE=gemini-free` and supply `RED_LETTER_GEMINI_KEY` privately to use the editorial API. The custom profile accepts a shared synthesis endpoint or a separate endpoint per role. The optional `news` profile runs the active newsroom worker. The separate Docker backend image uses an OpenAI-compatible remote embedding endpoint; local embeddings come bundled in the unified staging/production image.
 
 ```sh
 docker compose -f compose.yaml -f compose.frontend.yaml --profile news up --build -d --wait
@@ -47,43 +47,19 @@ docker compose --profile news run --rm --no-deps news newsroom-status
 
 A one-off `newsroom-run --skip-poll` executes the downstream stages. The editor and stage normally target the upcoming issue; `--current` chooses the current UTC slot and `--launch` supports a first edition using evidence available during that slot. The scheduler still applies verified bundle and cutoff checks. See [architecture](architecture.md) and [model setup](model-setup.md) for the profile and rights.
 
-## Staging on Apple silicon
+## Staging with the editorial API
 
-The existing single-container staging setup uses external database and media volumes named `red-letter-local-news_database` and `red-letter-local-news_media`. It uses the reviewed staging feed registry and local host models. For an isolated fresh setup, create the named volumes first. Stop any other Compose project that is using them before starting staging.
+The [staging container](../compose.staging.yaml) uses the same Gemini API profile as production for commissioning, writing and review. Discovery runs the pinned MiniLM embedding model bundled in the image. Both stages run without a host model server.
 
-The local host model tools are optional. On an Apple silicon Mac, use Python 3.12 or a compatible version of the existing local development environment.
+Use a private staging `.env` with the database credentials for the named volumes. On first startup, the credential store can import `RED_LETTER_GEMINI_KEY` from that file. Existing stored versions and explicit resets take precedence. Use a separate provider project to keep staging calls within their own quota. See [model setup](model-setup.md) for credential handling and role limits.
 
-```sh
-python3 -m venv backend/.venv
-backend/.venv/bin/pip install -r backend/config/local-models.requirements.txt
-```
-
-Download the two model folders from the approved model repositories if they are absent. The staging script expects the MiniLM tokenizer and ONNX model at `backend/.local-models/mini` and Qwen3-8B-4bit weights at `backend/.local-models/editorial`. The production container installs a separately pinned MiniLM automatically during its build.
+The existing project uses external volumes `red-letter-local-news_database` and `red-letter-local-news_media`. Stop any other project using them first. For a fresh installation, create the two volumes before starting Compose.
 
 ```sh
-backend/.venv/bin/python - <<'PY'
-from pathlib import Path
-from huggingface_hub import hf_hub_download, snapshot_download
-directory = Path("backend/.local-models/mini")
-directory.mkdir(parents=True, exist_ok=True)
-repo = "sentence-transformers/all-MiniLM-L6-v2"
-revision = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
-hf_hub_download(repo, "tokenizer.json", revision=revision, local_dir=directory)
-model = Path(hf_hub_download(repo, "onnx/model_qint8_arm64.onnx",
-                            revision=revision, local_dir=directory))
-(directory / "model.onnx").write_bytes(model.read_bytes())
-snapshot_download("mlx-community/Qwen3-8B-4bit",
-                  revision="545dc4251c05440727734bcd94334791f6ab0192",
-                  local_dir="backend/.local-models/editorial",
-                  allow_patterns=["config.json", "model.safetensors",
-                                  "model.safetensors.index.json", "tokenizer.json",
-                                  "tokenizer_config.json"])
-PY
-bash backend/checks/start-staging-models.sh
 docker compose -f compose.staging.yaml up -d --build --wait
 ```
 
-The staging frontend is at [127.0.0.1:3000](http://127.0.0.1:3000). It can render approved upcoming coverage from the internal preview API. Staging Compose loads `backend/config/local-news.env` and overrides the editorial endpoint for the staging model. The local model services run in the Mac login session.
+Open [the staging reader](http://127.0.0.1:3000) to preview reviewed upcoming articles. Staging uses the [staging feed registry](../backend/config/feeds/staging.json) and publishes to its own database. Use the disposable newsroom check below for offline editorial fixtures.
 
 ## Develop the reader
 
@@ -101,6 +77,7 @@ Set `READER_API_URL` to the actual API origin. Set `READER_MEDIA_ORIGIN` to the 
 cargo test --locked --manifest-path backend/Cargo.toml
 docker build --target test -f backend/Dockerfile -t red-letter-admin-tests:local .
 python3 backend/checks/admin-smoke.py
+python3 -m unittest discover -s ops/tests
 (cd frontend && npm ci && npm run typecheck && npm run build && npm run test:integration)
 RED_LETTER_SMOKE_FRONTEND=1 bash backend/checks/newsroom-smoke.sh
 ```

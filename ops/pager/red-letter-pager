@@ -112,9 +112,8 @@ def ssh_rule(args):
                 associated |= (subnet.get("networkSecurityGroup") or {}).get("id", "").lower() == nsg_id
     if not associated:
         raise RuntimeError("The selected NSG is not attached to the selected VM or its subnet.")
-    rule_args = ["network", "nsg", "rule", "show", "-g", args.resource_group,
-                 "--nsg-name", args.nsg, "-n", args.rule, *common]
-    rule = az_json(rule_args)
+    rule_args = ["-g", args.resource_group, "--nsg-name", args.nsg, "-n", args.rule, *common]
+    rule = az_json(["network", "nsg", "rule", "show", *rule_args])
     ports = rule.get("destinationPortRanges") or [rule.get("destinationPortRange")]
     prefixes = rule.get("sourceAddressPrefixes") or [rule.get("sourceAddressPrefix")]
     access = rule.get("access", "").lower()
@@ -127,13 +126,13 @@ def ssh_rule(args):
         raise RuntimeError("The current rule is not a single IPv4 address.") from None
     if prior.version != 4 or prior.prefixlen != 32:
         raise RuntimeError("The current rule is broader than one IPv4 address. Review it manually.")
-    return subscription, common, rule_args, prior, access, vm["vmId"]
+    return subscription, rule_args, prior, access, vm["vmId"]
 
 
-def set_ssh_rule(args, common, rule_args, target, access):
-    az_json(["network", "nsg", "rule", "update", "-g", args.resource_group, "--nsg-name", args.nsg,
-             "-n", args.rule, "--source-address-prefixes", str(target), "--access", access.capitalize(), *common])
-    updated = az_json(rule_args)
+def set_ssh_rule(rule_args, target, access):
+    az_json(["network", "nsg", "rule", "update", *rule_args,
+             "--source-address-prefixes", str(target), "--access", access.capitalize()])
+    updated = az_json(["network", "nsg", "rule", "show", *rule_args])
     actual = updated.get("sourceAddressPrefixes") or [updated.get("sourceAddressPrefix")]
     if (actual not in ([str(target)], [str(target.network_address)])
             or updated.get("access", "").lower() != access):
@@ -144,7 +143,7 @@ def repair_access(args):
     address = ipaddress.ip_address(args.ip)
     if address.version != 4 or not address.is_global:
         raise ValueError("Enter the intended public IPv4 address.")
-    subscription, common, rule_args, prior, access, _ = ssh_rule(args)
+    subscription, rule_args, prior, access, _ = ssh_rule(args)
     target = ipaddress.ip_network(str(address) + "/32")
     print(f"Subscription {subscription}\nVM {args.vm}   NSG {args.nsg}   Rule {args.rule}")
     print(f"{access.capitalize()} {prior} → Allow {target}.")
@@ -153,7 +152,7 @@ def repair_access(args):
         return
     if not sys.stdin.isatty() or input("Type replace to apply: ").strip() != "replace":
         raise RuntimeError("Cancelled.")
-    set_ssh_rule(args, common, rule_args, target, "allow")
+    set_ssh_rule(rule_args, target, "allow")
     print("SSH rule updated. Run doctor using the public recovery SSH alias.")
 
 
@@ -183,7 +182,7 @@ def private_ssh_verified(transport, vm_id):
 
 
 def close_access(args, transport):
-    subscription, common, rule_args, prior, access, vm_id = ssh_rule(args)
+    subscription, rule_args, prior, access, vm_id = ssh_rule(args)
     if access == "deny":
         print("The temporary public SSH rule is already closed.")
         return
@@ -191,9 +190,9 @@ def close_access(args, transport):
         raise RuntimeError("Connect Pager over the verified private SSH route before closing public access.")
     print(f"Subscription {subscription}\nVM {args.vm}   NSG {args.nsg}   Rule {args.rule}")
     confirm(f"Close the temporary public SSH rule for {prior}?")
-    set_ssh_rule(args, common, rule_args, prior, "deny")
+    set_ssh_rule(rule_args, prior, "deny")
     if not private_ssh_verified(transport, vm_id):
-        set_ssh_rule(args, common, rule_args, prior, "allow")
+        set_ssh_rule(rule_args, prior, "allow")
         raise RuntimeError("Private SSH could not be reverified. The previous public rule was restored.")
     print("Temporary public SSH rule closed. Private SSH is available.")
 
@@ -442,12 +441,10 @@ def execute(args, transport):
 
 def view_request(view, transport, hours=168):
     actions = {"Overview": "overview", "Pipeline": "analytics_status", "Sources": "feeds",
-               "Models": "settings", "Editions": "edition_explain", "Analytics": "analytics_status",
+               "Models": "settings", "Editions": "edition_explain",
                "Operations": "host_status", "Config": "settings", "Data": "tables"}
     if view == "Analytics":
-        value = diagnostics(transport, hours)
-        return {key: value[key] for key in ("issues", "generatedAt", "feedHealth", "publication", "evidenceHolds", "publisherPages", "evidenceRecoveries", "quotas",
-            "leases", "database", "server") if key in value} | value
+        return diagnostics(transport, hours)
     if view == "History":
         value = transport.request("table", table="admin_audit", limit=50)
     elif view == "Operations":

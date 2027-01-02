@@ -1,10 +1,8 @@
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { useEffect, useRef } from 'react';
-import { sections } from '@/lib/types';
+import { sections, sectionName } from '@/lib/sections';
 
-export const sectionName = (slug: string) =>
-  slug === 'frontpage' ? 'Front page' : slug[0].toUpperCase() + slug.slice(1);
 export default function Navigation({ mobile = false }: { mobile?: boolean }) {
   const router = useRouter();
   const nav = useRef<HTMLElement>(null);

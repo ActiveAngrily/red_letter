@@ -1,7 +1,7 @@
 use crate::{ApiResult, Problem, timestamp, utc};
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 
 pub struct Contract {
     pub spec: Value,
@@ -9,35 +9,41 @@ pub struct Contract {
 }
 
 impl Contract {
-    pub fn new(publisher: bool) -> Result<Self> {
-        let document = if publisher {
-            include_str!("../contracts/publisher.json")
-        } else {
-            include_str!("../contracts/reader.json")
-        };
+    pub fn publisher() -> Result<&'static Self> {
+        static PUBLISHER: OnceLock<Result<Contract>> = OnceLock::new();
+        PUBLISHER
+            .get_or_init(Self::compile)
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))
+    }
+
+    pub fn reader_spec() -> Result<Value> {
+        Ok(serde_json::from_str(include_str!("../contracts/reader.json"))?)
+    }
+
+    fn compile() -> Result<Self> {
+        let document = include_str!("../contracts/publisher.json");
         let spec = serde_json::from_str(document)?;
         let mut validators = HashMap::new();
-        if publisher {
-            let schema: Value =
-                serde_json::from_str(&document.replace("#/components/schemas/", "#/$defs/"))?;
-            for name in [
-                "Article",
-                "Alias",
-                "Withdrawal",
-                "EditionInput",
-                "LiveInput",
-                "BriefingInput",
-            ] {
-                let root = json!({"$schema":"https://json-schema.org/draft/2020-12/schema",
-                    "$ref":format!("#/$defs/{name}"), "$defs":schema["components"]["schemas"]});
-                validators.insert(
-                    name,
-                    jsonschema::options()
-                        .should_validate_formats(true)
-                        .build(&root)
-                        .map_err(|err| anyhow::anyhow!("Invalid {name} schema: {err}"))?,
-                );
-            }
+        let schema: Value =
+            serde_json::from_str(&document.replace("#/components/schemas/", "#/$defs/"))?;
+        for name in [
+            "Article",
+            "Alias",
+            "Withdrawal",
+            "EditionInput",
+            "LiveInput",
+            "BriefingInput",
+        ] {
+            let root = json!({"$schema":"https://json-schema.org/draft/2020-12/schema",
+                "$ref":format!("#/$defs/{name}"), "$defs":schema["components"]["schemas"]});
+            validators.insert(
+                name,
+                jsonschema::options()
+                    .should_validate_formats(true)
+                    .build(&root)
+                    .map_err(|err| anyhow::anyhow!("Invalid {name} schema: {err}"))?,
+            );
         }
         Ok(Self { spec, validators })
     }
@@ -127,7 +133,7 @@ mod tests {
 
     #[test]
     fn publisher_uses_the_exported_contract() {
-        let contract = Contract::new(true).unwrap();
+        let contract = Contract::publisher().unwrap();
         assert!(
             contract
                 .normalize("Alias", json!({"articleId":"article-1"}))

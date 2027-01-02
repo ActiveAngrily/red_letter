@@ -12,7 +12,6 @@ use std::{
 };
 
 const LOCK: i64 = 20541030;
-const PUBLICATION_LOCK: i64 = 20541001;
 const MAX_INPUT: u64 = 1024 * 1024;
 const TABLES: &[(&str, &str)] = &[
     ("feed_reports", "discovered_at DESC,id"),
@@ -444,7 +443,7 @@ fn validate_setting(key: &str, value: &Value) -> Result<&'static str> {
 async fn lock_admin(db: &mut PgConnection, publication: bool) -> Result<()> {
     if publication {
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(PUBLICATION_LOCK)
+            .bind(crate::LOCK_ID)
             .execute(&mut *db)
             .await?;
     }
@@ -460,15 +459,7 @@ async fn configured_value(db: &mut PgConnection, key: &str) -> Result<Option<Str
         .bind(key)
         .fetch_optional(db)
         .await?;
-    Ok(stored
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| v.to_string())
-        })
-        .or_else(|| env::var(key).ok())
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty()))
+    Ok(runtime_config::setting_value(stored.as_ref(), || env::var(key).ok()))
 }
 
 async fn configured_endpoint(db: &mut PgConnection, key: &str) -> Result<String> {
@@ -764,19 +755,17 @@ async fn set_setting(pool: &PgPool, who: &Identity, req: &Value, reset: bool) ->
     tx.commit().await?;
     Ok(json!({"saved":true,"key":key}))
 }
-fn validate_fixed_key(purpose: &str, key: &str) -> Result<()> {
-    validate_setting(purpose, &json!(key))?;
+fn validate_gemini_key(key: &str) -> Result<()> {
+    validate_setting(model::GEMINI_KEY, &json!(key))?;
     ensure!(
         key.trim() == key && !key.chars().any(char::is_whitespace),
         "Invalid credential"
     );
-    ensure!(purpose == model::GEMINI_KEY && key.len() >= 20,
-        "Enter the Gemini API key from the intended Google AI Studio project");
+    ensure!(key.len() >= 20, "Enter the Gemini API key from the intended Google AI Studio project");
     Ok(())
 }
 
-async fn verify_fixed_key(purpose: &str, key: &str) -> Result<()> {
-    ensure!(purpose == model::GEMINI_KEY, "Unknown provider");
+async fn verify_gemini_key(key: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15)).build()?;
@@ -790,23 +779,15 @@ async fn verify_fixed_key(purpose: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-async fn configure_provider(
-    pool: &PgPool,
-    who: &Identity,
-    request: &Value,
-    purpose: &str,
-) -> Result<Value> {
+async fn configure_gemini(pool: &PgPool, who: &Identity, request: &Value) -> Result<Value> {
     who.allow(Role::Administrator)?;
     let key = required(request, "key")?;
-    validate_fixed_key(purpose, key)?;
-    verify_fixed_key(purpose, key).await?;
-    let origin = match purpose {
-        model::GEMINI_KEY => runtime_config::credential_origin(model::GEMINI_URL)?,
-        _ => bail!("Unknown provider"),
-    };
+    validate_gemini_key(key)?;
+    verify_gemini_key(key).await?;
+    let origin = runtime_config::credential_origin(model::GEMINI_URL)?;
     let mut tx = pool.begin().await?;
     lock_admin(&mut tx, false).await?;
-    store_credential(&mut tx, who, purpose, Some(key), Some(&origin), true).await?;
+    store_credential(&mut tx, who, model::GEMINI_KEY, Some(key), Some(&origin), true).await?;
     let profile = configured_value(&mut tx, "RED_LETTER_MODEL_PROFILE").await?;
     let mode = configured_value(&mut tx, "RED_LETTER_NEWSROOM_MODE").await?;
     tx.commit().await?;
@@ -815,13 +796,10 @@ async fn configure_provider(
         "profile":profile.unwrap_or_else(|| "custom".into()),"mode":mode.unwrap_or_else(|| "shadow".into())}))
 }
 
-async fn verify_provider(pool: &PgPool, who: &Identity, purpose: &str) -> Result<Value> {
+async fn verify_gemini(pool: &PgPool, who: &Identity) -> Result<Value> {
     who.allow(Role::Administrator)?;
-    let endpoint = match purpose {
-        model::GEMINI_KEY => model::GEMINI_URL,
-        _ => bail!("Unknown provider"),
-    };
-    let origin = runtime_config::credential_origin(endpoint)?;
+    let purpose = model::GEMINI_KEY;
+    let origin = runtime_config::credential_origin(model::GEMINI_URL)?;
     if crate::secret_store::configured() {
         let mut db = pool.acquire().await?;
         let (version, bound, _) = crate::secret_store::active(&mut db, purpose)
@@ -834,8 +812,8 @@ async fn verify_provider(pool: &PgPool, who: &Identity, purpose: &str) -> Result
         );
         let key = crate::secret_store::read_version(purpose, &version)?;
         drop(db);
-        validate_fixed_key(purpose, &key)?;
-        verify_fixed_key(purpose, &key).await?;
+        validate_gemini_key(&key)?;
+        verify_gemini_key(&key).await?;
         let mut tx = pool.begin().await?;
         lock_admin(&mut tx, false).await?;
         ensure!(
@@ -865,8 +843,8 @@ async fn verify_provider(pool: &PgPool, who: &Identity, purpose: &str) -> Result
         Some(_) => bail!("Credential is unset or bound to a different origin"),
         None => env::var(purpose).context("Credential is not configured")?,
     };
-    validate_fixed_key(purpose, &key)?;
-    verify_fixed_key(purpose, &key).await?;
+    validate_gemini_key(&key)?;
+    verify_gemini_key(&key).await?;
     // Record verification only if the same credential is still active.
     let mut tx = pool.begin().await?;
     lock_admin(&mut tx, false).await?;
@@ -951,8 +929,8 @@ async fn credential_history(
     );
     match purpose {
         model::GEMINI_KEY => {
-            validate_fixed_key(purpose, &value)?;
-            verify_fixed_key(purpose, &value).await?;
+            validate_gemini_key(&value)?;
+            verify_gemini_key(&value).await?;
         }
         _ => verify_custom_key(&value, &expected_endpoint).await?,
     }
@@ -1347,8 +1325,8 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
         "setting_set" | "setting_reset" => {
             set_setting(pool, who, req, action == "setting_reset").await
         }
-        "gemini_configure" => configure_provider(pool, who, req, model::GEMINI_KEY).await,
-        "gemini_verify" => verify_provider(pool, who, model::GEMINI_KEY).await,
+        "gemini_configure" => configure_gemini(pool, who, req).await,
+        "gemini_verify" => verify_gemini(pool, who).await,
         "credential_history" | "credential_rollback" => {
             credential_history(pool, who, req, action == "credential_rollback").await
         }
@@ -1380,22 +1358,8 @@ async fn dispatch(pool: &PgPool, who: &Identity, req: &Value) -> Result<Value> {
                 .iter()
                 .find(|e| e["id"] == id)
                 .context("Feed not found")?;
-            let client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent("Red Letter feed test")
-                .timeout(std::time::Duration::from_secs(20))
-                .build()?;
-            let mut outcomes = feeds::fetch_all(&client, &json!([source]).to_string()).await?;
-            let outcome = outcomes.pop().context("No result")?;
-            match outcome.result {
-                Ok(reports) => Ok(
-                    json!({"count":reports.len(),"sample":reports.iter().take(8).map(|r|json!({"headline":r.headline,"url":r.url})).collect::<Vec<_>>()}),
-                ),
-                Err(_error) => bail!(
-                    "Feed test failed: {}",
-                    outcome.error_code.unwrap_or("source_error")
-                ),
-            }
+            let reports = feeds::test_feed(source).await?;
+            Ok(json!({"count":reports.len(),"sample":reports.iter().take(8).map(|r|json!({"headline":r.headline,"url":r.url})).collect::<Vec<_>>()}))
         }
         "tables" => {
             who.allow(Role::Administrator)?;
@@ -1563,8 +1527,8 @@ mod tests {
     #[test]
     fn fixed_keys_are_validated_without_accepting_cross_provider_values() {
         let gemini = "gemini-fixture-012345678901234567890123456789";
-        assert!(validate_fixed_key(model::GEMINI_KEY, gemini).is_ok());
-        assert!(validate_fixed_key(model::GEMINI_KEY, "bad\\nkey").is_err());
+        assert!(validate_gemini_key(gemini).is_ok());
+        assert!(validate_gemini_key("bad\\nkey").is_err());
     }
 
     #[test]

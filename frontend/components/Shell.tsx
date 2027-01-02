@@ -1,8 +1,8 @@
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { useEffect, useRef, useState } from 'react';
-import Navigation, { sectionName } from './Navigation';
-import { sections } from '@/lib/types';
+import Navigation from './Navigation';
+import { sections, sectionName } from '@/lib/sections';
 import Icon from './Icons';
 
 export default function Shell({

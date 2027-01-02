@@ -21,10 +21,21 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+fn publisher_contract() -> ApiResult<&'static Contract> {
+    Contract::publisher().map_err(|error| {
+        eprintln!("Could not load publisher contract: {error:#}");
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "Publisher contract is unavailable.",
+        )
+    })
+}
+
 struct Publisher {
     pool: PgPool,
     token: String,
-    contract: Contract,
+    contract: &'static Contract,
 }
 
 #[derive(Clone, Copy)]
@@ -51,7 +62,7 @@ impl Command {
     }
 }
 
-pub fn router(pool: PgPool, token: String, contract: Contract) -> Router {
+pub fn router(pool: PgPool, token: String, contract: &'static Contract) -> Router {
     let state = Arc::new(Publisher {
         pool,
         token,
@@ -158,7 +169,10 @@ async fn publish(
                 "Direct publication is disabled. Use the reviewed newsroom workflow.",
             ));
         }
-        require_publish_mode(&mut db).await?;
+        // Live and briefing writes check the mode inside their shared entry points.
+        if !matches!(command, Command::Live | Command::Briefing) {
+            require_publish_mode(&mut db).await?;
+        }
     }
     let replayed = match command {
         Command::Article => article(&mut db, id, &data).await?,
@@ -1411,6 +1425,14 @@ pub(crate) fn is_launch_bundle(bundle: &Value) -> bool {
         .is_some_and(|entry| entry.get("launchCutoff").is_some())
 }
 
+fn staged_items(bundle: &Value) -> ApiResult<(&[Value], Option<DateTime<Utc>>)> {
+    let items = list(bundle)?;
+    match items.last().and_then(|entry| entry.get("launchCutoff")) {
+        Some(cutoff) => Ok((&items[..items.len() - 1], Some(utc(cutoff)?))),
+        None => Ok((items, None)),
+    }
+}
+
 fn check_launch_order(saved: &Value, cutoff: DateTime<Utc>) -> ApiResult<()> {
     if is_launch_bundle(saved) {
         let last = saved
@@ -1472,13 +1494,7 @@ pub(crate) async fn read_staged_preview(
     let Some((edition, bundle)) = staged else {
         return Ok(None);
     };
-    let contract = Contract::new(true).map_err(|_| {
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "Publisher contract is unavailable.",
-        )
-    })?;
+    let contract = publisher_contract()?;
     let references: HashSet<_> = edition["groupsBySection"]
         .as_object()
         .ok_or_else(Problem::invalid)?
@@ -1486,11 +1502,10 @@ pub(crate) async fn read_staged_preview(
         .flat_map(|groups| groups.as_array().into_iter().flatten())
         .flat_map(|group| ids(&group["articleIds"]))
         .collect();
-    let entries = list(&bundle)?;
-    let cutoff = if is_launch_bundle(&bundle) {
-        utc(&entries.last().ok_or_else(Problem::invalid)?["launchCutoff"])?
-    } else {
-        utc(&edition["scheduledAt"])?
+    let (entries, launch_cutoff) = staged_items(&bundle)?;
+    let cutoff = match launch_cutoff {
+        Some(cutoff) => cutoff,
+        None => utc(&edition["scheduledAt"])?,
     };
     let mut approved = Vec::new();
     for value in entries {
@@ -1511,7 +1526,7 @@ pub(crate) async fn read_staged_preview(
         if !requested {
             continue;
         }
-        let entry = bundle_entry(&contract, value)?;
+        let entry = bundle_entry(contract, value)?;
         if entry.evidence.at > cutoff {
             continue;
         }
@@ -1559,19 +1574,12 @@ pub(crate) async fn stage_bundle(
     articles: &[Value],
     launch_cutoff: Option<DateTime<Utc>>,
 ) -> ApiResult<bool> {
-    let contract = Contract::new(true).map_err(|error| {
-        eprintln!("Could not load publisher contract: {error}");
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "Publisher contract is unavailable.",
-        )
-    })?;
+    let contract = publisher_contract()?;
     let edition = contract.normalize("EditionInput", edition.clone())?;
     validate(Command::Stage, &edition)?;
     let entries = articles
         .iter()
-        .map(|value| bundle_entry(&contract, value))
+        .map(|value| bundle_entry(contract, value))
         .collect::<ApiResult<Vec<_>>>()?;
     let mut entries_json: Vec<_> = entries.iter().map(BundleEntry::json).collect();
     let scheduled = utc(&edition["scheduledAt"])?;
@@ -1718,15 +1726,8 @@ async fn verify_saved_evidence(db: &mut PgConnection, entry: &BundleEntry) -> Ap
 /// Publish an urgent verified article or correction through the publisher.
 /// The same evidence checks and revision history apply as for an edition.
 pub(crate) async fn publish_verified(db: &mut PgConnection, entry: &Value) -> ApiResult<bool> {
-    let contract = Contract::new(true).map_err(|error| {
-        eprintln!("Could not load publisher contract: {error}");
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "Publisher contract is unavailable.",
-        )
-    })?;
-    let entry = bundle_entry(&contract, entry)?;
+    let contract = publisher_contract()?;
+    let entry = bundle_entry(contract, entry)?;
     require_publish_mode(db).await?;
     let entry = prepare_entry(db, &entry, Utc::now(), AssignmentUse::Immediate).await?;
     let id = entry.article["id"].as_str().ok_or_else(Problem::invalid)?;
@@ -1740,37 +1741,29 @@ async fn activate_bundle(
     edition: &Value,
     bundle: &Value,
 ) -> ApiResult<bool> {
-    require_publish_mode(db).await?;
+    // activate_staged holds LOCK_ID and has checked publication mode.
     let now = Utc::now();
     if utc(&edition["scheduledAt"])? != slot(now) {
         return Err(Problem::conflict(
             "Only the current 00:00 or 12:00 UTC slot can be published.",
         ));
     }
-    let contract = Contract::new(true).map_err(|error| {
-        eprintln!("Could not load publisher contract: {error}");
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "Publisher contract is unavailable.",
-        )
-    })?;
+    let contract = publisher_contract()?;
     let scheduled = utc(&edition["scheduledAt"])?;
     // Only internally staged launch bundles carry a separate editorial
     // cutoff. Validate it again on activation, including the slot boundary.
-    let items = list(bundle)?;
-    let (items, cutoff) = if is_launch_bundle(bundle) {
-        let cutoff = utc(&items[items.len() - 1]["launchCutoff"])?;
+    let (items, launch_cutoff) = staged_items(bundle)?;
+    let cutoff = if let Some(cutoff) = launch_cutoff {
         if !valid_launch_cutoff(scheduled, cutoff, now) {
             return Err(Problem::conflict("Invalid launch cutoff for this slot."));
         }
-        (&items[..items.len() - 1], cutoff)
+        cutoff
     } else {
-        (items, scheduled)
+        scheduled
     };
     let entries = items
         .iter()
-        .map(|value| bundle_entry(&contract, value))
+        .map(|value| bundle_entry(contract, value))
         .collect::<ApiResult<Vec<_>>>()?;
     let prepared = preview_bundle(db, edition, &entries, now, cutoff).await?;
     for entry in &prepared {
@@ -1948,26 +1941,19 @@ pub(crate) async fn staged_bundle_valid_in(
     let Some((edition, Some(bundle))) = row else {
         return Ok(false);
     };
-    let contract = Contract::new(true).map_err(|_| {
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "Publisher contract is unavailable.",
-        )
-    })?;
-    let items = list(&bundle)?;
-    let (items, cutoff) = if is_launch_bundle(&bundle) {
-        let cutoff = utc(&items[items.len() - 1]["launchCutoff"])?;
+    let contract = publisher_contract()?;
+    let (items, launch_cutoff) = staged_items(&bundle)?;
+    let cutoff = if let Some(cutoff) = launch_cutoff {
         if !valid_launch_cutoff(scheduled, cutoff, Utc::now()) {
             return Ok(false);
         }
-        (&items[..items.len() - 1], cutoff)
+        cutoff
     } else {
-        (items, scheduled)
+        scheduled
     };
     let entries = items
         .iter()
-        .map(|value| bundle_entry(&contract, value))
+        .map(|value| bundle_entry(contract, value))
         .collect::<ApiResult<Vec<_>>>()?;
     match preview_bundle(db, &edition, &entries, Utc::now(), cutoff).await {
         Ok(_) => Ok(true),
@@ -1999,7 +1985,6 @@ pub(crate) async fn activate_staged(pool: &PgPool) -> ApiResult<Option<String>> 
                 "Legacy staged editions cannot be activated.",
             ));
         }
-        require_publish_mode(&mut db).await?;
         activate(&mut db, id, &data).await?;
     }
     db.commit().await?;
@@ -2077,6 +2062,16 @@ mod tests {
             {"launchCutoff":"2026-12-30T15:30:00Z"},
             {"article":{}}
         ])));
+        let bundle = json!([{"article":{}}, {"launchCutoff":"2026-12-30T15:30:00Z"}]);
+        let (entries, cutoff) = staged_items(&bundle).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(cutoff.map(timestamp).as_deref(), Some("2026-12-30T15:30:00Z"));
+        assert!(staged_items(&json!([{"launchCutoff":null}])).is_err());
+        assert!(staged_items(&json!({"launchCutoff":"2026-12-30T15:30:00Z"})).is_err());
+        let normal = json!([{"launchCutoff":"invalid"}, {"article":{}}]);
+        let (entries, cutoff) = staged_items(&normal).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(cutoff.is_none());
     }
 
     #[test]
@@ -2102,7 +2097,7 @@ mod tests {
 
     #[test]
     fn article_citations_follow_paragraph_and_source_order() {
-        let contract = Contract::new(true).unwrap();
+        let contract = Contract::publisher().unwrap();
         let mut article = article_fixture();
         article["sources"].as_array_mut().unwrap().push(json!({
             "id":"source-2","publisher":"Other","url":"https://example.net/story"
@@ -2135,13 +2130,13 @@ mod tests {
 
     #[test]
     fn bundle_entries_require_unique_evidence_and_validate_article() {
-        let contract = Contract::new(true).unwrap();
+        let contract = Contract::publisher().unwrap();
         let entry = json!({
             "article":article_fixture(), "evidenceAt":"2026-12-01T05:30:00+05:30",
             "assignmentId":"assignment-1", "assignmentVersion":2,
             "snapshotIds":["ss_123"], "imageCandidateIds":[]
         });
-        let parsed = bundle_entry(&contract, &entry).unwrap();
+        let parsed = bundle_entry(contract, &entry).unwrap();
         assert_eq!(timestamp(parsed.evidence.at), "2026-12-01T00:00:00Z");
         assert_eq!(parsed.assignment.as_deref(), Some("assignment-1"));
         assert_eq!(parsed.assignment_version, Some(2));
@@ -2155,7 +2150,7 @@ mod tests {
             json!({"article":article_fixture(),"evidenceAt":"2026-12-01T00:00:00Z","snapshotIds":["ss_1"],"assignmentId":"a","assignmentVersion":0}),
             json!({"article":{},"evidenceAt":"2026-12-01T00:00:00Z","snapshotIds":["ss_1"]}),
         ] {
-            assert!(bundle_entry(&contract, &invalid).is_err());
+            assert!(bundle_entry(contract, &invalid).is_err());
         }
     }
 
@@ -2205,7 +2200,7 @@ mod tests {
 
     #[test]
     fn inline_images_are_ordered_and_fit_body_paragraphs() {
-        let contract = Contract::new(true).unwrap();
+        let contract = Contract::publisher().unwrap();
         let image = json!({"url":"https://example.org/image.jpg","alt":"A scene"});
         let mut article = article_fixture();
         article["inlineMedia"] = json!([
@@ -2291,7 +2286,7 @@ mod tests {
             .collect();
         let edition =
             json!({"id":"issue-1","scheduledAt":"2026-12-01T00:00:00Z","groupsBySection":groups});
-        let contract = Contract::new(true).unwrap();
+        let contract = Contract::publisher().unwrap();
         let normalized = contract.normalize("EditionInput", edition.clone()).unwrap();
         assert!(validate(Command::Stage, &normalized).is_ok());
         assert!(validate(Command::Edition, &normalized).is_ok());

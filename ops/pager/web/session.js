@@ -3,10 +3,12 @@
 (() => {
   const storageKey = 'pager.launchCapability'
   let capability = null
+  let csrfRequest = null
   function consumeLaunchLink() {
     const match = /^#pager-key=([A-Za-z0-9_-]{43})$/.exec(location.hash)
     if (!match) return false
     capability = match[1]
+    csrfRequest = null
     let stored = false
     try {
       sessionStorage.setItem(storageKey, capability)
@@ -43,5 +45,29 @@
     const headers = new Headers(options.headers)
     headers.set('Authorization', 'Bearer ' + capability)
     return fetch(url, {...options, headers, credentials: 'omit', redirect: 'error'})
+  }
+
+  window.pagerJSON = async (path, body, fallback = 'Request failed. Check the Pager session and retry.') => {
+    const options = {cache: 'no-store'}
+    if (body !== undefined) {
+      if (!csrfRequest) {
+        csrfRequest = window.pagerJSON('/api/session', undefined, 'Pager session unavailable.')
+          .then(session => {
+            if (!session?.csrfToken) throw Error('Pager session unavailable.')
+            return session.csrfToken
+          }).catch(error => { csrfRequest = null; throw error })
+      }
+      const csrf = await csrfRequest
+      Object.assign(options, {method: 'POST', headers: {
+        'Content-Type': 'application/json', 'X-Pager-CSRF': csrf
+      }, body: JSON.stringify(body)})
+    }
+    const response = await window.pagerFetch(path, options)
+    const result = await response.json().catch(() => null)
+    if (response.status === 403 && body !== undefined) csrfRequest = null
+    if (!response.ok || !result || !Object.prototype.hasOwnProperty.call(result, 'data')) {
+      throw Error(typeof result?.error === 'string' ? result.error : fallback)
+    }
+    return result.data
   }
 })()

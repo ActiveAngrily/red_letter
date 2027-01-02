@@ -145,20 +145,15 @@ pub fn ids(value: &Value) -> Vec<String> {
         .collect()
 }
 
-fn card(context: &Value) -> Value {
-    let mut result = serde_json::Map::new();
-    for key in [
-        "id",
-        "headline",
-        "kind",
-        "publishedAt",
-        "summary",
-        "image",
-        "sectionSlugs",
-    ] {
-        result.insert(key.into(), context[key].clone());
-    }
-    Value::Object(result)
+fn card(article: &Value, include_missing: bool) -> Value {
+    let fields = ["id", "headline", "summary", "sectionSlugs", "kind", "publishedAt", "image"]
+        .into_iter()
+        .filter_map(|key| {
+            article.get(key).or(include_missing.then_some(&Value::Null))
+                .map(|value| (key.into(), value.clone()))
+        })
+        .collect();
+    Value::Object(fields)
 }
 
 fn edition_response(
@@ -197,7 +192,7 @@ fn edition_response(
                         coverage.push(signature);
                         true
                     })
-                    .map(card)
+                    .map(|article| card(article, true))
                     .collect();
                 (!cards.is_empty())
                     .then(|| json!({"id":group["id"],"heading":group["heading"],"articles":cards}))
@@ -370,13 +365,6 @@ async fn article(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResul
     Ok(Json(content))
 }
 
-fn card_projection(article: &Value) -> serde_json::Map<String, Value> {
-    ["id", "headline", "summary", "sectionSlugs", "kind", "publishedAt", "image"]
-        .into_iter()
-        .filter_map(|key| article.get(key).map(|value| (key.into(), value.clone())))
-        .collect()
-}
-
 // Saved-story lookups share one consistent rights snapshot and never return
 // article bodies. Canonical IDs are supplied by the reader's saved list.
 async fn article_cards(State(pool): State<PgPool>, Query(query): Query<HashMap<String, String>>) -> ApiResult {
@@ -392,7 +380,7 @@ async fn article_cards(State(pool): State<PgPool>, Query(query): Query<HashMap<S
     let public = articles(&mut tx, &ids).await?;
     let result: Vec<_> = ids.iter().map(|id| {
         if let Some(article) = public.get(id) {
-            let card = card_projection(article);
+            let card = card(article, false);
             json!({"id":id,"status":"ok","card":card})
         } else {
             let state = match states.iter().find(|(key,_)| key == id) {
@@ -409,7 +397,7 @@ async fn article_cards(State(pool): State<PgPool>, Query(query): Query<HashMap<S
 fn apply_preview_card(items: &mut [Value], article: &Value) {
     for item in items.iter_mut().filter(|item| item["id"] == article["id"]) {
         if matches!(item["status"].as_str(), Some("missing" | "ok")) {
-            *item = json!({"id":article["id"],"status":"ok","card":card_projection(article)});
+            *item = json!({"id":article["id"],"status":"ok","card":card(article, false)});
         }
     }
 }
@@ -440,6 +428,18 @@ async fn preview_article_cards(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_preserve_explicit_null_and_omit_absent_saved_fields() {
+        let article = json!({"id":"story-1", "image":null, "bodyMarkdown":"Private"});
+        let saved = card(&article, false);
+        assert_eq!(saved.get("image"), Some(&Value::Null));
+        assert!(saved.get("summary").is_none());
+        assert!(saved.get("bodyMarkdown").is_none());
+        let edition = card(&article, true);
+        assert_eq!(edition.get("summary"), Some(&Value::Null));
+        assert!(edition.get("bodyMarkdown").is_none());
+    }
 
     #[test]
     fn preview_cards_include_approved_revisions_and_respect_public_holds() {
@@ -479,7 +479,7 @@ async fn live(State(pool): State<PgPool>, Path(id): Path<String>) -> ApiResult {
         references
             .iter()
             .filter_map(|id| records.get(id))
-            .map(card)
+            .map(|article| card(article, true))
             .collect::<Vec<_>>()
     );
     if let Some(updates) = content["updates"].as_array_mut() {

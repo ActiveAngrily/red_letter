@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import type { Source } from '@/lib/types';
 
 export function DateLabel({ value }: { value: string }) {
   return (
@@ -40,13 +41,7 @@ export function Sources({
   id,
 }: {
   id?: string;
-  sources: {
-    id: string;
-    publisher: string;
-    url: string;
-    title?: string | null;
-    publishedAt?: string | null;
-  }[];
+  sources: Source[];
 }) {
   return (
     <section className="sources" aria-label="Sources" id={id}>

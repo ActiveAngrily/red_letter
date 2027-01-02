@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 # Deliberately exclude credential metadata, audit records, and private tables.
 SQL_TABLES = frozenset("""
@@ -111,18 +112,17 @@ def run_sql(transport, request):
     with ThreadPoolExecutor(max_workers=min(3, len(tables))) as pool:
         samples = dict(zip(tables, pool.map(lambda table: _fetch_sample(transport, table), tables)))
     loaded = {}
-    connection = sqlite3.connect(":memory:")
-    json_connection = sqlite3.connect(":memory:")
-    try:
-        json_budget = [32 * 1024 * 1024]
+    with closing(sqlite3.connect(":memory:")) as connection, closing(sqlite3.connect(":memory:")) as json_connection:
+        json_budget = 32 * 1024 * 1024
         def extract_json(*args):
+            nonlocal json_budget
             # SQLite's variadic json_extract can concatenate an arbitrarily
             # large number of values on older Python/SQLite installations.
             # Use a fixed, parameterized operation with one path per call.
             if len(args) != 2:
                 raise ValueError("Use one JSON path per extraction.")
-            json_budget[0] -= len(args[0]) if isinstance(args[0], (str, bytes)) else 0
-            if json_budget[0] < 0:
+            json_budget -= len(args[0]) if isinstance(args[0], (str, bytes)) else 0
+            if json_budget < 0:
                 raise ValueError("JSON extraction exceeds the workspace size limit.")
             result = json_connection.execute("SELECT json_extract(?, ?)", args).fetchone()[0]
             if isinstance(result, (str, bytes)) and len(result) > MAX_CELL_BYTES:
@@ -177,11 +177,12 @@ def run_sql(transport, request):
 
         connection.set_authorizer(authorize)
         deadline = time.monotonic() + 3
-        steps = [0]
+        steps = 0
 
         def progress():
-            steps[0] += 1
-            return int(steps[0] > 10000 or time.monotonic() > deadline)
+            nonlocal steps
+            steps += 1
+            return int(steps > 10000 or time.monotonic() > deadline)
 
         connection.set_progress_handler(progress, 100)
         try:
@@ -208,9 +209,6 @@ def run_sql(transport, request):
         return {"columns": columns, "rows": rows, "truncated": truncated,
                 "source": {"type": "sampled", "dialect": "sqlite", "rowsPerTable": ROW_LIMIT,
                            "loaded": loaded}}
-    finally:
-        connection.close()
-        json_connection.close()
 
 
 # Commands are selected by their entire command path. Flags and values are
