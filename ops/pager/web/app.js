@@ -1,203 +1,206 @@
-import {icon} from './icons.js'
-import {renderView, bindViews} from './views.js'
+import { icon } from './icons.js';
+import { renderOverview, bindOverview } from './overview.js';
+import { renderView, bindViews } from './views.js';
+import { renderDiagnostics, bindDiagnostics, loadDiagnostics, renderAssistant, bindAssistant, loadAssistant, setAssistantPage } from './diagnostics.js';
+import { renderTools, bindTools } from './tools.js';
 
-const $ = s => document.querySelector(s)
-const root = $('#content')
-const pages = ['Overview','Pipeline','Sources','Editions','Models','Operations']
-const data = {}
-const esc = s => String(s ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
-const fmt = n => Number.isFinite(n) ? n.toLocaleString('en-US') : '—'
-const hour = d => new Date(d).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})
-let page, period = 6, metric = 'reports'
-const labels = {reports:'Reports',clusters:'Clusters',polls:'Feed polls',approvals:'Approvals',calls:'Model calls'}
-$('nav').innerHTML = pages.map((p,i)=> (i===1?'<small>Newsroom</small>':i===4?'<small>Infrastructure</small>':'')+
-  '<a href="#'+p+'">'+icon(p)+p+'</a>').join('')
-for(const id of ['menu','search','help','refresh']) $('#'+id).insertAdjacentHTML('afterbegin',icon(id))
-$('#menu').onclick=()=>document.body.classList.toggle('fold')
-const dialog=$('dialog')
-function modal(html){
- $('#modal').innerHTML=html
- dialog.showModal()
+const $ = selector => document.querySelector(selector);
+const root = $('#content');
+const sections = [
+  {name: 'Workspace', pages: ['Overview']},
+  {name: 'Newsroom', pages: ['Pipeline','Sources','Editions','Models']},
+  {name: 'Data & compute', pages: ['SQL Editor','Terminal','Operations']},
+  {name: 'Investigation', pages: ['Diagnostics']}
+];
+const pages = sections.flatMap(section => section.pages);
+const viewRoutes = {Overview:'overview', Pipeline:'pipeline', Sources:'sources', Editions:'editions', Models:'models', Operations:'operations'};
+const data = {}, loaded = new Set(), updated = new Map();
+let workspace = {}, page, generation = 0, analyticsLoading = false, analyticsCheckedAt = 0;
+const palette = $('#dialog');
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const href = name => '#' + encodeURIComponent(name);
+const time = value => new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+const getPage = () => { try { return pages.find(name => name === decodeURIComponent(location.hash.slice(1))) || 'Overview'; } catch { return 'Overview'; } };
+
+$('nav').innerHTML = sections.map(section => `<div class="nav-section">${section.name}</div>${section.pages.map(name => `<a href="${href(name)}" data-page="${name}">${icon(name)}<span>${name}</span></a>`).join('')}`).join('');
+for (const id of ['menu','search','help','refresh']) $('#' + id).insertAdjacentHTML('afterbegin', icon(id));
+$('#resource').insertAdjacentHTML('beforeend', icon('chevron', 13));
+$('#menu').onclick = () => document.body.classList.toggle('fold');
+
+const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+let preference = 'system';
+try { preference = localStorage.getItem('pager-theme') || 'system'; } catch {}
+if (!['light','dark','system'].includes(preference)) preference = 'system';
+function applyTheme(value, persist = true) {
+  preference = value;
+  const dark = value === 'dark' || (value === 'system' && systemTheme.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const logo = dark ? '/pager-logo-dark.svg' : '/pager-logo.svg';
+  $('#brand-logo').src = logo;
+  $('#assistant-logo').src = logo;
+  $('link[rel="icon"]').href = logo;
+  $('#appearance').innerHTML = icon(value === 'system' ? 'system' : dark ? 'moon' : 'sun', 17);
+  $('#appearance-menu').innerHTML = `<div class="menu-label">Appearance</div>${[['light','Light','sun'],['dark','Dark','moon'],['system','System','system']].map(([key,label,symbol]) => `<button class="menu-option" data-theme-option="${key}" aria-pressed="${key === preference}">${icon(symbol)}<span class="option-text">${label}</span>${key===preference?icon('check',14):''}</button>`).join('')}`;
+  if (persist) try { localStorage.setItem('pager-theme', value); } catch {}
 }
-$('#help').onclick=()=>modal('<h2>Workspace shortcuts</h2><p>⌘ K or Ctrl K　 Find a page</p><p>R　 Refresh the current view</p><p>Esc　 Close this panel</p><hr><p>Read-only session over SSH. Open red-letter-pager in Terminal for changes.</p>')
-$('#search').onclick=()=>{
- modal('<input id="query" aria-label="Find a page" placeholder="Find a page…"><div id="results"></div>')
- const input=$('#query')
- input.oninput=()=>{
-  const matches=pages.filter(p=>p.toLowerCase().includes(input.value.trim().toLowerCase()))
-  $('#results').innerHTML=matches.map(p=>'<a href="#'+p+'">'+icon(p)+p+'</a>').join('') || '<p>No matching pages</p>'
- }
- input.oninput()
- input.focus()
- input.onkeydown=e=>{if(e.key==='Enter') $('#results a')?.click()}
+applyTheme(preference, false);
+systemTheme.addEventListener('change', () => { if (preference === 'system') applyTheme(preference, false); });
+$('#appearance-menu').onclick = event => { const option = event.target.closest('[data-theme-option]'); if (option) { applyTheme(option.dataset.themeOption); closeMenus(); $('#appearance').focus(); } };
+
+function closeMenus(except = null) {
+  for (const id of ['resource','appearance']) if (id !== except) { $(`#${id}-menu`).hidden = true; $(`#${id}`).setAttribute('aria-expanded','false'); }
 }
-dialog.onclick=e=>{if(e.target===dialog||e.target.closest('a'))dialog.close()}
-window.onkeydown=e=>{
- if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(!dialog.open)$('#search').click()}
- else if(!dialog.open && !e.metaKey && !e.ctrlKey && e.key==='r' && !e.target.matches('input,select'))refresh()
+function setupMenu(id) {
+  const button = $('#' + id), panel = $(`#${id}-menu`);
+  button.onclick = () => { const opening = panel.hidden; closeMenus(); panel.hidden = !opening; button.setAttribute('aria-expanded', String(opening)); if (opening) panel.querySelector('button,a')?.focus(); };
+  panel.onkeydown = event => {
+    const options = [...panel.querySelectorAll('button,a')];
+    if (event.key === 'Escape') { closeMenus(); button.focus(); }
+    else if (['ArrowDown','ArrowUp'].includes(event.key)) { event.preventDefault(); const direction = event.key==='ArrowDown'?1:-1; const next = (options.indexOf(document.activeElement)+direction+options.length)%options.length; options[next]?.focus(); }
+  };
 }
-function trend(values, color, id, width, height, max, area=true){
- if(!values.length)return ''
- const points=values.map((v,i)=>[width*i/Math.max(1,values.length-1),height*(1-v/max)])
- const line=points.map(([x,y],i)=>i?'L'+x+','+y:'M'+x+','+y).join(' ')
- return `<defs><linearGradient id="${id}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".18"/><stop offset="1" stop-color="${color}" stop-opacity=".015"/></linearGradient></defs>
- ${area?'<path d="'+line+' L'+width+' '+height+' L0 '+height+'Z" fill="url(#'+id+')"/>':''}
- <path class="trace" d="${line}" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" fill="none" stroke-linejoin="round"/>`
+setupMenu('resource'); setupMenu('appearance');
+document.addEventListener('click', event => { if (!event.target.closest('.menu-anchor')) closeMenus(); });
+$('#resource-menu').addEventListener('click', event => { if (event.target.closest('a')) closeMenus(); if(event.target.closest('[data-open-assistant]')){closeMenus(); openAssistant();} });
+
+function renderResource() {
+  const environment = workspace.environment || 'SSH';
+  const host = workspace.host || 'Configured SSH host';
+  $('#environment').textContent = environment;
+  $('#resource-name').textContent = environment === 'SSH' ? 'Newsroom' : `${environment === 'prod' ? 'Production' : environment === 'staging' ? 'Staging' : environment} newsroom`;
+  $('#resource-menu').innerHTML = `<div class="menu-label">Connected workspace</div><a class="menu-option" href="#Operations">${icon('server',18)}<span class="option-text"><span class="option-title">Newsroom VPS</span><small>${esc(host)}</small></span>${icon('check',14)}</a><div class="menu-rule"></div><div class="menu-label">Resources</div><a class="menu-option" href="${href('SQL Editor')}">${icon('SQL Editor',18)}<span class="option-text"><span class="option-title">Newsroom data</span><small>SQL workspace</small></span>${icon('arrow',13)}</a><a class="menu-option" href="#Terminal">${icon('Terminal',18)}<span class="option-text"><span class="option-title">Azure CLI & SSH</span><small>Workstation and server</small></span>${icon('arrow',13)}</a><button class="menu-option" data-open-assistant>${icon('Chat',18)}<span class="option-text"><span class="option-title">Codex assistant</span><small>Newsroom analysis</small></span>${icon('arrow',13)}</button>`;
 }
-const colors=['#4361d8','#008d90','#8755c7','#de692e']
-function overview(a, snapshot){
- const timeline=a.timeline||[]
- const plan=snapshot.editions?.[0]||a.recentPlans?.[0], capacity=plan?.capacity||plan?.detail?.capacity
- const progress=capacity?`<a class="progress" href="#Editions"><span>${plan.state==='published'?'Published edition':'Latest edition plan'}</span><b>${fmt(capacity.approvedNew)} / ${fmt(capacity.requested)} fresh stories</b><progress value="${Number(capacity.approvedNew)||0}" max="${Number(capacity.requested)||100}"></progress>${icon('arrow')}</a>`:''
- const health=a.feedHealth||{registered:snapshot.feeds?.active,healthy:snapshot.feeds?.healthy,failing:snapshot.feeds?.errors,unpolled:Math.max(0,(snapshot.feeds?.active||0)-(snapshot.feeds?.healthy||0)-(snapshot.feeds?.errors||0))}
- const metrics=['reports','clusters','approvals','calls']
- const totals=snapshot.counts||{}
- const fallback={reports:[totals.reports,'Reports · all time'],clusters:[totals.clusters,'Clusters · all time'],approvals:[totals.articles,'Articles · all time'],calls:[totals.modelCallsToday,'Model calls · today UTC']}
- const cards=metrics.map((k,i)=>{
-  const vals=timeline.map(t=>t.counts[k]||0)
-  return `<button class="kpi" data-metric="${k}" aria-pressed="${metric===k}"><span>${vals.length?labels[k]:fallback[k][1]}</span><b>${vals.length?fmt(vals.reduce((v,n)=>v+n,0)):fmt(fallback[k][0])}</b>
-  <svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">${trend(vals,colors[i],'spark'+i,100,40,Math.max(1,...vals))}</svg></button>`
- }).join('')
- const segments=[['Healthy',health.healthy,'#158779'],['Failing',health.failing,'#e65842'],['Host backoff',health.hostBackoff,'#e3a137'],['Unpolled',health.unpolled,'#c5ced8']]
- let angle=0
- const ring=segments.map(([_,n,c])=>{const start=angle;angle+=360*(n||0)/(health.registered||1);return c+' '+start+'deg '+angle+'deg'}).join(',')
- const stages=Object.values((a.stages||[]).reduce((acc,s)=>{
- const row=acc[s.stage]??={name:s.stage,total:0,failed:0,last:'',status:''}
- row.total+=s.runs
- if(s.outcome==='failed')row.failed+=s.runs
- const last=s.last_start||s.last_started_at||''
- if(last>row.last){row.last=last;row.status=s.outcome}
- return acc
- },{})).sort((a,b)=>b.last.localeCompare(a.last))
- return `${progress}<div class="eyebrow">${timeline.length?'Last '+fmt(a.windowHours)+' hours':'Live totals'}</div><div class="kpis">${cards}</div>
- <div class="split"><section class="panel" id="chart"></section>
- <section class="panel"><div class="panelhead"><h2>Source health</h2><a href="#Sources" aria-label="View sources">${icon('arrow')}</a></div>
- <div class="donutwrap"><div class="donut" style="background:conic-gradient(${ring})"><div><strong>${fmt(health.registered)}</strong><small>Feeds</small></div></div>
- <div class="legend">${segments.map(([name,n,c])=>`<div><i style="background:${c}"></i>${name}<b>${fmt(n)}</b></div>`).join('')}</div></div>
- <div class="foot">Last successful poll <b>${health.lastSuccess?hour(health.lastSuccess):'—'}</b></div></section></div>
- <section class="panel table"><div class="panelhead"><h2>Pipeline activity</h2><a href="#Pipeline">View pipeline ${icon('arrow')}</a></div>
- <div class="overflow"><table><thead><tr><th>Stage</th><th>Latest status</th><th>Runs</th><th>Failures</th><th>Last started</th></tr></thead><tbody>
- ${stages.map(s=>`<tr><td><a href="#Pipeline">${icon('Pipeline')}${esc(s.name)}</a></td><td><span class="status-pill" data-tone="${s.status==='succeeded'?'good':s.status==='failed'?'bad':'warn'}">${esc(s.status)}</span></td><td>${fmt(s.total)}</td><td>${fmt(s.failed)}</td><td>${s.last?hour(s.last):'—'}</td></tr>`).join('')}
- </tbody></table></div>${stages.length?'':`<p>${Object.entries(snapshot.jobs||{}).map(([k,v])=>esc(k)+' '+fmt(v)).join(' · ')||'No stage activity available.'}</p>`}</section>`
+renderResource();
+async function getJSON(path) {
+  const response = await window.pagerFetch(path, {cache:'no-store'});
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || 'Unable to load data from Pager.');
+  return result.data;
 }
-function chart(){
- const timeline=data.analytics?.timeline||[]
- const windowHours=data.analytics?.windowHours||6
- const windows=[3,6,12,24].filter(n=>n<=windowHours)
- if(!windows.includes(period))period=windows[windows.length-1]||windowHours
- const rows=timeline.slice(-period)
- if(!rows.length){
-  const queue=Object.entries(data.overview?.jobs||{})
-  const max=Math.max(1,...queue.map(([,n])=>n))
-  $('#chart').innerHTML=`<div class="panelhead"><h2>Newsroom job queue</h2></div>
-  <div class="queue-chart">${queue.map(([state,count])=>`<div class="queue-row"><span>${esc(state)}</span><div class="queue-track"><div style="width:${100*count/max}%;background:${state==='held'?'#e3a137':state==='succeeded'?'#158779':'#4361d8'}"></div></div><b>${fmt(count)}</b></div>`).join('')||'<p>No queue data available.</p>'}</div>
-  <div class="foot">${analyticsLoading?'Loading hourly history…':'Hourly history unavailable. Refresh to retry.'}</div>`
-  return
- }
- const other=metric==='reports'?'clusters':'reports'
- const values=k=>rows.map(r=>r.counts[k]||0)
- const max=Math.max(4,Math.ceil(Math.max(...values(metric),...values(other))/4)*4)
- const color=colors[['reports','clusters','approvals','calls'].indexOf(metric)]
- const secondary=metric==='reports'?colors[1]:colors[0]
- $('#chart').innerHTML=`<div class="panelhead"><h2>Newsroom throughput</h2><select aria-label="Chart window">${windows.map(n=>'<option value="'+n+'" '+(n===period?'selected':'')+'>Last '+n+' hours</option>').join('')}</select></div>
- <div class="key"><i style="background:${color}"></i>${labels[metric]}<i style="background:${secondary}"></i>${labels[other]}</div>
- <div class="plot">${[4,3,2,1,0].map(n=>'<div class="gridline" style="top:'+(4-n)*25+'%"><span>'+fmt(max*n/4)+'</span></div>').join('')}
- <svg viewBox="0 0 600 180" preserveAspectRatio="none" role="img" aria-label="Hourly ${labels[metric]} and ${labels[other]}">${trend(values(metric),color,'primary',600,180,max)}${trend(values(other),secondary,'secondary',600,180,max,false)}</svg>
- <div class="axis">${rows.map((r,i)=>i%Math.ceil(rows.length/6)===0?'<span style="left:'+100*i/Math.max(rows.length-1,1)+'%">'+hour(r.bucket)+'</span>':'').join('')}</div>
- <output hidden></output></div>`
- $('#chart select').onchange=e=>{period=Number(e.target.value);chart()}
- const plot=$('.plot'),tip=$('output')
- plot.onpointermove=e=>{
-  if(!rows.length)return
-  const f=Math.min(1,Math.max(0,(e.clientX-plot.getBoundingClientRect().left)/plot.clientWidth))
-  const i=Math.round(f*(rows.length-1))
-  tip.hidden=false
-  tip.style.left=Math.min(68,f*100)+'%'
-  tip.textContent=hour(rows[i].bucket)+' · '+labels[metric]+' '+fmt(values(metric)[i])+' · '+labels[other]+' '+fmt(values(other)[i])
- }
- plot.onpointerleave=()=>tip.hidden=true
+getJSON('/api/workspace').then(value => { workspace = value || {}; renderResource(); }).catch(() => {});
+
+let assistantMounted = false;
+const assistantDock = $('#assistant-dock'), assistantContent = $('#assistant-content'), assistantToggle = $('#assistant-toggle');
+assistantToggle.insertAdjacentHTML('afterbegin', icon('Chat',17));
+$('#assistant-close').innerHTML = icon('close',18);
+function openAssistant() {
+  if(!assistantMounted){assistantContent.innerHTML=renderAssistant();bindAssistant(assistantContent);assistantMounted=true;}
+  assistantDock.hidden=false;document.body.classList.add('assistant-open');assistantToggle.setAttribute('aria-expanded','true');assistantToggle.setAttribute('aria-label','Close assistant');
+  setAssistantPage(page||'Overview');loadAssistant(assistantContent.querySelector('[data-pager-assistant]')||assistantContent);
 }
-function draw(){
- if(!loaded.has(page))return
- const analytics=data.analytics?.complete?{...data.compact,...data.analytics}:{...data.analytics,...data.compact}
- const display={...data,analytics}
- root.innerHTML=page==='Overview'?overview(display.analytics,data.overview):renderView(page,display)
- if(page==='Overview')chart()
- document.body.classList.add('connected')
- $('#sync').textContent='Snapshot · '+hour(updated.get(page))
+function closeAssistant() { assistantDock.hidden=true;document.body.classList.remove('assistant-open');assistantToggle.setAttribute('aria-expanded','false');assistantToggle.setAttribute('aria-label','Open assistant');assistantToggle.focus(); }
+assistantToggle.onclick=()=>assistantDock.hidden?openAssistant():closeAssistant();
+$('#assistant-close').onclick=closeAssistant;
+
+function openModal(markup) {
+  closeMenus();
+  $('#modal').innerHTML = markup;
+  if (!palette.open) palette.showModal();
 }
-root.onclick=e=>{
- const card=e.target.closest('[data-metric]')
- if(card){metric=card.dataset.metric;root.querySelectorAll('.kpi').forEach(b=>b.setAttribute('aria-pressed',b===card));chart()}
+function openSearch() {
+  openModal(`<div class="palette-input">${icon('search',17)}<input id="query" aria-label="Find a workspace page" placeholder="Search pages…" autocomplete="off"></div><div id="results" role="listbox" aria-label="Workspace pages"></div><div class="palette-footer"><span><kbd>↑</kbd> <kbd>↓</kbd> Navigate</span><span><kbd>↵</kbd> Open</span><span><kbd>Esc</kbd> Close</span></div>`);
+  const input = $('#query'), results = $('#results');
+  let active = 0;
+  const select = index => { const options = [...results.querySelectorAll('a')]; if (!options.length) return; active = (index + options.length) % options.length; options.forEach((option,i)=>option.setAttribute('aria-selected',String(i===active))); options[active].scrollIntoView({block:'nearest'}); input.setAttribute('aria-activedescendant', options[active].id); };
+  const draw = () => {
+    const query = input.value.trim().toLowerCase(); let count=0;
+    results.innerHTML = sections.map(section => { const matches=section.pages.filter(name => name.toLowerCase().includes(query)); return matches.length ? `<div class="menu-label">${section.name}</div>${matches.map(name=>`<a class="menu-option" id="result-${count++}" role="option" aria-selected="false" href="${href(name)}">${icon(name)}<span class="option-text">${name}</span></a>`).join('')}` : ''; }).join('') || '<div class="empty-state">No matching pages.</div>';
+    select(0);
+  };
+  input.oninput=draw;
+  input.onkeydown=event=>{ if (['ArrowDown','ArrowUp'].includes(event.key)) {event.preventDefault();select(active+(event.key==='ArrowDown'?1:-1));} else if(event.key==='Enter'){event.preventDefault();results.querySelectorAll('a')[active]?.click();} };
+  results.onclick = event => { if(event.target.closest('a')) palette.close(); };
+  draw();input.focus();
 }
-bindViews(root)
-async function fetchView(name){
- const response=await fetch('/api/views/'+name,{cache:'no-store'})
- if(!response.ok)throw Error('Could not load '+name+'. Check your SSH connection with red-letter-pager doctor.')
- return (await response.json()).data
+$('#search').onclick=openSearch;
+$('#help').onclick=()=>openModal(`<div class="help-panel"><h2>Workspace shortcuts</h2><div class="shortcut-list"><div>Search workspace <span><kbd>⌘</kbd> <kbd>K</kbd></span></div><div>Toggle sidebar <span><kbd>⌘</kbd> <kbd>B</kbd></span></div><div>Refresh current data <kbd>R</kbd></div><div>Assistant <span>Top bar</span></div><div>Run SQL query <span><kbd>⌘</kbd> <kbd>↵</kbd></span></div><div>Close menu <kbd>Esc</kbd></div></div><div class="menu-rule"></div><p class="view-description">Pager connects over your local authenticated SSH workspace. Use the existing terminal interface to manage protected credentials.</p></div>`);
+palette.onclick=event=>{if(event.target===palette)palette.close();};
+document.addEventListener('keydown',event=>{
+  const mod=event.metaKey||event.ctrlKey;
+  if (mod && event.key.toLowerCase()==='k') {event.preventDefault();palette.open?palette.close():openSearch();}
+  else if(mod && event.key.toLowerCase()==='b') {event.preventDefault();document.body.classList.toggle('fold');}
+  else if(event.key==='Escape'){closeMenus();if(document.activeElement?.closest('#assistant-dock')&&!assistantDock.hidden)closeAssistant();}
+  else if(!palette.open&&!mod&&event.key.toLowerCase()==='r'&&!event.target.matches('input,textarea,select,[contenteditable]'))refresh(true);
+});
+
+function notice(message='') { const element=$('#notice'); element.textContent=message;element.hidden=!message; }
+function setConnection(connected, timestamp) {
+  document.body.classList.toggle('connected', connected);
+  $('#connection-label').textContent=connected?'SSH connected':'SSH gateway unavailable';
+  $('#sync').textContent=timestamp?`Snapshot ${time(timestamp)}`: connected?'Ready':'Refresh to retry';
 }
-const loaded=new Set(), updated=new Map()
-let generation=0, analyticsLoading=false, analyticsAttempted=false, analyticsCheckedAt=0
-async function enrich(force=false){
- if(analyticsLoading||(!force&&Date.now()-analyticsCheckedAt<90000))return
- analyticsLoading=true
- analyticsAttempted=true
- analyticsCheckedAt=Date.now()
- if(page==='Overview'&&loaded.has(page))chart()
- try{
-  const full=await fetchView('analytics')
-  if(full&&typeof full==='object')data.analytics=full
- }catch(e){
-  if(['Overview','Operations','Pipeline','Models'].includes(page))$('#notice').textContent='Detailed diagnostics unavailable. Live summary data remains available.'
- }finally{
-  analyticsLoading=false
-  if(page==='Overview'&&loaded.has(page))draw()
-  if(['Operations','Pipeline','Models'].includes(page)&&loaded.has(page)&&!root.querySelector('details[open]')&&!root.querySelector('input')?.value&&!root.querySelector('select')?.value)draw()
-  if(data.analytics?.complete===false&&['Overview','Operations','Pipeline','Models'].includes(page))$('#notice').textContent='Diagnostics returned a partial report. Available metrics are shown.'
- }
+function mergedAnalytics() {
+  return data.analytics?.complete ? {...data.compact,...data.analytics} : {...data.analytics,...data.compact};
 }
-async function refresh(force=true){
- const token=++generation, selected=page
- $('#refresh').disabled=true
- $('#refresh').lastChild.textContent=' Refreshing…'
- $('#notice').textContent=''
- if(!root.childElementCount)root.innerHTML='<div class="loading">Loading workspace…</div>'
- try{
-  const result=await fetchView(selected.toLowerCase())
-  if(token!==generation)return
-  switch(selected){
-   case 'Overview': data.overview=result; break
-   case 'Sources': data.feeds=result; break
-   case 'Editions': data.edition=result; break
-   case 'Operations': data.server=result.host; data.operations=result.operations; break
-   default: data.compact=result; break
+function draw() {
+  if (!loaded.has(page)) return;
+  const analytics=mergedAnalytics(), display={...data,analytics};
+  if(page==='Overview'){root.innerHTML=renderOverview(data.overview,analytics,analyticsLoading);bindOverview(root,data.overview,analytics,analyticsLoading);}
+  else root.innerHTML=renderView(page,display);
+  setConnection(true,updated.get(page));
+}
+function canRedraw() {
+  const activeTab=root.querySelector('[data-table-tab][aria-selected="true"]');
+  if(activeTab&&activeTab!==root.querySelector('[data-table-tab]'))return false;
+  if(root.querySelector('details[open],[data-row-toggle][aria-expanded="true"]'))return false;
+  return ![...root.querySelectorAll('[data-table-search],[data-column-filter]')].some(element=>element.value);
+}
+async function enrich(force=false) {
+  if(analyticsLoading||(!force&&Date.now()-analyticsCheckedAt<90000))return;
+  analyticsLoading=true;analyticsCheckedAt=Date.now();
+  if(page==='Overview'&&loaded.has(page))draw();
+  try { data.analytics=await getJSON('/api/views/analytics'); if(data.analytics?.complete===false&&viewRoutes[page])notice('The detailed report was partial. Available summary metrics are shown.'); }
+  catch { if(viewRoutes[page])notice('Detailed diagnostics unavailable. Live summary data remains available.'); }
+  finally {
+    analyticsLoading=false;
+    if(page==='Overview'&&loaded.has(page))draw();
+    else if(['Pipeline','Models','Operations','Editions'].includes(page)&&loaded.has(page)&&canRedraw())draw();
   }
-  loaded.add(selected)
-  updated.set(selected,new Date())
-  draw()
-  if(['Overview','Operations','Models','Pipeline'].includes(selected))enrich(force)
- }catch(e){
-  if(token!==generation)return
-  $('.loading')?.remove()
-  $('#notice').textContent=e.message
-  document.body.classList.remove('connected')
-  $('#sync').textContent='Refresh failed'
- }finally{if(token===generation){$('#refresh').disabled=false;$('#refresh').lastChild.textContent=' Refresh'}}
 }
-function route(){
- const previous=page
- page=pages.find(p=>p===location.hash.slice(1))||pages[0]
- if(previous!==page){generation++;$('#refresh').disabled=false;$('#refresh').lastChild.textContent=' Refresh';$('#notice').textContent=''}
- $('h1').textContent=page
- document.title=page+' · Red Letter Pager'
- document.querySelectorAll('nav a').forEach(a=>a.setAttribute('aria-current',a.textContent===page?'page':'false'))
- if(matchMedia('(max-width:940px)').matches)document.body.classList.remove('fold')
- root.replaceChildren()
- draw()
- if(!loaded.has(page))refresh(false)
- else if(!analyticsAttempted&&(page==='Overview'||page==='Operations'))enrich()
- window.scrollTo(0,0)
+function mountSpecial() {
+  if(['SQL Editor','Terminal'].includes(page)){root.innerHTML=renderTools(page,workspace);bindTools(root,page,workspace);return;}
+  root.innerHTML=renderDiagnostics();bindDiagnostics(root);loadDiagnostics(root.querySelector('[data-diagnostic-workspace]'));
 }
-window.onhashchange=route
-$('#refresh').onclick=refresh
-route()
+async function refresh(force=true) {
+  if (!viewRoutes[page]) {
+    if(page==='Diagnostics'){const target=root.querySelector('[data-diagnostic-workspace]');if(target)loadDiagnostics(target);}
+    return;
+  }
+  const token=++generation, selected=page, button=$('#refresh');
+  button.disabled=true;button.querySelector('span').textContent='Refreshing…';notice();
+  if(!root.childElementCount)root.innerHTML='<div class="loading" role="status">Loading workspace data</div>';
+  try {
+    const result=await getJSON('/api/views/'+viewRoutes[selected]);
+    if(token!==generation)return;
+    if(selected==='Overview')data.overview=result;
+    else if(selected==='Sources')data.feeds=result;
+    else if(selected==='Editions')data.edition=result;
+    else if(selected==='Operations'){data.server=result.host;data.operations=result.operations;}
+    else data.compact=result;
+    loaded.add(selected);updated.set(selected,Date.now());draw();
+    if(['Overview','Pipeline','Models','Operations','Editions'].includes(selected))enrich(force);
+  } catch(error) {
+    if(token!==generation)return;
+    root.querySelector('.loading')?.remove();notice(error.message);setConnection(false);
+  } finally { if(token===generation){button.disabled=false;button.querySelector('span').textContent='Refresh';} }
+}
+function route() {
+  const oldChat=location.hash==='#Chat';
+  page=getPage();generation++;notice();
+  if(oldChat){window.history.replaceState(null,'','#Overview');openAssistant();}
+  if(assistantMounted)setAssistantPage(page);
+  const section=sections.find(group=>group.pages.includes(page));
+  $('#section-name').textContent=section.name;$('#breadcrumb-current').textContent=page;$('h1').textContent=page;
+  document.title=`${page} · Pager`;
+  for(const anchor of $('nav').querySelectorAll('a'))anchor.setAttribute('aria-current',anchor.dataset.page===page?'page':'false');
+  if(matchMedia('(max-width:820px)').matches)document.body.classList.remove('fold');
+  const button=$('#refresh');button.disabled=false;button.querySelector('span').textContent=page==='Diagnostics'?'Run diagnostics':'Refresh';button.hidden=['SQL Editor','Terminal'].includes(page);
+  root.replaceChildren();
+  if(viewRoutes[page]){draw();if(!loaded.has(page))refresh(false);}
+  else mountSpecial();
+  window.scrollTo(0,0);
+}
+bindViews(root);
+window.addEventListener('hashchange',route);
+$('#refresh').onclick=()=>refresh(true);
+route();

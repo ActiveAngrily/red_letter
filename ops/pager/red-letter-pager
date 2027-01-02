@@ -272,7 +272,7 @@ def parser():
     groups = p.add_subparsers(dest="group")
     groups.add_parser("status").add_argument("--json", action="store_true")
     groups.add_parser("doctor")
-    web = groups.add_parser("web", help="Open the local read-only web dashboard")
+    web = groups.add_parser("web", help="Open the local Pager workspace")
     web.add_argument("--port", type=int, default=8765, help="Loopback port (0 selects an available port)")
     web.add_argument("--no-browser", action="store_true", help="Print the address without opening a browser")
     azure = groups.add_parser("azure")
@@ -615,7 +615,11 @@ def main():
     transport = Transport(host, identity)
     if args.group == "web":
         from web_server import serve
-        return serve(lambda view: web_view_request(view, transport), args.port, not args.no_browser)
+        return serve(
+            lambda view: web_view_request(view, transport), args.port, not args.no_browser,
+            transport=transport, workspace={"host": transport.host, "environment": args.env},
+            load_edition=lambda slot: transport.request("edition_explain", slot=slot),
+        )
     if args.group is None:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             print_json(transport.request("overview"))

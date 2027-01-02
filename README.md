@@ -87,7 +87,7 @@ red-letter-pager doctor
 red-letter-pager status --json
 ```
 
-Run `red-letter-pager` for the terminal dashboard or `red-letter-pager web` for the local browser dashboard. To inspect the latest edition and save seven days of diagnostics to `week.json`, run the following commands.
+Run `red-letter-pager` for the terminal dashboard or `red-letter-pager web` for the private browser workspace. Pager includes light and dark appearance, searchable operational tables, a read-only SQL sample editor, Azure/SSH command runner, edition diagnostics and a persistent local Codex assistant. To inspect the latest edition and save seven days of diagnostics to `week.json`, run the following commands.
 
 ```sh
 red-letter-pager edition explain

@@ -74,25 +74,72 @@ The dashboard uses arrow keys to switch views and select rows. Enter opens
 details, `/` searches the current view, `r` refreshes, `:` opens the
 command prompt and `q` exits. The same commands work directly in a shell.
 
-## Browser dashboard
+## Browser workspace
 
-Run `red-letter-pager web` from your workstation to open the browser dashboard.
-It reads live data over the same authenticated SSH gateway as the terminal.
-The dashboard listens on `127.0.0.1` only and requires no additional service or
-port on the VM. It displays source and edition records, pipeline activity, model
-usage, and host diagnostics. Use the refresh button to fetch a new snapshot.
+Run `red-letter-pager web` from your workstation. Pager opens a private
+per-launch link in your browser and authenticates requests using a capability
+stored in that browser tab. The link is equivalent to local administrative
+access; share neither the link nor the session token. The address bar displays
+the workspace's ordinary local URL after the capability is imported.
 
 ```sh
 red-letter-pager web --port 8765
 red-letter-pager web --port 0 --no-browser
+red-letter-pager --env staging web --port 0
 ```
 
-The second command selects an available port and prints the local URL. Stop the
-local process with Ctrl+C. The terminal interface remains available for settings,
-credential rotation, feed changes, and other privileged operations. The webview
-shows live summary data even if the detailed diagnostics query is unavailable.
+The dashboard binds to `127.0.0.1` and connects over the existing authenticated
+SSH gateway. It requires no browser-facing admin endpoint or additional VM
+service. The appearance menu changes between light, dark and system themes.
+Use Cmd/Ctrl+K to navigate and Cmd/Ctrl+B to toggle the sidebar. Open Assistant from the top bar to keep the conversation beside any workspace page. Stop the
+local process with Ctrl+C; launch again to create a new private session.
+
+| Workspace | Function |
+| --- | --- |
+| Overview | Edition capacity, hourly newsroom activity, polling health and issues |
+| Pipeline, Sources, Editions, Models, Operations | Sortable, filterable tables with paging and expandable record details |
+| SQL Editor | Query up to six named table samples (100 rows per table) in read-only, in-memory SQLite; filter and download results and restore recent queries |
+| Terminal | Allowlisted read-only Azure CLI and SSH commands with bounded output and timeouts |
+| Diagnostics | Select an edition and inspect recorded capacity, desk coverage, assignment and evidence holds, and available article-quality metrics |
+| Assistant | Open the persistent right-hand panel from any page to ask the locally authenticated Codex CLI about newsroom analytics; restore a completed turn as a new conversation |
+
+SQL samples use the gateway's named table views, following each table's
+existing sort order. Results describe the selected samples; full PostgreSQL
+counts, unrestricted historical queries, and database mutations are outside
+this workspace. A live SQL endpoint would require a separate restricted
+PostgreSQL login and deployment of the corresponding gateway service. The
+protected production credential store remains enabled.
+
+The terminal command runner uses the existing workstation Azure CLI or the
+specified SSH host. For interactive administrative work, use the native shell.
+
+```sh
+red-letter-pager vm shell
+red-letter-pager vm azure-shell
+red-letter-pager azure vm list
+```
+
+The persistent Assistant requires `codex` on your local PATH and a ChatGPT sign-in. Check the sign-in state or authenticate interactively using the existing Codex sign-in workflow. Launch Pager from your normal workstation Terminal so the CLI can access its usual local OAuth configuration and runtime directories.
+
+```sh
+codex login status
+codex login
+```
+
+The Assistant sends bounded aggregate diagnostic and newsroom context to the local Codex CLI, uses
+read-only execution with external tools disabled, and retains its conversation
+in memory for up to 15 minutes. Queries consume your associated Codex account's
+usage allowance. Pager's deterministic diagnostics run without model requests.
 Detailed web diagnostics cover six hours to keep database load bounded; the
 terminal export supports longer windows up to 720 hours.
+
+The interface draws on [Databricks workspace navigation and themes](https://docs.databricks.com/gcp/en/workspace/navigate-workspace),
+[SQL editor interactions](https://docs.databricks.com/aws/en/sql/user/sql-editor/),
+[query history](https://docs.databricks.com/aws/en/sql/user/queries/query-history)
+and [shadcn/ui's AI Elements](https://ui.shadcn.com/docs/ai-elements), including
+its [checkpoint](https://ui.shadcn.com/docs/ai-elements/base/checkpoint) and
+[chat](https://ui.shadcn.com/docs/ai-elements/base/chat) patterns. Pager uses its
+own styles and existing lightweight browser modules.
 
 ## Daily operations
 

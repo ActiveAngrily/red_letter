@@ -1,144 +1,486 @@
-// Read-only Pager views. All server-provided values are escaped before entering markup.
-const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({
+// Read-only tables. Every value received from the server is escaped before it enters markup.
+const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 })[c]);
-const array = value => Array.isArray(value) ? value : [];
-const object = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-const label = value => String(value ?? '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').replace(/^./, c => c.toUpperCase());
-const number = value => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString() : String(value ?? 'Unavailable');
-const display = value => {
-  if (value == null || value === '') return 'Unavailable';
+const arr = value => Array.isArray(value) ? value : [];
+const obj = value => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+const human = value => String(value ?? '').replace(/([a-z])([A-Z])/g, '$1 $2')
+  .replace(/[_-]+/g, ' ').replace(/^./, c => c.toUpperCase());
+const missing = value => value == null || value === '';
+const num = value => typeof value === 'number' && Number.isFinite(value)
+  ? value.toLocaleString('en-US', {maximumFractionDigits: 2}) : String(value ?? '');
+const plain = value => {
+  if (missing(value)) return '—';
+  if (typeof value === 'number') return num(value);
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'number') return number(value);
-  if (Array.isArray(value)) return value.length ? value.map(display).join(', ') : 'None';
-  if (typeof value === 'object') return JSON.stringify(value, null, 2);
+  if (Array.isArray(value)) return value.length ? value.map(plain).join(', ') : 'None';
+  if (typeof value === 'object') return JSON.stringify(value);
   return String(value);
 };
-const tone = value => {
-  const s = String(value ?? '').toLowerCase();
-  if (['ok', 'healthy', 'succeeded', 'success', 'published', 'complete', 'active', 'configured', 'running', 'approved', 'accepted', 'true'].includes(s)) return 'good';
-  if (['error', 'failed', 'failure', 'unhealthy', 'rejected', 'oom', 'false', 'blocked'].includes(s)) return 'bad';
-  if (['held', 'deferred', 'pending', 'paused', 'shadow', 'backoff', 'expired', 'warning', 'unconfigured', 'unset', 'disabled', 'unpolled'].includes(s)) return 'warn';
+function dateText(value) {
+  if (missing(value)) return '—';
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return plain(value);
+  const options = {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', hourCycle:'h23', timeZone:'UTC', timeZoneName:'short'};
+  if (date.getUTCFullYear() !== new Date().getUTCFullYear()) options.year = 'numeric';
+  return new Intl.DateTimeFormat('en-US', options).format(date);
+}
+function bytes(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return plain(value);
+  const units = ['B','KB','MB','GB','TB'];
+  const unit = Math.min(units.length - 1, Math.floor(Math.log(Math.max(1,value)) / Math.log(1024)));
+  return num(value / 1024 ** unit) + ' ' + units[unit];
+}
+function duration(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return plain(value);
+  if (value < 60) return num(value) + ' s';
+  if (value < 3600) return num(Math.floor(value / 60)) + ' min';
+  if (value < 86400) return num(Math.floor(value / 3600)) + ' h';
+  return num(Math.floor(value / 86400)) + ' d';
+}
+const stateNames = {
+  ok:'Healthy', error:'Error', unpolled:'Unpolled', disabled:'Disabled',
+  succeeded:'Succeeded', failed:'Failed', deferred:'Deferred', running:'Running',
+  pending:'Pending', held:'Held', accepted:'Accepted', rejected:'Rejected',
+  published:'Published', active:'Active', inactive:'Inactive', success:'Success',
+  activated:'Activated', activation_failed:'Activation failed', rolled_back:'Rolled back'
+};
+const stateName = value => stateNames[String(value ?? '').toLowerCase()] || (missing(value) ? 'Unknown' : human(value));
+function tone(value) {
+  const v = String(value ?? '').toLowerCase();
+  if (['ok','healthy','succeeded','success','published','active','accepted','approved','activated','complete'].includes(v)) return 'good';
+  if (['error','failed','failure','unhealthy','rejected','activation_failed','rollback_failed','blocked'].includes(v)) return 'bad';
+  if (['held','deferred','pending','paused','shadow','backoff','expired','warning','disabled','unpolled','rolled_back','quarantined','attention'].includes(v)) return 'warn';
   return 'neutral';
+}
+const svgPaths = {
+  search:'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0 M16 16l5 5',
+  filter:'M3 6h18 M6 12h12 M9 18h6',
+  chevron:'M9 5l7 7-7 7', left:'M15 5l-7 7 7 7', right:'M9 5l7 7-7 7',
+  sort:'M8 5v14 M5 8l3-3 3 3 M16 19V5 M13 16l3 3 3-3',
+  up:'M12 19V5 M6 11l6-6 6 6', down:'M12 5v14 M6 13l6 6 6-6',
+  close:'M6 6l12 12 M18 6L6 18'
 };
-const pill = (value, t = tone(value)) => `<span class="status-pill" data-tone="${escapeHTML(t)}">${escapeHTML(label(value || 'Unknown'))}</span>`;
-const field = (key, value) => `<div class="detail-field"><span class="detail-label">${escapeHTML(label(key))}</span><span class="detail-value">${escapeHTML(display(value))}</span></div>`;
-const fields = value => `<div class="detail-grid">${Object.entries(object(value)).map(([k,v]) => field(k,v)).join('')}</div>`;
-const metric = (title, value) => `<div class="metric-card"><span class="metric-label">${escapeHTML(title)}</span><strong class="metric-value">${escapeHTML(display(value))}</strong></div>`;
-const metrics = entries => entries.length ? `<div class="metric-grid">${entries.map(([k,v]) => metric(k,v)).join('')}</div>` : '';
-const item = (title, meta, state, detail, category = '') => {
-  const search = [title, meta, state, category, JSON.stringify(detail)].join(' ').toLowerCase();
-  return `<details class="view-item" data-view-item data-category="${escapeHTML(Array.isArray(category) ? category.join('|') : category)}" data-search="${escapeHTML(search)}"><summary class="view-item-heading"><span class="view-item-title">${escapeHTML(title)}</span><span class="view-item-meta">${escapeHTML(meta)}</span>${state ? pill(state) : ''}</summary>${fields(detail)}</details>`;
-};
-const section = (title, items) => `<section class="view-section"><h3>${escapeHTML(title)}</h3>${items.length ? `<div class="view-list">${items.join('')}</div>` : '<p class="view-empty">No records available.</p>'}</section>`;
-const rows = (list, title, meta, state, category) => array(list).map(r => {
-  const row = object(r);
-  return item(typeof title === 'function' ? title(row) : row[title] ?? label(category),
-    typeof meta === 'function' ? meta(row) : meta ? display(row[meta]) : '',
-    typeof state === 'function' ? state(row) : state ? row[state] : '', row, category);
+const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${svgPaths[name]}"/></svg>`;
+const get = (row, accessor) => typeof accessor === 'function' ? accessor(row) : row[accessor];
+const col = (title, key, kind = 'text', extra = {}) => ({title, key, kind, ...extra});
+const filter = (title, key, format = plain) => ({title, key, format});
+const section = (id, title, rows, columns, filters = []) => ({
+  id, title, rows:arr(rows).map(v => v && typeof v === 'object' && !Array.isArray(v) ? v : {value:v}),
+  columns, filters
 });
-const tools = categories => `<div class="view-tools"><label>Search <input class="view-search" type="search" data-view-search placeholder="Search this view"></label><label>Show <select class="view-filter" data-view-filter><option value="">All records</option>${categories.map(c => `<option value="${escapeHTML(c)}">${escapeHTML(c)}</option>`).join('')}</select></label><span class="view-count" data-view-count aria-live="polite"></span></div>`;
-const heading = (title, description) => `<p class="view-description">${escapeHTML(description)}</p>`;
-const health = f => f.enabled === false ? 'Disabled' : object(f.health).state || 'Unpolled';
-const evidence = f => f.body_retrieval_allowed && f.body_model_allowed && f.article_evidence_allowed ? 'Full evidence' : f.feed_brief_allowed ? 'Brief only' : 'Discovery only';
-
+function format(kind, value) {
+  if (kind === 'date') return dateText(value);
+  if (kind === 'bytes') return bytes(value);
+  if (kind === 'duration') return duration(value);
+  if (kind === 'ms') return missing(value) ? '—' : num(value) + ' ms';
+  if (kind === 'seconds') return missing(value) ? '—' : num(value) + ' s';
+  if (kind === 'state') return stateName(value);
+  if (kind === 'label') return missing(value) ? '—' : human(value);
+  return plain(value);
+}
+function orderValue(kind, value) {
+  if (missing(value)) return '';
+  if (kind === 'date') {
+    const time = new Date(value).getTime();
+    if (Number.isFinite(time)) return time;
+  }
+  return typeof value === 'number' ? value : format(kind, value);
+}
+function details(row) {
+  const entries = Object.entries(row);
+  return `<div class="record-detail">
+    <div class="record-detail-head"><strong>Record details</strong><button type="button" class="detail-close" data-detail-close aria-label="Close record details">${icon('close')}</button></div>
+    <div class="record-fields">${entries.map(([key,value]) => `<div class="record-field"><span>${esc(human(key))}</span>${
+      value && typeof value === 'object' ? `<pre>${esc(JSON.stringify(value, null, 2))}</pre>` : `<strong>${esc(plain(value))}</strong>`
+    }</div>`).join('')}</div></div>`;
+}
+function cell(row, column, index, id) {
+  const value = get(row, column.key);
+  const sort = orderValue(column.kind, value);
+  const attr = ` data-order="${esc(sort)}" data-order-kind="${typeof sort === 'number' ? 'number' : 'text'}"`;
+  if (index === 0) {
+    const sub = column.sub ? get(row, column.sub) : null;
+    return `<td class="name-cell"${attr}><button class="table-name" type="button" data-row-toggle aria-expanded="false" aria-controls="${id}">${icon('chevron')}<span><strong>${esc(format(column.kind, value))}</strong>${
+      missing(sub) ? '' : `<small>${esc(plain(sub))}</small>`
+    }</span></button></td>`;
+  }
+  if (column.kind === 'state') {
+    return `<td${attr}><span class="status-pill" data-tone="${tone(value)}">${esc(stateName(value))}</span></td>`;
+  }
+  const classes = ['number','bytes','duration','ms','seconds'].includes(column.kind) ? ' class="numeric-cell"' : '';
+  const title = column.kind === 'date' && !missing(value) ? ` title="${esc(value)}"` : '';
+  return `<td${classes}${attr}${title}>${esc(format(column.kind, value))}</td>`;
+}
+function uniqueValues(rows, key) {
+  return [...new Set(rows.map(row => get(row, key)).filter(v => !missing(v)).map(String))]
+    .sort((a,b) => a.localeCompare(b, 'en', {numeric:true, sensitivity:'base'}));
+}
+function tablePanel(view, s, active) {
+  const id = view.toLowerCase() + '-' + s.id;
+  const filterValues = s.filters.map(f => uniqueValues(s.rows, f.key));
+  const filters = s.filters.length ? `<details class="filter-menu">
+    <summary>${icon('filter')}<span>Filters</span><b data-filter-badge hidden></b></summary>
+    <div class="filter-popover"><div class="filter-heading"><strong>Filter records</strong><button type="button" data-clear-filters>Clear all</button></div>
+    ${s.filters.map((f,i) => `<label>${esc(f.title)}<select data-column-filter="${i}"><option value="">All</option>${filterValues[i].map(v => `<option value="${esc(v)}">${esc(f.format(v))}</option>`).join('')}</select></label>`).join('')}</div>
+  </details>` : '';
+  const rows = s.rows.map((row, i) => {
+    const detailId = `${id}-detail-${i}`;
+    const visibleText = s.columns.map(c => format(c.kind, get(row,c.key)));
+    const filterText = s.filters.map(f => f.format(get(row,f.key)));
+    const search = [JSON.stringify(row), ...visibleText, ...filterText].join(' ').toLowerCase();
+    const filterAttrs = s.filters.map((f,j) => ` data-filter-${j}="${esc(get(row,f.key) ?? '')}"`).join('');
+    return `<tr data-table-row data-index="${i}" data-search="${esc(search)}" data-record="${esc(JSON.stringify(row))}"${filterAttrs}${i >= 10 ? ' hidden' : ''}>
+      ${s.columns.map((c,j) => cell(row,c,j,detailId)).join('')}</tr>
+      <tr class="detail-row" id="${detailId}" hidden><td colspan="${s.columns.length}"></td></tr>`;
+  }).join('');
+  const count = s.rows.length;
+  return `<section class="data-panel" id="${id}-panel" role="tabpanel" aria-labelledby="${id}-tab" data-table-panel${active ? '' : ' hidden'}>
+    <div class="table-tools">
+      <label class="table-search">${icon('search')}<span class="sr-only">Search ${esc(s.title)}</span>
+        <input type="search" data-table-search placeholder="Search ${esc(s.title.toLowerCase())}"></label>${filters}
+    </div>
+    <div class="table-scroll"><table class="data-table">
+      <thead><tr>${s.columns.map((c,i) => `<th scope="col" aria-sort="none"${['number','bytes','duration','ms','seconds'].includes(c.kind) ? ' class="numeric-heading"' : ''}><button type="button" data-sort="${i}">${esc(c.title)}${icon('sort')}</button></th>`).join('')}</tr></thead>
+      <tbody>${rows}<tr class="table-empty"${count ? ' hidden' : ''}><td colspan="${s.columns.length}">No records available.</td></tr></tbody>
+    </table></div>
+    <div class="table-footer"><span data-table-count aria-live="polite">${count ? `1–${Math.min(10,count)} of ${num(count)} records` : '0 records'}</span>
+      <div class="table-pagination"><label>Rows <select data-page-size aria-label="Rows per page"><option value="10">10</option><option value="25">25</option><option value="50">50</option></select></label>
+      <button type="button" data-page-prev disabled aria-label="Previous page">${icon('left')}</button>
+      <span data-page-number>1 / ${Math.max(1,Math.ceil(count/10))}</span>
+      <button type="button" data-page-next${count <= 10 ? ' disabled' : ''} aria-label="Next page">${icon('right')}</button></div>
+    </div>
+  </section>`;
+}
+function metric(title, value, note = '') {
+  return `<div class="metric-card"><span class="metric-label">${esc(title)}</span><strong class="metric-value">${esc(plain(value))}</strong>${note ? `<small>${esc(note)}</small>` : ''}</div>`;
+}
+function view(title, description, metrics, sections) {
+  const first = sections[0];
+  return `<div class="secondary-view">
+    <p class="view-description">${esc(description)}</p>
+    ${metrics.length ? `<div class="metric-grid" data-metric-count="${metrics.length}">${metrics.map(m => metric(...m)).join('')}</div>` : ''}
+    <div class="table-workspace">
+      <div class="data-panel-head"><div><h2 data-panel-title>${esc(first.title)}</h2><p>Read-only records</p></div></div>
+      ${sections.length > 1 ? `<div class="table-tabs" role="tablist" aria-label="${esc(title)} tables">${sections.map((s,i) => {
+        const id = title.toLowerCase() + '-' + s.id;
+        return `<button type="button" id="${id}-tab" role="tab" aria-controls="${id}-panel" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}" data-table-tab="${s.id}" data-panel-title-text="${esc(s.title)}">${esc(s.title)}<span>${num(s.rows.length)}</span></button>`;
+      }).join('')}</div>` : ''}
+      ${sections.map((s,i) => {
+        // A single table has a heading in the workspace and no tab list.
+        const panel = tablePanel(title,s,i === 0);
+        return sections.length === 1 ? panel.replace('role="tabpanel" aria-labelledby="'+title.toLowerCase()+'-'+s.id+'-tab"', 'role="region" aria-label="'+esc(s.title)+'"') : panel;
+      }).join('')}
+    </div>
+  </div>`;
+}
+const healthState = f => f.enabled === false ? 'disabled' : obj(f.health).state || 'unpolled';
+const evidence = f => f.body_retrieval_allowed && f.body_model_allowed && f.article_evidence_allowed
+  ? 'Full evidence' : f.feed_brief_allowed ? 'Brief only' : 'Discovery only';
 function sources(data) {
-  const feeds = array(data.feeds);
+  const feeds = arr(data.feeds);
   const enabled = feeds.filter(f => f.enabled !== false);
-  const list = feeds.map(f => {
-    const state = health(f);
-    const detail = {...f, evidence_access: evidence(f)};
-    return item(f.publisher || f.id || 'Unnamed source', [f.section, f.id, evidence(f)].filter(Boolean).join(' · '), state, detail, ['Sources', f.enabled === false ? 'Disabled' : 'Enabled', state === 'ok' ? 'Healthy' : state === 'error' ? 'Errors' : state, evidence(f)]);
-  });
-  return heading('Sources', 'Publisher feeds, retrieval permissions and polling health.') +
-    metrics([['Registered', feeds.length], ['Enabled', enabled.length], ['Healthy', enabled.filter(f => health(f) === 'ok').length], ['Errors', enabled.filter(f => health(f) === 'error').length]]) +
-    tools(['Enabled', 'Disabled', 'Healthy', 'Errors', 'Unpolled', 'Full evidence', 'Brief only', 'Discovery only']) + section('Source registry', list);
+  const sourceTable = section('registry','Source registry',feeds,[
+    col('Publisher', r => r.publisher || r.id || 'Unnamed source','text',{sub:'id'}),
+    col('Section','section','label'), col('Health',healthState,'state'),
+    col('Evidence access',evidence), col('Poll interval (min)','poll_minutes','number'),
+    col('Last success',r => obj(r.health).succeeded_at,'date')
+  ], [filter('Health',healthState,stateName), filter('Section','section',human), filter('Evidence access',evidence)]);
+  return view('Sources','Publisher registry, evidence permissions and polling health.',[
+    ['Registered sources',feeds.length], ['Enabled',enabled.length],
+    ['Healthy',enabled.filter(f => healthState(f) === 'ok').length],
+    ['Errors',enabled.filter(f => healthState(f) === 'error').length]
+  ],[sourceTable]);
 }
 function editions(data) {
-  const edition = object(data.edition), analytics = object(data.analytics), plans = array(edition.plans || analytics.recentPlans), inventory = array(edition.inventory || analytics.inventory), publications = array(analytics.recentPublications);
-  const latest = plans[0], capacity = latest?.detail?.capacity || latest?.capacity;
-  return heading('Editions', 'Recent edition plans and their current story inventory.') +
-    (capacity ? metrics([['Fresh approved', capacity.approvedNew], ['Target', capacity.requested], ['Shortfall', capacity.shortfall], ['Carryovers', capacity.carried]]) : '') +
-    metrics([['Recent plans', plans.length], ['Inventory groups', inventory.length], ['Stories in inventory', inventory.reduce((n,r) => n + (Number(r.stories) || 0), 0)]]) +
-    tools(['Plans', 'Inventory', 'Publications']) +
-    section('Edition plans', rows(plans, 'slot', r => {const c = r.detail?.capacity || r.capacity; return c ? `${number(c.approvedNew)} of ${number(c.requested)} fresh stories` : r.id || '';}, 'state', 'Plans')) +
-    section('Story inventory', rows(inventory, r => r.edition_slot || r.status || 'Story inventory', r => `${number(r.stories)} stories`, 'status', 'Inventory')) +
-    section('Recent publications', rows(publications, 'scheduled_at', 'published_at', '', 'Publications'));
+  const e = obj(data.edition), a = obj(data.analytics);
+  const plans = arr(e.plans || a.recentPlans), inventory = arr(e.inventory || a.inventory);
+  const publications = arr(a.recentPublications);
+  const capacity = r => obj(obj(r.detail).capacity || r.capacity);
+  const sections = [
+    section('plans','Edition plans',plans,[
+      col('Edition slot','slot','date',{sub:'id'}), col('State','state','state'),
+      col('Requested',r => capacity(r).requested,'number'), col('Fresh approved',r => capacity(r).approvedNew,'number'),
+      col('Shortfall',r => capacity(r).shortfall,'number'), col('Updated','updated_at','date')
+    ],[filter('State','state',stateName)]),
+    section('inventory','Story inventory',inventory,[
+      col('Edition slot','edition_slot','date'), col('Status','status','state'), col('Stories','stories','number'),
+      col('Past deadline','past_deadline','number')
+    ],[filter('Status','status',stateName)])
+  ];
+  if (Array.isArray(a.recentPublications)) sections.push(section('publications','Publications',publications,[
+    col('Scheduled','scheduled_at','date'), col('Published','published_at','date'),
+    col('Referenced articles','referenced_articles','number'), col('Available articles','currently_available','number')
+  ]));
+  const c = capacity(plans[0] || {});
+  return view('Editions','Edition plans, story inventory and publication history.',[
+    ['Recent plans',plans.length], ['Inventory stories',inventory.reduce((n,r) => n+(Number(r.stories)||0),0)],
+    ['Fresh approved',c.approvedNew], ['Target',c.requested]
+  ],sections);
 }
 function pipeline(data) {
-  const a = object(data.analytics), stages = array(a.stages), jobs = array(a.jobs || a.jobAttempts), problems = array(a.recentStageProblems), feeds = array(a.feedOutcomes || a.feeds);
-  return heading('Pipeline', `Stage activity and work queues${a.windowHours ? ` over the last ${a.windowHours} hours` : ''}.`) +
-    metrics([['Stage groups', stages.length], ['Open over one hour', a.runsOpenOverOneHour ?? object(a.leases).stale_runs ?? null], ['Recent stage problems', problems.length]]) +
-    tools(['Stages', 'Feed polls', 'Jobs', 'Problems', 'Evidence holds', 'Page retrieval']) +
-    section('Stage activity', rows(stages, 'stage', r => `${number(r.runs)} runs`, 'outcome', 'Stages')) +
-    section('Feed polling', rows(feeds, 'outcome', r => `${number(r.attempts)} attempts`, 'outcome', 'Feed polls')) +
-    section('Job queues', rows(jobs, r => r.kind || r.outcome || 'Job attempts', r => `${number(r.jobs ?? r.attempts)} jobs`, r => r.state || r.outcome, 'Jobs')) +
-    section('Recent stage problems', rows(problems, 'stage', 'started_at', 'outcome', 'Problems')) +
-    section('Evidence holds', rows(a.evidenceHolds, 'edition_slot', r => `${number(r.held)} held`, 'state', 'Evidence holds')) +
-    section('Page retrieval', rows(a.publisherPages, 'source_id', r => `${number(r.reports)} reports`, 'outcome', 'Page retrieval'));
+  const a = obj(data.analytics), stages = arr(a.stages), jobs = arr(a.jobs), attempts = arr(a.jobAttempts);
+  const polls = arr(a.complete ? a.feeds : a.feedOutcomes || a.feeds);
+  const problems = arr(a.recentStageProblems);
+  const sections = [
+    section('stages','Stage activity',stages,[
+      col('Stage','stage','label'), col('Outcome','outcome','state'), col('Reason','reason','label'),
+      col('Runs','runs','number'), col('P95 duration','p95_ms','ms'), col('Last started',r => r.last_start || r.last_started_at,'date')
+    ],[filter('Stage','stage',human),filter('Outcome','outcome',stateName)]),
+    section('polls','Feed polling',polls,[
+      col('Outcome','outcome','state'), col('Reason','reason','label'), col('Attempts','attempts','number'),
+      col('Sources','sources','number'), col('Fetched','fetched','number'), col('Inserted','inserted','number'),
+      col('P95 duration','p95_seconds','seconds')
+    ],[filter('Outcome','outcome',stateName)])
+  ];
+  if (Array.isArray(a.jobs)) sections.push(section('jobs','Job queues',jobs,[
+    col('Kind','kind','label'), col('State','state','state'), col('Jobs','jobs','number'), col('Failures','failures','number'),
+    col('Due','due','number'), col('Expired','expired','number'), col('Oldest due','oldest_due','date')
+  ],[filter('Kind','kind',human),filter('State','state',stateName)]));
+  else if (Array.isArray(a.jobAttempts)) sections.push(section('attempts','Job attempts',attempts,[
+    col('Outcome','outcome','state'), col('Attempts','attempts','number'), col('P95 duration','p95_ms','ms')
+  ],[filter('Outcome','outcome',stateName)]));
+  if (Array.isArray(a.recentStageProblems)) sections.push(section('problems','Stage problems',problems,[
+    col('Stage','stage','label',{sub:'id'}), col('Outcome','outcome','state'), col('Reason','reason','label'),
+    col('Started','started_at','date'), col('Operational failures','operational_failures','number')
+  ],[filter('Stage','stage',human),filter('Outcome','outcome',stateName)]));
+  if (Array.isArray(a.evidenceHolds)) sections.push(section('holds','Evidence holds',a.evidenceHolds,[
+    col('Edition slot','edition_slot','date'), col('Held','held','number'), col('No usable reports','no_usable_reports','number'),
+    col('One usable report','one_usable_report','number'), col('Briefs only','briefs_only','number'), col('Review independence','review_independence','number')
+  ]));
+  if (Array.isArray(a.publisherPages)) sections.push(section('pages','Page retrieval',a.publisherPages,[
+    col('Source','source_id'), col('Reports','reports','number'), col('Full articles','full_articles','number'),
+    col('Feed dispatches','feed_dispatches','number'), col('Incomplete','incomplete','number'),
+    col('Restricted','restricted','number'), col('Crawler disallowed','crawler_disallowed','number')
+  ],[filter('Source','source_id')]));
+  if (Array.isArray(a.jobReasons)) sections.push(section('reasons','Job reasons',a.jobReasons,[
+    col('Reason','reason','label'), col('State','state','state'), col('Jobs','jobs','number')
+  ],[filter('State','state',stateName)]));
+  if (Array.isArray(a.feedClaims)) sections.push(section('claims','Feed claims',a.feedClaims,[
+    col('Outcome','outcome','state'), col('Attempts','attempts','number'), col('Latest','latest','date')
+  ],[filter('Outcome','outcome',stateName)]));
+  return view('Pipeline',`Stage activity and work queues${a.windowHours ? ' over the last '+num(a.windowHours)+' hours' : ''}.`,[
+    ['Stage groups',stages.length], ['Open over 1 hour',a.runsOpenOverOneHour ?? obj(a.leases).stale_runs],
+    ['Recent stage problems',Array.isArray(a.recentStageProblems) ? problems.length : null]
+  ],sections);
 }
 function models(data) {
-  const a = object(data.analytics), calls = array(a.models), quotas = array(a.quotas), deferrals = array(a.modelDeferrals);
-  return heading('Models', `Model usage, quotas and provider deferrals${a.windowHours ? ` over the last ${a.windowHours} hours` : ''}.`) +
-    metrics([['Calls in window', calls.reduce((n,r) => n + (Number(r.calls) || 0), 0)], ['Model groups', calls.length], ['Deferral groups', deferrals.length]]) +
-    tools(['Usage', 'Quotas', 'Deferrals']) +
-    section('Model usage', rows(calls, r => [r.role, r.model].filter(Boolean).join(' · ') || 'Model', r => `${number(r.calls)} calls`, 'lifecycle', 'Usage')) +
-    section('Provider quotas', rows(quotas, 'model', '', '', 'Quotas')) +
-    section('Deferrals', rows(deferrals, r => [r.role, r.model].filter(Boolean).join(' · ') || 'Model', 'reason_code', '', 'Deferrals'));
+  const a = obj(data.analytics), calls = arr(a.models), quotas = arr(a.quotas), deferrals = arr(a.modelDeferrals);
+  const sections = [section('usage','Model usage',calls,[
+    col('Role','role','label',{sub:'model'}), col('Lifecycle','lifecycle','state'), col('Reason','reason','label'),
+    col('Calls','calls','number'), col('Accepted decisions','accepted_decisions','number'),
+    col('P95 duration','p95_ms','ms'), col('Last call','last_call','date')
+  ],[filter('Role','role',human),filter('Model','model'),filter('Lifecycle','lifecycle',stateName)])];
+  if (Array.isArray(a.quotas)) sections.push(section('quotas','Provider quotas',quotas,[
+    col('Model','model'), col('Last minute','last_minute','number'), col('Minute limit','last_minute_limit','number'),
+    col('Pacific day','pacific_day','number'), col('Daily limit','last_daily_limit','number'),
+    col('Rate limits · 48h','rate_limited_48h','number'), col('Retry until','retry_until','date')
+  ],[filter('Model','model')]));
+  if (Array.isArray(a.modelDeferrals)) sections.push(section('deferrals','Deferrals',deferrals,[
+    col('Role','role','label',{sub:'model'}), col('Reason','reason_code','label'), col('Attempts','attempts','number'),
+    col('Last deferred','last_deferred','date'), col('Max retry','max_retry_seconds','seconds')
+  ],[filter('Role','role',human),filter('Model','model'),filter('Reason','reason_code',human)]));
+  if (Array.isArray(a.httpStatuses)) sections.push(section('http','HTTP responses',a.httpStatuses,[
+    col('Role','role','label',{sub:'model'}), col('HTTP status','http_status','number'), col('Calls','calls','number')
+  ],[filter('Role','role',human),filter('Model','model')]));
+  return view('Models',`Model usage, quotas and provider deferrals${a.windowHours ? ' over the last '+num(a.windowHours)+' hours' : ''}.`,[
+    ['Calls in window',calls.reduce((n,r) => n+(Number(r.calls)||0),0)], ['Usage groups',calls.length],
+    ['Deferral groups',Array.isArray(a.modelDeferrals) ? deferrals.length : null]
+  ],sections);
 }
 function operations(data) {
-  const a = object(data.analytics), server = object(data.server || a.server), issues = array(a.issues), services = object(server.services);
-  const serviceRows = Object.entries(services).map(([k,v]) => item(label(k), display(v), '', {result:v}, 'Services'));
-  const hostRows = Object.entries(server).filter(([k]) => !['services','releaseEvents'].includes(k)).map(([k,v]) => item(label(k), typeof v === 'object' ? '' : display(v), '', typeof v === 'object' && v !== null && !Array.isArray(v) ? v : {value:v}, 'Host'));
-  const issueRows = issues.map(i => item(label(typeof i === 'string' ? i : i.code || 'Issue'), '', 'Warning', typeof i === 'object' ? i : {code:i}, 'Issues'));
-  const releases = array(server.releaseEvents), database = object(a.database);
-  const dbRows = Object.entries(database).map(([k,v]) => item(label(k), display(v), '', {value:v}, 'Database'));
-  const tables = array(a.largestOperationalTables);
-  return heading('Operations', 'Host health, release activity and diagnostic issues.') +
-    metrics([['Diagnostic issues', a.complete ? issues.length : null], ['Ingress status', server.ingressStatus ?? null], ['Backup age (seconds)', object(server.backup).latestAgeSeconds ?? null]]) +
-    tools(['Issues', 'Host', 'Services', 'Database', 'Tables', 'Releases', 'Operations']) +
-    section('Diagnostic issues', issueRows) + section('Host status', hostRows) + section('Services', serviceRows) +
-    section('Database health', dbRows) + section('Operational tables', rows(tables, 'name', r => `${number(r.bytes)} bytes`, '', 'Tables')) +
-    section('Release events', rows(releases, 'event', 'time', 'event', 'Releases')) +
-    section('Recent operations', rows(data.operations?.rows, r => r.kind || r.action || r.id, 'requested_at', 'state', 'Operations'));
+  const a = obj(data.analytics), host = obj(data.server || a.server), services = obj(host.services);
+  const db = obj(a.database), issues = arr(a.issues), releases = arr(host.releaseEvents);
+  const hostRows = Object.entries(host).filter(([k]) => !['services','releaseEvents'].includes(k)).map(([name,value]) => ({name,value}));
+  const serviceRows = Object.entries(services).map(([name,result]) => ({name,result}));
+  const dbRows = Object.entries(db).map(([name,value]) => ({name,value}));
+  const issueRows = issues.map(v => typeof v === 'string' ? {code:v} : obj(v));
+  const operationRows = arr(obj(data.operations).rows);
+  const hostSummary = value => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.entries(value).map(([key,entry]) => human(key)+' '+plain(entry)).join(' · ') : value;
+  const sections = [
+    ...(Array.isArray(a.issues) ? [section('issues','Diagnostic issues',issueRows,[
+      col('Issue','code','label'), col('Signal',() => 'attention','state')
+    ])] : []),
+    section('host','Host status',hostRows,[col('Signal','name','label'),col('Value',r => hostSummary(r.value))]),
+    section('services','Services',serviceRows,[col('Service','name'),col('Result','result','state')],[filter('Result','result',stateName)]),
+    section('database','Database',dbRows,[
+      col('Metric','name','label'), col('Value',r => r.name.includes('bytes') && typeof r.value === 'number' ? bytes(r.value) : r.value)
+    ]),
+    section('tables','Operational tables',a.largestOperationalTables,[
+      col('Table','name'), col('Size','bytes','bytes'), col('Live rows · est.','live_rows_estimate','number'),
+      col('Dead rows · est.','dead_rows_estimate','number'), col('Last autovacuum','last_autovacuum','date')
+    ]),
+    section('releases','Release events',releases,[
+      col('Event','event','state',{sub:'commit'}), col('Time','time','date')
+    ],[filter('Event','event',stateName)]),
+    section('operations','Recent operations',operationRows,[
+      col('Kind','kind','label',{sub:'id'}), col('State','state','state'), col('Actor','actor'),
+      col('Attempts','attempts','number'), col('Requested','requested_at','date'), col('Finished','finished_at','date')
+    ],[filter('Kind','kind',human),filter('State','state',stateName)])
+  ];
+  return view('Operations','Host health, database diagnostics, releases and recent administrative operations.',[
+    ['Diagnostic issues',Array.isArray(a.issues) ? issues.length : null],
+    ['Ingress status',host.ingressStatus], ['Backup age',duration(obj(host.backup).latestAgeSeconds)],
+    ['Services',Object.keys(services).length]
+  ],sections);
 }
-
 const renderers = {Sources:sources, Editions:editions, Pipeline:pipeline, Models:models, Operations:operations};
-export function renderView(view, data = {}) {
-  const render = renderers[view];
-  if (!render) return '';
-  const markup = render(object(data));
-  const count = (markup.match(/data-view-item /g) || []).length;
-  return `<div class="secondary-view">${markup.replace('aria-live="polite"></span>', `aria-live="polite">${count} of ${count} records</span>`)}</div>`;
+export function renderView(page, data = {}) {
+  return renderers[page] ? renderers[page](obj(data)) : '';
 }
 
-// Install once on the stable dashboard container. Events also work after a view is replaced.
+// Table interaction is delegated to a stable container, so it survives view refreshes.
 const bound = new WeakSet();
+const states = new WeakMap();
+function stateFor(panel) {
+  if (!states.has(panel)) states.set(panel, {page:1, size:10, sort:-1, direction:1});
+  return states.get(panel);
+}
+function update(panel, resetPage = false) {
+  if (!panel) return;
+  const state = stateFor(panel);
+  if (resetPage) state.page = 1;
+  const query = (panel.querySelector('[data-table-search]')?.value || '').trim().toLowerCase();
+  const filters = [...panel.querySelectorAll('[data-column-filter]')].map(el => el.value);
+  const rows = [...panel.querySelectorAll('[data-table-row]')];
+  const matches = rows.filter(row => (!query || row.dataset.search.includes(query)) &&
+    filters.every((value,i) => !value || row.getAttribute('data-filter-'+i) === value));
+  if (state.sort >= 0) {
+    matches.sort((a,b) => {
+      const ac = a.children[state.sort], bc = b.children[state.sort];
+      const av = ac?.dataset.order || '', bv = bc?.dataset.order || '';
+      if (!av && bv) return 1;
+      if (av && !bv) return -1;
+      const comparison = ac?.dataset.orderKind === 'number' && bc?.dataset.orderKind === 'number'
+        ? Number(av) - Number(bv) : av.localeCompare(bv,'en',{numeric:true,sensitivity:'base'});
+      return comparison * state.direction || Number(a.dataset.index) - Number(b.dataset.index);
+    });
+    const body = panel.querySelector('tbody');
+    // Append each record together with its details row to keep disclosure aligned.
+    matches.forEach(row => body.append(row, row.nextElementSibling));
+  }
+  const pages = Math.max(1, Math.ceil(matches.length/state.size));
+  state.page = Math.max(1,Math.min(pages,state.page));
+  const start = (state.page-1)*state.size;
+  const visible = new Set(matches.slice(start,start+state.size));
+  rows.forEach(row => {
+    const show = visible.has(row), button = row.querySelector('[data-row-toggle]');
+    const detail = row.nextElementSibling;
+    row.hidden = !show;
+    if (!show) button.setAttribute('aria-expanded','false');
+    detail.hidden = !show || button.getAttribute('aria-expanded') !== 'true';
+    if (detail.hidden) detail.firstElementChild.replaceChildren();
+  });
+  const empty = panel.querySelector('.table-empty');
+  empty.hidden = matches.length > 0;
+  empty.querySelector('td').textContent = rows.length ? 'No records match these filters.' : 'No records available.';
+  panel.querySelector('[data-table-count]').textContent = matches.length
+    ? `${num(start+1)}–${num(Math.min(start+state.size,matches.length))} of ${num(matches.length)} records` : '0 records';
+  panel.querySelector('[data-page-number]').textContent = `${state.page} / ${pages}`;
+  panel.querySelector('[data-page-prev]').disabled = state.page <= 1;
+  panel.querySelector('[data-page-next]').disabled = state.page >= pages;
+  const badge = panel.querySelector('[data-filter-badge]');
+  if (badge) {
+    const count = filters.filter(Boolean).length;
+    badge.hidden = !count;
+    badge.textContent = String(count);
+  }
+}
+function selectTab(tab, focus = false) {
+  const workspace = tab.closest('.table-workspace');
+  const title = workspace.querySelector('[data-panel-title]');
+  if (title) title.textContent = tab.dataset.panelTitleText;
+  workspace.querySelectorAll('[data-table-tab]').forEach(button => {
+    const selected = button === tab;
+    button.setAttribute('aria-selected',String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    workspace.querySelector('#'+button.getAttribute('aria-controls')).hidden = !selected;
+  });
+  workspace.querySelectorAll('.filter-menu[open]').forEach(menu => { menu.open = false; });
+  if (focus) tab.focus();
+}
 export function bindViews(root) {
   if (!root || bound.has(root)) return;
   bound.add(root);
-  const update = container => {
-    const query = (container.querySelector('[data-view-search]')?.value || '').trim().toLowerCase();
-    const category = container.querySelector('[data-view-filter]')?.value || '';
-    let shown = 0, total = 0;
-    container.querySelectorAll('[data-view-item]').forEach(row => {
-      total++;
-      const visible = (!query || (row.dataset.search || '').includes(query)) && (!category || (row.dataset.category || '').split('|').includes(category));
-      row.hidden = !visible;
-      if (visible) shown++;
+  root.addEventListener('input', event => {
+    if (event.target.matches('[data-table-search]')) update(event.target.closest('[data-table-panel]'),true);
+  });
+  root.addEventListener('change', event => {
+    const panel = event.target.closest('[data-table-panel]');
+    if (!panel) return;
+    if (event.target.matches('[data-column-filter]')) update(panel,true);
+    if (event.target.matches('[data-page-size]')) {
+      stateFor(panel).size = Number(event.target.value);
+      update(panel,true);
+    }
+  });
+  root.addEventListener('click', event => {
+    const target = event.target;
+    const tab = target.closest('[data-table-tab]');
+    if (tab) { selectTab(tab); return; }
+    const panel = target.closest('[data-table-panel]');
+    if (!panel) return;
+    const state = stateFor(panel);
+    const sort = target.closest('[data-sort]');
+    if (sort) {
+      const index = Number(sort.dataset.sort);
+      state.direction = state.sort === index ? -state.direction : 1;
+      state.sort = index;
+      panel.querySelectorAll('[data-sort]').forEach(button => {
+        const selected = button === sort;
+        button.closest('th').setAttribute('aria-sort',selected ? (state.direction === 1 ? 'ascending' : 'descending') : 'none');
+        button.querySelector('svg').outerHTML = icon(selected ? (state.direction === 1 ? 'up' : 'down') : 'sort');
+      });
+      update(panel,true);
+      return;
+    }
+    const toggle = target.closest('[data-row-toggle]');
+    if (toggle) {
+      const open = toggle.getAttribute('aria-expanded') !== 'true';
+      const row = toggle.closest('[data-table-row]');
+      const detail = row.nextElementSibling;
+      toggle.setAttribute('aria-expanded',String(open));
+      if (open) detail.firstElementChild.innerHTML = details(JSON.parse(row.dataset.record));
+      else detail.firstElementChild.replaceChildren();
+      detail.hidden = !open;
+      return;
+    }
+    const close = target.closest('[data-detail-close]');
+    if (close) {
+      const detail = close.closest('.detail-row');
+      const button = detail.previousElementSibling?.querySelector('[data-row-toggle]');
+      if (button) { button.setAttribute('aria-expanded','false'); button.focus(); }
+      detail.hidden = true;
+      detail.firstElementChild.replaceChildren();
+      return;
+    }
+    if (target.closest('[data-clear-filters]')) {
+      panel.querySelectorAll('[data-column-filter]').forEach(select => { select.value = ''; });
+      update(panel,true);
+    } else if (target.closest('[data-page-prev]')) {
+      state.page--; update(panel);
+    } else if (target.closest('[data-page-next]')) {
+      state.page++; update(panel);
+    }
+  });
+  root.addEventListener('keydown', event => {
+    const tab = event.target.closest('[data-table-tab]');
+    if (tab && ['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) {
+      event.preventDefault();
+      const tabs = [...tab.parentElement.querySelectorAll('[data-table-tab]')], i = tabs.indexOf(tab);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length-1
+        : (i + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+      selectTab(tabs[next],true);
+    }
+    if (event.key === 'Escape') {
+      const menu = event.target.closest('.filter-menu[open]');
+      if (menu) { menu.open = false; menu.querySelector('summary').focus(); }
+    }
+  });
+  root.addEventListener('click', event => {
+    root.querySelectorAll('.filter-menu[open]').forEach(menu => {
+      if (!menu.contains(event.target)) menu.open = false;
     });
-    container.querySelectorAll('.view-section').forEach(section => {
-      const items = [...section.querySelectorAll('[data-view-item]')];
-      section.hidden = items.length > 0 && items.every(row => row.hidden);
-    });
-    const count = container.querySelector('[data-view-count]');
-    if (count) count.textContent = `${shown} of ${total} records`;
-  };
-  const handle = event => {
-    if (!event.target.matches('[data-view-search], [data-view-filter]')) return;
-    const container = event.target.closest('.secondary-view');
-    if (container) update(container);
-  };
-  root.addEventListener('input', handle);
-  root.addEventListener('change', handle);
+  });
 }
